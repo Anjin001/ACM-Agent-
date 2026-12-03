@@ -2091,6 +2091,44 @@ form label:first-child {
   display: flex;
   margin: 22px auto 0;
 }
+.account-info {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 18px 0 16px;
+  padding: 16px;
+  background: #f7f9fd;
+  border: 1px solid #eef1f8;
+  border-radius: 10px;
+}
+.account-avatar-large {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: #e9edf9;
+  color: #6173a8;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.account-info strong {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.account-username {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  color: #8793a8;
+}
+.account-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 .toast {
   position: fixed;
   z-index: 100;

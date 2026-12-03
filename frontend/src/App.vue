@@ -89,7 +89,7 @@ let toastTimer: ReturnType<typeof setTimeout>
 let pollTimer: ReturnType<typeof setInterval>
 let polling = false
 let previousFocus: HTMLElement | null = null
-const modal = ref<'feedback' | 'adjust' | 'auth' | null>(null)
+const modal = ref<'feedback' | 'adjust' | 'auth' | 'account' | null>(null)
 const activeTask = ref<Task | null>(null)
 const feedback = ref({ outcome: 'independent', minutes: 40, note: '', editorialNotes: '', mistakeNote: '' })
 const instruction = ref('针对最近参考题解才完成的题，再安排一次独立练习。')
@@ -396,15 +396,18 @@ function openFeedback(task: Task) {
 }
 function saveFeedback() {
   act('feedback', async () => {
-    adopt(
-      await api<AppState>('/feedback', 'POST', {
-        revision: state.value!.revision,
-        taskId: activeTask.value!.id,
-        ...feedback.value,
-      }),
-    )
+    const result = await api<AppState & { utilityReceipt?: string }>('/feedback', 'POST', {
+      revision: state.value!.revision,
+      taskId: activeTask.value!.id,
+      ...feedback.value,
+    })
+    adopt(result)
     modal.value = null
-    notify('复盘已保存，下次调整会参考这次反馈')
+    if (result.utilityReceipt) {
+      notify(result.utilityReceipt)
+    } else {
+      notify('复盘已保存，下次调整会参考这次反馈')
+    }
   })
 }
 function propose() {
@@ -484,6 +487,11 @@ function synchronize() {
   syncCf('incremental')
 }
 function syncCf(mode: string) {
+  if (state.value?.demo) {
+    modal.value = 'auth'
+    notify('请先登录训练平台账号，再关联并同步 Codeforces 账号')
+    return
+  }
   if (!workspace.value?.profile.handle) {
     navigate('cf')
     notify('填写 CF handle 后即可同步已通过题目')
@@ -494,6 +502,11 @@ function syncCf(mode: string) {
   })
 }
 function connectCf(handle: string) {
+  if (state.value?.demo) {
+    modal.value = 'auth'
+    notify('请先登录训练平台账号，再关联 Codeforces 账号')
+    return
+  }
   act('sync', async () => {
     const profile = { ...workspace.value!.profile, handle }
     adopt(await api<AppState>('/profile', 'PUT', { revision: state.value!.revision, profile }))
@@ -572,6 +585,14 @@ function enterDemo() {
     modal.value = null
     navigate('dashboard')
     notify('已进入演示空间')
+  })
+}
+function logout() {
+  act('auth', async () => {
+    adopt(await api<AppState>('/auth/logout', 'POST'))
+    modal.value = null
+    navigate('dashboard')
+    notify('已退出登录，回到演示空间')
   })
 }
 function dayDate(day: number) {
@@ -704,7 +725,7 @@ onUnmounted(() => {
         >
           <Settings2 :size="19" />个人设置
         </button>
-        <button class="account" @click="modal = 'auth'">
+        <button class="account" @click="modal = state.demo ? 'auth' : 'account'">
           <span class="avatar">{{ workspace!.profile.name.slice(0, 1) }}</span><span
             ><strong>{{ workspace!.profile.name }}</strong
             ><small>{{ state.demo ? '示例数据 · 可切换账号' : state.username }}</small></span
@@ -734,7 +755,11 @@ onUnmounted(() => {
                 ? 'CF 已连接'
                 : '连接 CF 账号'
             }}</button
-          ><button class="avatar small" aria-label="切换账号" @click="modal = 'auth'">
+          ><button
+            class="avatar small"
+            :aria-label="state.demo ? '登录训练平台' : '账户管理'"
+            @click="modal = state.demo ? 'auth' : 'account'"
+          >
             {{ workspace!.profile.name.slice(0, 1) }}
           </button>
         </div>
@@ -1455,7 +1480,9 @@ onUnmounted(() => {
             ? '记录训练复盘'
             : modal === 'adjust'
               ? '调整训练计划'
-              : '进入训练空间'
+              : modal === 'account'
+                ? '账户管理'
+                : '进入训练空间'
         "
       >
         <button
@@ -1639,6 +1666,27 @@ onUnmounted(() => {
           <button class="text-button demo-entry" :disabled="!!busy" @click="enterDemo">
             进入课程演示空间<ArrowUpRight :size="14" /></button
         ></template>
+        <template v-if="modal === 'account'"
+          ><span class="modal-symbol"><LogIn :size="24" /></span>
+          <h2>账户管理</h2>
+          <p class="modal-subtitle">当前登录账号</p>
+          <div class="account-info">
+            <div class="account-avatar-large">{{ workspace!.profile.name.slice(0, 1) }}</div>
+            <div>
+              <strong>{{ workspace!.profile.name }}</strong>
+              <span class="account-username">@{{ state.username }}</span>
+            </div>
+          </div>
+          <div class="account-actions">
+            <button class="button outline full-width" type="button" :disabled="!!busy" @click="modal = null; navigate('settings')">
+              个人设置<Settings2 :size="16" />
+            </button>
+            <button class="button outline full-width" type="button" :disabled="!!busy" @click="logout">
+              退出登录<ArrowRight :size="16" />
+            </button>
+          </div>
+          <p class="panel-note">退出登录会回到课程演示空间，你的个人数据仍保留，重新登录即可继续。</p></template
+        >
       </section>
     </div>
     <div v-if="toast" class="toast" :class="{ 'toast-error': toast.error }" role="status">

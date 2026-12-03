@@ -176,6 +176,39 @@ public final class Models {
 
     public record PlatformCoverage(String topic, int attempted, int accepted) {}
 
+    // ---------------------------------------------------------------- 训练效用
+
+    /** 单题训练效用：一次反馈对能力发展的贡献，可逐项解释。 */
+    public record UtilityPoint(String problemId, String topic, double gain, double valence, double cost, double utility,
+                               String outcome, int minutes, int estimate, String createdAt) {}
+
+    /** 某专题的效用聚合：累计效用、样本数、平均单题效用、近期趋势方向。 */
+    public static class TopicUtility {
+        public String name;
+        public double totalUtility;
+        public int samples;
+        public double avgUtility;
+        /** +1 上升 / 0 持平 / -1 下降 */
+        public int slope;
+    }
+
+    /** 按周聚合的效用序列，用于画成长曲线。 */
+    public record UtilityBucket(String weekStart, int samples, double utility, double independentRate) {}
+
+    /** 效用总览：全局趋势、斜率、专题效用、近期回执文案。 */
+    public static class UtilitySummary {
+        public double totalUtility;
+        public int samples;
+        public double avgUtility;
+        /** +1 上升 / 0 持平 / -1 下降 */
+        public int slope;
+        public List<UtilityPoint> points = new ArrayList<>();
+        public List<UtilityBucket> trend = new ArrayList<>();
+        public List<TopicUtility> topics = new ArrayList<>();
+        /** 一句面向学员的效用回执，例如「本周效用 +0.32，独立完成率由 40% → 55%」。 */
+        public String receipt = "";
+    }
+
     public record TimedEvidence(String problemId, String title, String status, int submissions,
                                 Long firstAcceptedSeconds, long assessedAt) {}
 
@@ -199,6 +232,8 @@ public final class Models {
         public String summary = "";
         public String engine = "rules";
         public List<String> basis = new ArrayList<>();
+        /** 训练效用总览，来自 UtilityModeler，随画像一起返回。 */
+        public UtilitySummary utility;
     }
 
     // ---------------------------------------------------------------- 代码审查

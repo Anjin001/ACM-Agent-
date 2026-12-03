@@ -19,6 +19,17 @@ function biasText(bias: number) {
   if (bias <= -8) return `比预估快 ${-bias} 分钟`
   return '与预估接近'
 }
+function fmt(value: number) {
+  return `${value >= 0 ? '+' : ''}${value.toFixed(2)}`
+}
+function barHeight(value: number) {
+  // 将效用映射到 6%~100% 的高度，负效用也有可见高度。
+  return Math.max(6, Math.min(100, 50 + value * 40))
+}
+function weekLabel(weekStart: string) {
+  const date = new Date(weekStart + 'T00:00:00')
+  return `${date.getMonth() + 1}/${date.getDate()}`
+}
 </script>
 
 <template>
@@ -38,6 +49,42 @@ function biasText(bias: number) {
 
     <template v-else>
       <p class="cap-summary">{{ model.summary }}</p>
+
+      <div v-if="model.utility" class="cap-utility">
+        <div class="cap-utility-head">
+          <strong>训练效用</strong>
+          <span class="cap-utility-badge" :class="'slope-' + model.utility.slope">
+            {{ model.utility.slope > 0 ? '上升' : model.utility.slope < 0 ? '回落' : '持平' }}
+          </span>
+        </div>
+        <p class="cap-utility-receipt">{{ model.utility.receipt }}</p>
+
+        <div v-if="model.utility.topics.length" class="cap-utility-topics">
+          <span
+            v-for="topic in model.utility.topics.slice(0, 6)"
+            :key="topic.name"
+            class="cap-utility-topic"
+          >
+            {{ topic.name }}<em>{{ fmt(topic.avgUtility) }}</em>
+          </span>
+        </div>
+
+        <div v-if="model.utility.trend.length >= 2" class="cap-trend">
+          <span class="cap-trend-label">周效用走势</span>
+          <div class="cap-trend-bars">
+            <div v-for="week in model.utility.trend" :key="week.weekStart" class="cap-trend-col">
+              <div class="cap-trend-bar-wrap">
+                <div
+                  class="cap-trend-bar"
+                  :style="{ height: Math.max(6, Math.round(barHeight(week.utility))) + '%' }"
+                  :title="`${week.weekStart} · 效用 ${fmt(week.utility)} · ${week.samples} 次`"
+                />
+              </div>
+              <small>{{ weekLabel(week.weekStart) }}</small>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div class="cap-rows">
         <div v-for="topic in model.topics" :key="topic.name" class="cap-row">
@@ -147,6 +194,109 @@ function biasText(bias: number) {
   font-size: 12px;
   line-height: 1.8;
   color: #3d4a61;
+}
+.cap-utility {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: #f9fbff;
+  border: 1px solid #eef3fb;
+  border-radius: 8px;
+}
+.cap-utility-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cap-utility-head strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.cap-utility-badge {
+  font-size: 10px;
+  border-radius: 20px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+.cap-utility-badge.slope-1 {
+  color: #4c8b74;
+  background: #e8f5ef;
+}
+.cap-utility-badge.slope--1 {
+  color: #a95a5a;
+  background: #fbecec;
+}
+.cap-utility-badge.slope-0 {
+  color: #8793a8;
+  background: #eef1f8;
+}
+.cap-utility-receipt {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.7;
+  color: #4d5c76;
+}
+.cap-utility-topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.cap-utility-topic {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: #4d5c76;
+  background: #f5f8fd;
+  border-radius: 4px;
+  padding: 4px 7px;
+}
+.cap-utility-topic em {
+  font-style: normal;
+  color: #6382ce;
+}
+.cap-trend {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #f2f6fb;
+}
+.cap-trend-label {
+  font-size: 10px;
+  color: #93a0b5;
+}
+.cap-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin-top: 8px;
+  height: 74px;
+}
+.cap-trend-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.cap-trend-bar-wrap {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.cap-trend-bar {
+  width: 60%;
+  max-width: 26px;
+  background: #3159d9;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.3s ease;
+}
+.cap-trend-col small {
+  font-size: 9px;
+  color: #93a0b5;
+  white-space: nowrap;
 }
 .cap-rows {
   margin-top: 8px;

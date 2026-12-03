@@ -27,6 +27,7 @@ public class CoachController {
     private final CoachMemory memory;
     private final MemoryStore memoryStore;
     private final ProfileModeler modeler;
+    private final UtilityModeler utility;
     private final CodeReviewer reviewer;
     private final CodeWorkspaceService codeWorkspaces;
     private final LocalCodeFiles localFiles;
@@ -34,7 +35,7 @@ public class CoachController {
 
     public CoachController(CoachStore store, Planner planner, AiCoach ai, CodeforcesClient cf,
                            TopicService topics, ProblemLibrary library,
-                           CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, CodeReviewer reviewer,
+                           CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
                            LocalAiSettings aiSettings, CodeWorkspaceService codeWorkspaces, LocalCodeFiles localFiles,
                            AssessmentService assessments) {
         this.store = store;
@@ -47,6 +48,7 @@ public class CoachController {
         this.memory = memory;
         this.memoryStore = memoryStore;
         this.modeler = modeler;
+        this.utility = utility;
         this.reviewer = reviewer;
         this.codeWorkspaces = codeWorkspaces;
         this.localFiles = localFiles;
@@ -153,6 +155,15 @@ public class CoachController {
         return state(request.getSession());
     }
 
+    /** 退出登录：使会话失效，并回到课程演示空间。 */
+    @PostMapping("/auth/logout")
+    public Map<String, Object> logout(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        if (session != null) session.invalidate();
+        authenticate(request, store.accountByName("demo"));
+        return state(request.getSession());
+    }
+
     @PutMapping("/profile")
     public Map<String, Object> profile(@RequestBody ProfileRequest body, HttpSession session) {
         Profile profile = body.profile();
@@ -243,7 +254,9 @@ public class CoachController {
         Problem problem = store.problems().stream().filter(item -> item.id.equals(feedback.problemId)).findFirst().orElse(null);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(body.outcome()) + "）");
-        return state(session);
+        Map<String, Object> result = state(session);
+        result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
+        return result;
     }
 
     @PostMapping("/plan/proposal")
@@ -350,7 +363,17 @@ public class CoachController {
         model.skillGroups = AbilityDetails.details(problems, workspace.feedback, accepted);
         model.recurringMistakes = AbilityDetails.mistakes(workspace.feedback);
         model.abilityAreas = modeler.abilityAreas(workspace, problems, attempted, accepted);
+        model.utility = utility.build(workspace, problems, Planner.trainingLevel(workspace));
         return model;
+    }
+
+    // ---------------------------------------------------------------- 训练效用
+
+    @GetMapping("/profile/utility")
+    public UtilitySummary profileUtility(HttpSession session) {
+        long id = userId(session);
+        Workspace workspace = store.snapshot(id).workspace();
+        return utility.build(workspace, store.problems(), Planner.trainingLevel(workspace));
     }
 
     // ---------------------------------------------------------------- 教练记忆

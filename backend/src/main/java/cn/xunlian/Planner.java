@@ -30,16 +30,55 @@ public class Planner {
         if (workspace.assessment != null) excluded.addAll(workspace.assessment.problemIds);
         workspace.assessmentHistory.forEach(test -> excluded.addAll(test.problemIds));
         int target = trainingLevel(workspace);
+        Map<String, double[]> topicStats = topicStats(workspace);
         return store.problems().stream()
                 .filter(problem -> !problem.historicalOnly && !excluded.contains(problem.id))
                 .filter(problem -> workspace.profile.topics.stream().anyMatch(topic -> topics.matches(problem, topic)))
                 .filter(problem -> {
-                    if (problem.rating != null) return Math.abs((long) problem.rating - target) <= 200;
+                    if (problem.rating != null) {
+                        int[] band = zpdBand(problem, topicStats, target);
+                        return problem.rating >= band[0] && problem.rating <= band[1];
+                    }
                     if (target >= problem.minLevel && target <= problem.maxLevel) return true;
                     return target < 1600 || "计算几何".equals(String.join("", workspace.profile.topics));
                 })
                 .sorted(Comparator.comparingInt((Problem problem) -> problem.minutes).thenComparing(problem -> problem.id))
                 .toList();
+    }
+
+    /**
+     * 按专题的独立完成率统计，为每个专题计算「最近发展区」难度带宽。
+     * 独立率高的专题上移加难（+100~+300），反复参考题解/卡住的专题下移补基础（−200~0），样本不足维持默认 ±200。
+     */
+    private Map<String, double[]> topicStats(Workspace workspace) {
+        Map<String, double[]> stats = new HashMap<>(); // [independent, samples]
+        for (Feedback feedback : workspace.feedback) {
+            Problem problem = store.problem(feedback.problemId);
+            if (problem == null) continue;
+            for (String tag : problem.tags) {
+                double[] agg = stats.computeIfAbsent(tag, key -> new double[2]);
+                agg[1] += 1;
+                if ("independent".equals(feedback.outcome)) agg[0] += 1;
+            }
+        }
+        return stats;
+    }
+
+    /** 返回 [minOffset, maxOffset]，相对训练等级的难度带宽偏移。 */
+    private int[] zpdBand(Problem problem, Map<String, double[]> topicStats, int target) {
+        double independent = 0;
+        double samples = 0;
+        for (String tag : problem.tags) {
+            double[] agg = topicStats.get(tag);
+            if (agg == null) continue;
+            independent += agg[0];
+            samples += agg[1];
+        }
+        if (samples < 3) return new int[]{target - 200, target + 200};
+        double rate = independent / samples;
+        if (rate >= 0.75) return new int[]{target - 100, target + 300}; // 掌握良好，主动加难
+        if (rate <= 0.4) return new int[]{target - 200, target + 50};   // 反复卡住，补基础
+        return new int[]{target - 200, target + 200};
     }
 
     public Plan generate(long userId, Workspace workspace, String instruction) {
@@ -115,6 +154,15 @@ public class Planner {
                 added++;
             }
         }
+        // 间隔重复：为「曾独立通过但久未练习」的专题混入一道复习题，对抗遗忘曲线。
+        if (added < 6) {
+            Task review = reviewTask(workspace, available, used, firstDay, calibration);
+            if (review != null) {
+                plan.tasks.add(review);
+                used.add(review.problemId);
+                added++;
+            }
+        }
         plan.tasks.sort(Comparator.comparingInt(task -> task.day));
         plan.explanation = added == 0
                 ? "当前难度带内没有能排入本周的候选题，请检查题库覆盖、训练专题与剩余时间。"
@@ -132,9 +180,66 @@ public class Planner {
         return plan;
     }
 
+    /**
+     * 间隔重复：找出「曾独立通过但已超过 14 天未再练习」的专题，从中挑一道未用过的候选题作为复习，
+     * 优先排在本周较早且仍有时间预算的一天。对抗遗忘曲线，样本不足时返回 null。
+     */
+    private Task reviewTask(Workspace workspace, List<Problem> available, Set<String> used, int firstDay,
+                            Map<String, Double> calibration) {
+        Instant now = Instant.now();
+        Map<String, Instant> lastIndependent = new HashMap<>();
+        Map<String, Problem> byId = new HashMap<>();
+        store.problems().forEach(problem -> byId.put(problem.id, problem));
+        List<Feedback> feedback = new ArrayList<>(workspace.feedback);
+        feedback.sort(Comparator.comparing(item -> Objects.toString(item.createdAt, "")));
+        for (Feedback item : feedback) {
+            if (!"independent".equals(item.outcome)) continue;
+            Instant when = parse(item.createdAt);
+            if (when == null) continue;
+            Problem problem = byId.get(item.problemId);
+            if (problem == null) continue;
+            for (String tag : problem.tags) {
+                lastIndependent.merge(tag, when, (a, b) -> a.isAfter(b) ? a : b);
+            }
+        }
+        List<Problem> reviewCandidates = available.stream()
+                .filter(problem -> !used.contains(problem.id))
+                .filter(problem -> problem.tags.stream().anyMatch(tag -> {
+                    Instant last = lastIndependent.get(tag);
+                    return last != null && Duration.between(last, now).toDays() >= 14;
+                }))
+                .sorted(Comparator.comparingInt((Problem problem) -> problem.tags.stream()
+                        .mapToInt(tag -> (int) Duration.between(lastIndependent.getOrDefault(tag, now), now).toDays())
+                        .max().orElse(0)).reversed())
+                .toList();
+        if (reviewCandidates.isEmpty()) return null;
+        for (Problem problem : reviewCandidates) {
+            int minutes = estimate(problem, calibration);
+            for (int day = firstDay; day < 7; day++) {
+                int remaining = workspace.profile.dailyMinutes.get(day);
+                if (minutes > remaining) continue;
+                long days = problem.tags.stream()
+                        .mapToLong(tag -> Duration.between(lastIndependent.getOrDefault(tag, now), now).toDays())
+                        .max().orElse(0);
+                Task task = new Task();
+                task.id = UUID.randomUUID().toString();
+                task.problemId = problem.id;
+                task.day = day;
+                task.minutes = minutes;
+                task.reason = "距离上次独立通过该专题已 " + days + " 天，安排一道同类题巩固，对抗遗忘。";
+                return task;
+            }
+        }
+        return null;
+    }
+
+    private static Instant parse(String text) {
+        try { return Instant.parse(Objects.toString(text, "")); }
+        catch (java.time.format.DateTimeParseException ex) { return null; }
+    }
+
     /** 同一专题的历史「实际用时 / 估计用时」中位数，用于把排期从拍脑袋变成按证据估算。 */
-    private Map<String, Double> calibration(Workspace workspace) {
-        Map<String, List<Double>> ratios = new HashMap<>();
+    private Map<String, Double> calibration(Workspace workspace) {        Map<String, List<Double>> ratios = new HashMap<>();
         Map<String, Problem> byId = new HashMap<>();
         store.problems().forEach(problem -> byId.put(problem.id, problem));
         for (Feedback feedback : workspace.feedback) {

@@ -16,15 +16,17 @@ public class AiCoach {
     private final ObjectMapper json;
     private final CoachStore store;
     private final LocalAiSettings settings;
+    private final UtilityModeler utility;
     private final String endpoint = System.getenv("AI_BASE_URL");
     private final String apiKey = System.getenv("AI_API_KEY");
     private final String model = System.getenv("AI_MODEL");
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    public AiCoach(ObjectMapper json, CoachStore store, LocalAiSettings settings) {
+    public AiCoach(ObjectMapper json, CoachStore store, LocalAiSettings settings, UtilityModeler utility) {
         this.json = json;
         this.store = store;
         this.settings = settings;
+        this.utility = utility;
     }
 
     boolean configured(LocalAiSettings.Status status) {
@@ -67,6 +69,7 @@ public class AiCoach {
             context.put("profile", workspace.profile);
             context.put("codeforces", store.codeforcesEvidence(account.id(), workspace));
             context.put("effectiveTrainingLevel", Planner.trainingLevel(workspace));
+            context.put("utility", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)));
             context.put("profileSummary", profile == null ? "" : profile.summary);
             context.put("weaknesses", profile == null ? List.of() : profile.weaknesses);
             context.put("memory", memory);
@@ -86,6 +89,8 @@ public class AiCoach {
             context.put("instruction", instruction);
             String system = "你是 ACM 训练教练。根据画像、近期复盘、短测和重复错因生成或调整本周待做任务。只选 candidates 中的 problemId。"
                     + "按近期错因给出具体的练法或开题前检查，区分学员自述和实际判题。"
+                    + "优先安排处于该学员「最近发展区」难度带内的题：独立完成率高（utility.topics 里 avgUtility 高或 trend 上升）的专题可上探难度，反复卡住的专题下调补基础。"
+                    + "对 utility 中趋势回落或遗忘风险高的专题，优先安排巩固与复习。"
                     + "保留已完成任务由服务端负责，你只返回新安排的待做任务。遵守 baselinePlan.dailyMinutes 的每天预算和 weekStart，禁止安排过去日期。"
                     + "用时至少为题目的 minutes。reason 必须说明调整依据，并引用 memory 中的观察。"
                     + "输出 JSON 对象 {reason:中文调整理由,basis:[引用到的 memory 原文],tasks:[{problemId:候选题ID,day:0到6,minutes:整数,reason:中文推荐理由}]}。最多6道题。";

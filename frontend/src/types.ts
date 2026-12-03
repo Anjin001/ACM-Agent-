@@ -232,6 +232,45 @@ export interface AbilityArea {
   codeforcesAccepted: number
 }
 
+export interface UtilityPoint {
+  problemId: string
+  topic: string
+  gain: number
+  valence: number
+  cost: number
+  utility: number
+  outcome: string
+  minutes: number
+  estimate: number
+  createdAt: string
+}
+
+export interface TopicUtility {
+  name: string
+  totalUtility: number
+  samples: number
+  avgUtility: number
+  slope: number
+}
+
+export interface UtilityBucket {
+  weekStart: string
+  samples: number
+  utility: number
+  independentRate: number
+}
+
+export interface UtilitySummary {
+  totalUtility: number
+  samples: number
+  avgUtility: number
+  slope: number
+  points: UtilityPoint[]
+  trend: UtilityBucket[]
+  topics: TopicUtility[]
+  receipt: string
+}
+
 export interface ProfileModel {
   abilityAreas: AbilityArea[]
   skillGroups: { name: string; skills: { name: string; recent: number; recentIndependent: number; previous: number; previousIndependent: number; accepted: number; source: string }[] }[]
@@ -249,6 +288,7 @@ export interface ProfileModel {
   summary: string
   engine: string
   basis: string[]
+  utility?: UtilitySummary | null
 }
 
 export interface ReviewedFile {
