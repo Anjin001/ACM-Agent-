@@ -6,7 +6,7 @@ import type { ProfileModel } from '../types'
 const props = defineProps<{ model: ProfileModel | null; loading: boolean; error: string; demo: boolean }>()
 defineEmits<{ refresh: []; openPlan: [] }>()
 const areas = computed(() => props.model?.abilityAreas ?? [])
-const rated = computed(() => areas.value.filter(area => area.level !== null).length)
+const rated = computed(() => areas.value.filter(area => area.level !== null || area.cfReferenceLevel !== null).length)
 </script>
 
 <template>
@@ -26,7 +26,7 @@ const rated = computed(() => areas.value.filter(area => area.level !== null).len
         <h2 id="ability-heading">算法大类</h2>
         <span>{{ rated }} / {{ areas.length }} 类已有等级</span>
       </div>
-      <p class="ability-hint">满分 5 级。每类至少需要 3 道不同题的站内复盘。多标签题可计入多个大类，同一类内只计一次。</p>
+      <p class="ability-hint">满分 5 级。每类至少需要 3 道不同题的站内复盘；复盘不足时，若 CF 已通过 3 道以上同类题，则给出「CF 参考」等级。多标签题可计入多个大类，同一类内只计一次。</p>
       <ul class="ability-list">
         <li v-for="area in areas" :key="area.name" class="ability-row">
           <div>
@@ -38,8 +38,14 @@ const rated = computed(() => areas.value.filter(area => area.level !== null).len
               aria-valuemin="0" aria-valuemax="5" :aria-valuenow="area.level">
               <span :style="{ width: area.level * 20 + '%' }" />
             </div>
+            <div v-else-if="area.cfReferenceLevel !== null" class="ability-bar ability-bar-cf" role="meter" :aria-label="area.name"
+              aria-valuemin="0" aria-valuemax="5" :aria-valuenow="area.cfReferenceLevel">
+              <span :style="{ width: area.cfReferenceLevel * 20 + '%' }" />
+            </div>
             <div v-else class="ability-unrated" aria-hidden="true" />
-            <span>{{ area.level === null ? '待评估' : area.level + ' / 5' }}</span>
+            <span v-if="area.level !== null">{{ area.level }} / 5</span>
+            <span v-else-if="area.cfReferenceLevel !== null" class="cf-ref">CF 参考 {{ area.cfReferenceLevel }} / 5</span>
+            <span v-else>待评估</span>
           </div>
           <div class="ability-counts">
             <span>独立完成 {{ area.independent }} / {{ area.samples }} 道复盘题</span>
@@ -51,7 +57,7 @@ const rated = computed(() => areas.value.filter(area => area.level !== null).len
       <p v-if="model.codeforcesCoverageTruncated" class="ability-hint">CF 同步范围有限，较早提交可能未计入。</p>
       <details class="ability-method">
         <summary>等级怎么算？</summary>
-        <p>每道题采用最新一次站内复盘。独立完成比例占 70%，独立完成题的 CF 难度贡献占 30%。难度贡献随 CF 题目难度递增，无难度数据的题仍计入独立完成比例。CF 公开提交与短测判题作为可核对的旁证。</p>
+        <p>每道题采用最新一次站内复盘。独立完成比例占 70%，独立完成题的 CF 难度贡献占 30%。难度贡献随 CF 题目难度递增，无难度数据的题仍计入独立完成比例。CF 公开提交与短测判题作为可核对的旁证；站内复盘不足 3 道时，CF 通过 3 道以上同类题会给出「CF 参考」等级（按通过题难度估算，仅供定位强弱项）。</p>
       </details>
       <button v-if="rated < areas.length" class="button outline" type="button" @click="$emit('openPlan')">去周计划训练</button>
     </section>
@@ -103,7 +109,9 @@ const rated = computed(() => areas.value.filter(area => area.level !== null).len
 .ability-score { display: grid; grid-template-columns: minmax(0, 1fr) 56px; align-items: center; gap: 10px; font-size: 12px; color: #405779; }
 .ability-bar, .ability-unrated { height: 9px; border-radius: 5px; background: #e8edf6; overflow: hidden; }
 .ability-bar span { display: block; height: 100%; border-radius: inherit; background: #3159d9; }
+.ability-bar-cf span { background: #7a8bb5; }
 .ability-unrated { border: 1px dashed #a6b3ca; background: transparent; }
+.cf-ref { color: #7a8bb5; white-space: nowrap; }
 .ability-counts { display: grid; gap: 3px; font-size: 12px; color: #566681; }
 .ability-method { color: #405779; font-size: 12px; line-height: 1.7; }
 .ability-method summary { cursor: pointer; }

@@ -49,7 +49,19 @@ public class ProfileModeler {
                 }
             }
             Integer level = samples < 3 ? null : 1 + (int) Math.round(4 * (0.7 * independent + 0.3 * difficultySum) / samples);
-            result.add(new AbilityArea(area.name(), area.tags(), level, samples, independent, cfAttempted, cfAccepted));
+            // 站内复盘不足 3 道时，若 CF 通过题达到 3 道，则用 CF 通过题给出参考等级（视为已掌握，难度按题目 rating 计）。
+            Integer cfReferenceLevel = null;
+            if (level == null && cfAccepted >= 3) {
+                double cfDifficultySum = 0;
+                for (Problem problem : matches) {
+                    if ("CF".equals(problem.platform) && accepted.contains(problem.id)) {
+                        cfDifficultySum += problem.rating == null ? 0 : difficultyContribution(problem.rating);
+                    }
+                }
+                cfReferenceLevel = 1 + (int) Math.round(4 * (0.7 * cfAccepted + 0.3 * cfDifficultySum) / cfAccepted);
+                cfReferenceLevel = Math.min(5, Math.max(1, cfReferenceLevel));
+            }
+            result.add(new AbilityArea(area.name(), area.tags(), level, samples, independent, cfAttempted, cfAccepted, cfReferenceLevel));
         }
         return result;
     }

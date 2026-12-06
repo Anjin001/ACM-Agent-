@@ -1253,7 +1253,6 @@ onUnmounted(() => {
           <AbilityAssessment :model="profileModel" :loading="profileLoading" :error="profileError" :demo="state.demo"
             @refresh="loadProfileModel" @open-plan="navigate('plan')">
             <TimedAssessment
-              v-if="!state.demo"
               :key="state.username"
               :problems="problemMap"
               :sync-job="syncJob"
@@ -1273,17 +1272,11 @@ onUnmounted(() => {
               <LogIn :size="16" />创建我的空间
             </button>
           </div>
-          <CodeWorkspace v-if="!state.demo" :key="state.username" :ai-configured="state.aiConfigured"
+          <CodeWorkspace :key="state.username" :ai-configured="state.aiConfigured"
             @notify="notify" @refresh="loadMemory" />
-          <section v-else class="panel gated-panel">
-            <h2>登录后可以使用</h2>
-            <ul class="gated-list">
-              <li><strong>目录扫描</strong>读取本机 C/C++ 文件，统计专题覆盖与反复出现的问题。</li>
-              <li><strong>源码证据</strong>定位到具体文件与行号，方便对照复盘。</li>
-              <li><strong>教练对话</strong>结合 CF 表现、训练记录和代码证据回答下一步练什么。</li>
-            </ul>
+          <section v-if="state.demo" class="panel gated-panel">
             <p class="panel-note">
-              演示空间不读取本机文件，避免误传私人代码。代码只在本机后端解析，源码不入库。
+              演示空间展示示例代码报告，不读取本机文件，避免误传私人代码。登录个人账号后可扫描自己的目录。
             </p>
           </section>
         </template>
