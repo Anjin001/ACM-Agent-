@@ -213,7 +213,8 @@ public final class Models {
                                 Long firstAcceptedSeconds, long assessedAt) {}
 
     public record AbilityArea(String name, List<String> topics, Integer level, int samples,
-                              int independent, int codeforcesAttempted, int codeforcesAccepted) {}
+                              int independent, int codeforcesAttempted, int codeforcesAccepted,
+                              Integer cfReferenceLevel) {}
 
     public static class ProfileModel {
         public List<AbilityDetails.Group> skillGroups = new ArrayList<>();

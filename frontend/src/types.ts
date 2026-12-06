@@ -230,6 +230,7 @@ export interface AbilityArea {
   independent: number
   codeforcesAttempted: number
   codeforcesAccepted: number
+  cfReferenceLevel: number | null
 }
 
 export interface UtilityPoint {

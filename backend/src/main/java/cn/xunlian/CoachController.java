@@ -414,7 +414,7 @@ public class CoachController {
 
     @GetMapping("/assessment")
     public AssessmentService.State assessment(HttpSession session) {
-        return assessments.state(codeWorkspaceAccount(session).id());
+        return assessments.state(sessionAccount(session).id());
     }
 
     @PostMapping("/assessment")
@@ -452,7 +452,9 @@ public class CoachController {
 
     @GetMapping("/code/local")
     public Map<String, Object> currentLocalCode(HttpServletRequest request) {
-        return Collections.singletonMap("folder", localFiles.current(localAiAccount(request).id()));
+        Account account = sessionAccount(request.getSession());
+        if (account.demo()) return Collections.singletonMap("folder", null);
+        return Collections.singletonMap("folder", localFiles.current(account.id()));
     }
 
     @GetMapping("/code/local/search")
@@ -481,7 +483,7 @@ public class CoachController {
 
     @GetMapping("/code/workspace")
     public Map<String, Object> codeWorkspace(HttpSession session) {
-        return Collections.singletonMap("report", codeWorkspaces.current(codeWorkspaceAccount(session).id()));
+        return Collections.singletonMap("report", codeWorkspaces.current(sessionAccount(session).id()));
     }
 
     @PostMapping("/code/workspace")
@@ -530,6 +532,11 @@ public class CoachController {
         Account account = store.account(userId(session));
         if (account.demo()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请登录个人账号后使用代码工作区");
         return account;
+    }
+
+    /** 只读账户：不拦截演示空间，用于读取演示数据（如短测历史、代码报告）。写操作仍走 codeWorkspaceAccount 拦截。 */
+    private Account sessionAccount(HttpSession session) {
+        return store.account(userId(session));
     }
 
     @PostMapping("/code/review")

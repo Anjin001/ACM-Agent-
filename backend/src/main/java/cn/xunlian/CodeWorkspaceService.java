@@ -379,10 +379,8 @@ public class CodeWorkspaceService {
         var remembered = memory.list(account.id(), true).stream().limit(10).map(item -> item.statement).toList();
         trace.add("检索有效教练记忆 · " + remembered.size() + " 条");
         if (source != null) trace.add("读取用户选中的源码 · " + source.file() + ":" + source.firstLine());
-        String answer = "当前训练参考难度 " + Planner.trainingLevel(workspace) + "。"
-                + (Boolean.TRUE.equals(cf.get("synced")) ? "已读取当前 CF 账号的同步记录。" : "可以先在个人设置关联并同步 CF。")
-                + (report.nextQuestion.isBlank() ? " 你想先分析哪个专题？" : " " + report.nextQuestion);
         String engine = input.useModel() ? "fallback" : "rules";
+        String answer = rulesReply(account, workspace, cf, report, question);
         if (input.useModel()) {
             JsonNode reply = ai.workspaceReply(account, """
                     你是 ACM 教练。围绕目录报告和对话回答用户，区分可见证据、自述和待验证推断。
@@ -425,6 +423,71 @@ public class CodeWorkspaceService {
             }
         });
         return report;
+    }
+
+    /** 规则教练的本地回复：识别专题关键词，结合 CF 通过题与站内复盘给出针对性回答。 */
+    private String rulesReply(Account account, Workspace workspace, Map<String, Object> cf, Report report, String question) {
+        int level = Planner.trainingLevel(workspace);
+        boolean synced = Boolean.TRUE.equals(cf.get("synced"));
+        // 专题名 -> 匹配标签（与 ProfileModeler.AREAS 保持一致）
+        Map<String, List<String>> areas = new LinkedHashMap<>();
+        areas.put("基础实现", List.of("模拟"));
+        areas.put("查找与决策", List.of("二分", "双指针", "贪心"));
+        areas.put("搜索与图论", List.of("搜索", "图论"));
+        areas.put("动态规划", List.of("动态规划"));
+        areas.put("数据结构", List.of("数据结构"));
+        areas.put("数学", List.of("数学"));
+        areas.put("字符串", List.of("字符串"));
+        areas.put("计算几何", List.of("计算几何"));
+        String matched = null;
+        List<String> matchedTags = null;
+        for (var entry : areas.entrySet()) {
+            if (question.contains(entry.getKey())) {
+                matched = entry.getKey();
+                matchedTags = entry.getValue();
+                break;
+            }
+        }
+        if (matched == null) {
+            outer:
+            for (var entry : areas.entrySet()) {
+                for (String tag : entry.getValue()) {
+                    if (question.contains(tag)) {
+                        matched = entry.getKey();
+                        matchedTags = entry.getValue();
+                        break outer;
+                    }
+                }
+            }
+        }
+        Set<String> acceptedIds = synced ? store.solved(account.id(), workspace.sync.handle) : Set.of();
+        StringBuilder sb = new StringBuilder();
+        if (matched != null) {
+            int total = 0;
+            int solvedInArea = 0;
+            int feedbackInArea = 0;
+            for (Problem problem : store.problems()) {
+                if (problem.tags == null || Collections.disjoint(matchedTags, problem.tags)) continue;
+                total++;
+                if (acceptedIds.contains(problem.id)) solvedInArea++;
+            }
+            for (Feedback feedback : workspace.feedback) {
+                Problem problem = store.problem(feedback.problemId);
+                if (problem != null && problem.tags != null && !Collections.disjoint(matchedTags, problem.tags)) feedbackInArea++;
+            }
+            sb.append("关于「").append(matched).append("」：题库共有 ").append(total).append(" 道题。");
+            if (synced) sb.append("你已在 CF 通过其中 ").append(solvedInArea).append(" 道。");
+            sb.append("站内复盘 ").append(feedbackInArea).append(" 道。");
+            sb.append(feedbackInArea < 3
+                    ? " 建议在周计划里加入该专题、完成后写下复盘，能力评估即可给出等级。"
+                    : " 可继续关注失误点，向更高难度迁移。");
+        } else {
+            sb.append("当前训练参考难度 ").append(level).append("。");
+            sb.append(synced ? "已读取 CF 账号（Rating " + workspace.sync.rating + "，通过 " + workspace.sync.solvedCount + " 题）。" : "尚未关联 CF 账号，可先在个人设置同步。");
+            sb.append("你可以直接问某个专题（如「数学」「动态规划」「图论」），我会结合你的 CF 通过情况和复盘给出针对性建议。");
+        }
+        if (!report.nextQuestion.isBlank()) sb.append(" 另外，").append(report.nextQuestion);
+        return sb.toString();
     }
 
     public void clear(long userId, String id, long revision) {

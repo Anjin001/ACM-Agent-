@@ -44,6 +44,10 @@ public class CoachStore {
         saveProblems(seed);
         if (accountByName("demo") == null) {
             createAccount("demo", UUID.randomUUID().toString(), true);
+            Account demo = accountByName("demo");
+            seedDemoCfSubmissions(demo.id());
+            seedDemoCodeWorkspace(demo.id());
+            seedDemoMemory(demo.id());
         }
     }
 
@@ -128,6 +132,8 @@ public class CoachStore {
         if (workspace.proposal != null) workspace.proposal.plan.tasks.forEach(task -> ids.add(task.problemId));
         workspace.history.forEach(plan -> plan.tasks.forEach(task -> ids.add(task.problemId)));
         workspace.feedback.forEach(feedback -> ids.add(feedback.problemId));
+        if (workspace.assessment != null) ids.addAll(workspace.assessment.problemIds);
+        workspace.assessmentHistory.forEach(assessment -> ids.addAll(assessment.problemIds));
         return ids.stream().map(catalogById::get).filter(Objects::nonNull).toList();
     }
 
@@ -284,7 +290,210 @@ public class CoachStore {
                 workspace.feedback.add(feedback);
             }
         }
+        // 补充覆盖各算法大类的演示复盘，让能力评估页能展示出有等级、有层次的能力画像。
+        // 每条为 {题目ID, 完成情况, 用时, 复盘文案}，按时间从旧到新排列。
+        String[][] demoFeedback = {
+                {"CF-1016-B", "independent", "34", "模拟题独立完成，注意差分统计区间重叠次数。"},
+                {"CF-1100-B", "independent", "28", "独立完成，用计数数组维护每题通过人数。"},
+                {"CF-1003-C", "independent", "36", "独立完成，前缀和维护区间平均值。"},
+                {"CF-1029-A", "independent", "30", "独立完成，KMP 前缀匹配构造最短周期串。"},
+                {"CF-227-A", "editorial", "52", "参考题解才理清叉积判断左右转的符号。"},
+                {"CF-1065-B", "independent", "41", "独立完成，图论里孤立点数量的上下界分析。"},
+                {"CF-1037-C", "independent", "38", "独立完成，相邻字符交换的贪心 DP 转移。"},
+                {"CF-1234-B2", "independent", "33", "独立完成，用双端队列维护最近消息列表。"},
+                {"CF-1037-A", "editorial", "58", "参考题解才想到二进制拆分的构造方式。"},
+                {"CF-1096-B", "editorial", "49", "参考题解理清首尾相同字符的计数去重。"},
+                {"CF-1271-C", "independent", "44", "独立完成，枚举候补点并计算曼哈顿距离。"},
+                {"CF-1176-C", "independent", "39", "独立完成，贪心匹配递增子序列，DP 记录状态。"},
+                {"CF-1178-B", "editorial", "55", "参考题解理清前缀 w 数量与后缀 ow 的乘积。"},
+                {"CF-1249-B2", "editorial", "60", "参考题解才想到并查集找置换环的周期。"},
+                {"CF-1307-B", "independent", "42", "独立完成，贪心取最大步长求 ceil 的距离。"},
+                {"CF-1182-B", "editorial", "57", "参考题解理清十字中心四个方向延伸的判定。"},
+                {"CF-1007-A", "independent", "40", "独立完成，排序后双指针贪心重排数组。"},
+        };
+        int day = 0;
+        for (String[] row : demoFeedback) {
+            Feedback feedback = new Feedback();
+            feedback.id = UUID.randomUUID().toString();
+            feedback.taskId = null;
+            feedback.problemId = row[0];
+            feedback.outcome = row[1];
+            feedback.minutes = Integer.parseInt(row[2]);
+            feedback.note = row[3];
+            feedback.causes = Nlp.causes(feedback.note).stream().map(Nlp.Cause::tag).toList();
+            feedback.createdAt = monday.minusDays(30 - day).atTime(20, 30)
+                    .atZone(ZoneId.of("Asia/Shanghai")).toInstant().toString();
+            workspace.feedback.add(feedback);
+            day++;
+        }
+        // 演示学员关联一个虚构 CF 账号，并写入一批公开提交，让「CF 已做题」与能力评估的旁证可展示。
+        workspace.profile.handle = "DemoLearner";
+        workspace.profile.achievements = "校 ACM 集训队成员，蓝桥杯省一";
+        workspace.profile.competitionDate = "2026-11-08";
+        SyncInfo sync = workspace.sync;
+        sync.handle = "DemoLearner";
+        sync.syncedAt = monday.minusDays(1).atTime(9, 0).atZone(ZoneId.of("Asia/Shanghai")).toInstant().toString();
+        sync.fullHistory = true;
+        sync.lastFullSyncAt = sync.syncedAt;
+        sync.truncated = false;
+        sync.rating = 1280;
+        sync.coverageStartsAt = 0L;
+        sync.fetchStartedAt = monday.minusDays(1).atTime(9, 0).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond();
+        workspace.sync = sync;
+
+        // 补充两场已结算的限时短测，让短测页「历次短测」有可展示的历史。
+        workspace.assessmentHistory.add(demoAssessment(
+                new String[]{"CF-1016-B", "CF-1065-B", "CF-1037-C"},
+                new int[]{1, 3, 1},
+                new Long[]{780L, 1940L, 1150L},
+                new String[]{"accepted", "accepted", "accepted"},
+                "三道都独立通过，图论那道一开始没想清楚孤立点，写了个小样例才理清。",
+                monday.minusDays(14), 1260L));
+        workspace.assessmentHistory.add(demoAssessment(
+                new String[]{"CF-1007-A", "CF-1096-B", "CF-1307-B"},
+                new int[]{2, 4, 0},
+                new Long[]{1500L, null, null},
+                new String[]{"accepted", "attempted", "unsubmitted"},
+                "第一道双指针写得顺，字符串计数那题卡在边界去重，最后一道没来得及提交。",
+                monday.minusDays(7), 1680L));
+
         workspace.plan = plan;
         return workspace;
+    }
+
+    /** 构造一场已结算的演示短测。 */
+    private AssessmentService.Assessment demoAssessment(String[] problemIds, int[] submissions,
+                                                        Long[] firstAcceptedSeconds, String[] statuses,
+                                                        String reflection, LocalDate date, long durationSeconds) {
+        AssessmentService.Assessment assessment = new AssessmentService.Assessment();
+        assessment.id = UUID.randomUUID().toString();
+        assessment.handle = "DemoLearner";
+        long start = date.atTime(20, 0).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond();
+        assessment.startedAt = start;
+        assessment.deadline = start + 3600;
+        assessment.endedAt = start + durationSeconds;
+        assessment.cancelled = false;
+        assessment.reflection = reflection;
+        assessment.problemIds = new ArrayList<>(List.of(problemIds));
+        for (int i = 0; i < problemIds.length; i++) {
+            assessment.results.add(new AssessmentService.Result(problemIds[i], statuses[i],
+                    submissions[i], firstAcceptedSeconds[i]));
+        }
+        return assessment;
+    }
+
+    /** 为演示学员写入一批 CF 公开提交，覆盖复盘涉及的题目，让「CF 已做题」与旁证可展示。 */
+    private void seedDemoCfSubmissions(long demoId) {
+        // 每行：题目ID、提交次数、是否最终通过（1 通过 / 0 未通过）、提交间隔天数（相对今天往前）。
+        String[][] rows = {
+                {"CF-706-B", "2", "1", "28"},
+                {"CF-1016-B", "1", "1", "27"},
+                {"CF-1100-B", "1", "1", "26"},
+                {"CF-1003-C", "1", "1", "25"},
+                {"CF-1029-A", "2", "1", "24"},
+                {"CF-227-A", "3", "1", "23"},
+                {"CF-1065-B", "2", "1", "22"},
+                {"CF-1037-C", "1", "1", "21"},
+                {"CF-1234-B2", "2", "1", "20"},
+                {"CF-1037-A", "4", "1", "19"},
+                {"CF-1096-B", "3", "1", "18"},
+                {"CF-1271-C", "1", "1", "17"},
+                {"CF-1176-C", "1", "1", "16"},
+                {"CF-1178-B", "2", "1", "15"},
+                {"CF-1249-B2", "5", "1", "14"},
+                {"CF-1307-B", "2", "1", "13"},
+                {"CF-1182-B", "3", "1", "12"},
+                {"CF-1007-A", "1", "1", "11"},
+                {"CF-474-B", "1", "1", "10"},
+                {"CF-279-B", "1", "0", "9"},
+        };
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        long base = today.atTime(20, 0).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond();
+        long seq = 900000000L;
+        for (String[] row : rows) {
+            String problemId = row[0];
+            int attempts = Integer.parseInt(row[1]);
+            boolean accepted = "1".equals(row[2]);
+            int daysAgo = Integer.parseInt(row[3]);
+            for (int attempt = 0; attempt < attempts; attempt++) {
+                boolean last = attempt == attempts - 1;
+                String verdict = accepted && last ? "OK" : (attempt == 0 ? "WRONG_ANSWER" : "TIME_LIMIT_EXCEEDED");
+                long submittedAt = base - daysAgo * 86400L - (attempts - attempt) * 180L;
+                db.update("INSERT INTO cf_submissions(user_id,handle,submission_id,problem_id,verdict,submitted_at) VALUES(?,?,?,?,?,?)",
+                        demoId, "DemoLearner", seq++, problemId, verdict, submittedAt);
+            }
+        }
+        // 回填 workspace.sync 的提交数与通过数，供「CF 已做题」与概览页展示。
+        Snapshot snapshot = snapshot(demoId);
+        Workspace workspace = snapshot.workspace();
+        SyncInfo info = workspace.sync;
+        info.submissionCount = db.queryForObject(
+                "SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)", Integer.class, demoId, "DemoLearner");
+        info.solvedCount = solved(demoId, "DemoLearner").size();
+        info.lastSubmissionId = db.queryForObject(
+                "SELECT MAX(submission_id) FROM cf_submissions WHERE user_id=?", Long.class, demoId);
+        workspace.sync = info;
+        save(demoId, snapshot.revision(), workspace);
+    }
+
+    /** 为演示学员写入一份目录扫描报告，让「教练工作台」有代码分析演示数据。 */
+    private void seedDemoCodeWorkspace(long demoId) {
+        CodeWorkspaceService.Report report = new CodeWorkspaceService.Report();
+        report.id = UUID.randomUUID().toString();
+        report.revision = 1;
+        report.folder = "demo-solutions";
+        report.analyzedAt = Instant.now().toString();
+        report.engine = "rules";
+        report.scannedFiles = 6;
+        report.skippedFiles = 1;
+        report.summary = "扫描了 6 个 C/C++ 文件，另有 1 个空文件、非文本或读取失败。";
+        report.level = "代码覆盖 4 类专题。独立解题、迁移和限时表现仍待验证。";
+        report.nextQuestion = "这些文件里哪一份是你独立写的？当时最费时间的是想思路、实现还是调试？";
+        report.files.add(new ReviewedFile("binary_search.cpp", 42, 980));
+        report.files.add(new ReviewedFile("dfs_maze.cpp", 57, 1330));
+        report.files.add(new ReviewedFile("knapsack.cpp", 66, 1520));
+        report.files.add(new ReviewedFile("segment_tree.cpp", 88, 2140));
+        report.files.add(new ReviewedFile("math_number_theory.cpp", 51, 1180));
+        report.files.add(new ReviewedFile("string_kmp.cpp", 47, 1060));
+        report.topics.add(new CodeWorkspaceService.TopicCount("二分", 2));
+        report.topics.add(new CodeWorkspaceService.TopicCount("搜索", 1));
+        report.topics.add(new CodeWorkspaceService.TopicCount("动态规划", 1));
+        report.topics.add(new CodeWorkspaceService.TopicCount("数据结构", 1));
+        report.evidence.add(new CodeWorkspaceService.Evidence("二分", "binary_search.cpp", 18, "出现相关实现线索，需结合题意确认用途。"));
+        report.evidence.add(new CodeWorkspaceService.Evidence("搜索", "dfs_maze.cpp", 24, "出现相关实现线索，需结合题意确认用途。"));
+        report.evidence.add(new CodeWorkspaceService.Evidence("动态规划", "knapsack.cpp", 31, "出现相关实现线索，需结合题意确认用途。"));
+        report.evidence.add(new CodeWorkspaceService.Evidence("数据结构", "segment_tree.cpp", 40, "出现相关实现线索，需结合题意确认用途。"));
+        report.gaps.add("选一道未见过的同类题，记录独立完成情况、用时和卡点。");
+        db.update("INSERT INTO code_workspaces(user_id,id,revision,payload) VALUES(?,?,?,?)",
+                demoId, report.id, report.revision, encode(report));
+    }
+
+    /** 为演示学员补充教练记忆观察与训练事件，让记忆面板与时间线更完整。 */
+    private void seedDemoMemory(long demoId) {
+        long now = Instant.now().getEpochSecond();
+        String[][] observations = {
+                {"strength", "「二分」题能独立定位边界条件并一次通过", "来自演示复盘样本", "feedback"},
+                {"constraint", "CF handle 关联：DemoLearner", "用于同步公开提交记录", "profile"},
+                {"code_issue", "线段树实现中下标边界偶发越界", "来自目录扫描", "code_folder"},
+        };
+        for (String[] row : observations) {
+            String id = UUID.randomUUID().toString();
+            String stamp = Instant.now().toString();
+            db.update("INSERT INTO observations(id,user_id,kind,statement,detail,source_type,source_id,weight,active,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,1,?,?)",
+                    id, demoId, row[0], row[1], row[2], row[3], null, 1.0, stamp, stamp);
+        }
+        String[][] events = {
+                {"sync", "开始同步 CF 公开提交记录（完整）"},
+                {"assessment", "限时短测通过 3/3 道题"},
+                {"assessment", "限时短测通过 1/3 道题"},
+                {"plan", "生成本周计划 v1，共 6 个任务"},
+        };
+        long eventSeq = 0;
+        for (String[] row : events) {
+            db.update("INSERT INTO training_events(id,user_id,type,summary,payload,created_at) VALUES(?,?,?,?,?,?)",
+                    UUID.randomUUID().toString(), demoId, row[0], row[1], null,
+                    Instant.ofEpochSecond(now - eventSeq * 3600).toString());
+            eventSeq++;
+        }
     }
 }
