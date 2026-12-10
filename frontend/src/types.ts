@@ -54,6 +54,7 @@ export interface Feedback {
   causes?: string[]
   editorialNotes?: string
   mistakeNote?: string
+  hintLevelUsed?: number
 }
 export interface Proposal {
   id: string
@@ -129,6 +130,8 @@ export interface AppState {
   workspace: Workspace
   username: string
   demo: boolean
+  demoIsolated?: boolean
+  handleVerified?: boolean
   problems: Problem[]
   solvedIds: string[]
   aiConfigured: boolean
@@ -321,4 +324,282 @@ export interface CodeReview {
   high: number
   medium: number
   low: number
+}
+
+export interface CfVerification {
+  handle: string
+  verified: boolean
+  token: string | null
+  problemId: string | null
+  problemUrl: string | null
+  instruction?: string
+  expiresAt: string | null
+  verifiedAt: string | null
+  message?: string
+}
+
+export interface JudgeStatus {
+  available: boolean
+  compiler: string
+  version: string
+  standard: string
+  localhostOnly: boolean
+}
+
+export interface JudgeCaseInput {
+  input: string
+  expectedOutput: string
+}
+
+export interface JudgeCaseResult {
+  caseNumber: number
+  verdict: string
+  stdout: string
+  stderr: string
+  timeMs: number
+  exitCode: number | null
+  message: string
+  outputTruncated: boolean
+}
+
+export interface JudgeRunResult {
+  verdict: string
+  compileOutput: string
+  cases: JudgeCaseResult[]
+  maxTimeMs: number
+  passedCount: number
+  totalCount: number
+}
+
+export interface StressResult {
+  verdict: string
+  roundsCompleted: number
+  totalRounds: number
+  failedProgram?: string
+  compileOutput?: string
+  failingInput?: string
+  bruteOutput?: string
+  fastOutput?: string
+  fastTimeMs?: number
+  bruteTimeMs?: number
+  diagnosis?: string
+  engine?: string
+}
+
+export interface JudgeHistoryEntry {
+  id: string
+  mode: string
+  problemId: string | null
+  taskId: string | null
+  verdict: string
+  summary: string
+  elapsedMs: number
+  createdAt: string
+}
+
+export interface HintLevel {
+  level: number
+  title: string
+  content: string | null
+  unlockedAt?: string
+}
+
+export interface HintState {
+  problemId: string
+  problemTitle: string
+  maxLevelUnlocked: number
+  levels: HintLevel[]
+  outcomeCap: string
+  engine: string
+}
+
+export interface ReviewItem {
+  problem: Problem
+  stage: number
+  intervalDays: number
+  dueAt: string
+  overdueDays: number
+  lastOutcome: string
+  causes: string[]
+  note: string
+  reviewCount: number
+  status: string
+}
+
+export interface ReviewDue {
+  dueCount: number
+  upcomingCount: number
+  masteredCount: number
+  dueItems: ReviewItem[]
+  upcomingItems: ReviewItem[]
+}
+
+export interface ReviewMistakes {
+  causeCounts: Record<string, number>
+  items: ReviewItem[]
+}
+
+export interface ContestPreset {
+  mode: string
+  title: string
+  durationMinutes: number
+  count: number
+}
+
+export interface ContestProblem {
+  problem: Problem
+  wrongAttempts: number
+  solved: boolean
+  solvedAtSeconds: number | null
+  penaltyMinutes: number
+  note: string
+  source: string | null
+  attemptTimes: number[]
+}
+
+export interface TimeAllocation {
+  problemId: string
+  title: string
+  minutes: number
+  solvedAtSeconds: number | null
+  solved: boolean
+}
+
+export interface ContestDto {
+  id: string
+  title: string
+  category: string
+  durationMinutes: number
+  startedAt: number
+  endsAt: number
+  finishedAt: number | null
+  status: string
+  problems: ContestProblem[]
+  solvedCount: number
+  totalPenaltyMinutes: number
+  estimatedPerformance: number | null
+  timeAllocation: TimeAllocation[]
+  bottlenecks: string[]
+  followUpTopics: string[]
+  debrief: string | null
+}
+
+export interface ContestsPayload {
+  active: ContestDto | null
+  history: ContestDto[]
+  presets: ContestPreset[]
+}
+
+export interface AtCoderEntry {
+  submissionId: number
+  problemId: string
+  contestId: string
+  title: string
+  verdict: string
+  submittedAt: number
+  difficulty: number | null
+  url: string
+}
+
+export interface AtCoderOverview {
+  handle: string
+  syncedAt: string | null
+  submissionCount: number
+  solvedCount: number
+  recentSolved: AtCoderEntry[]
+}
+
+export interface GrowthReport {
+  period: string
+  generatedAt: string
+  learnerName: string
+  trainingLevel: number
+  solvedCount: number
+  cfSolvedTotal: number
+  atcoderSolvedTotal: number
+  trainedMinutes: number
+  independentRate: number
+  utilityDelta: number
+  utilityTrend: UtilityBucket[]
+  topicRadar: { area: string; level: number | null; independentRate: number; samples: number }[]
+  mistakeSummary: {
+    causeCounts: Record<string, number>
+    recurringMistakes: { name: string; count: number; lastProblem: string; lastNote: string; reminder: string }[]
+  }
+  reviewStats: { dueCount: number; masteredCount: number }
+  highlights: string[]
+  nextFocus: string[]
+  coachSummary: string
+  markdown: string
+}
+
+export interface TeamSummary {
+  id: string
+  name: string
+  inviteCode: string
+  description: string
+  myRole: string
+  memberCount: number
+}
+
+export interface TeamMember {
+  userId: number
+  name: string
+  handle: string
+  handleVerified: boolean
+  role: string
+  joinedAt: string
+}
+
+export interface TeamLeader {
+  userId: number
+  name: string
+  handle: string
+  handleVerified: boolean
+  solvedCount: number
+  weeklyMinutes: number
+  avgUtility: number
+  independentRate: number
+}
+
+export interface TeamHeatmapRow {
+  userId: number
+  name: string
+  levels: Record<string, number | null>
+}
+
+export interface TeamAssignment {
+  id: string
+  title: string
+  description: string
+  dueDate: string | null
+  problems: Problem[]
+  completionByMember: Record<string, number>
+}
+
+export interface TeamDetail {
+  id: string
+  name: string
+  inviteCode: string
+  description: string
+  myRole: string
+  members: TeamMember[]
+  leaderboard: TeamLeader[]
+  heatmapTopics: string[]
+  heatmap: TeamHeatmapRow[]
+  assignments: TeamAssignment[]
+}
+
+export interface AgentToolCall {
+  tool: string
+  reason: string
+  summary: string
+}
+
+export interface AgentReply {
+  answer: string
+  engine: string
+  toolCalls: AgentToolCall[]
+  suggestedProblems: Problem[]
+  suggestedActions: string[]
 }

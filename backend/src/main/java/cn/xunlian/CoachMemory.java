@@ -5,6 +5,7 @@ import org.springframework.stereotype.Service;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 import static cn.xunlian.Models.*;
 
@@ -29,12 +30,13 @@ public class CoachMemory {
     public List<String> observeFeedback(long userId, Feedback feedback, Problem problem) {
         List<String> tags = new ArrayList<>();
         String topic = problem == null || problem.tags.isEmpty() ? "" : problem.tags.get(0);
-        for (Nlp.Cause cause : Nlp.causes(feedback.note)) {
+        String evidence = (Objects.toString(feedback.note, "") + " " + Objects.toString(feedback.mistakeNote, "")).strip();
+        for (Nlp.Cause cause : Nlp.causes(evidence)) {
             tags.add(cause.tag());
             String statement = (topic.isBlank() ? "近期训练" : "「" + topic + "」训练")
                     + "中容易在" + cause.tag() + "上出错";
             String detail = "来自 " + (problem == null ? feedback.problemId : problem.code)
-                    + " 的复盘：" + clamp(feedback.note, 60);
+                    + " 的复盘：" + clamp(evidence, 60);
             memory.upsert(userId, "error_pattern", statement, detail, "feedback", feedback.id, cause.weight());
         }
         if (problem != null && problem.minutes > 0 && feedback.minutes > 0
@@ -73,6 +75,12 @@ public class CoachMemory {
 
     public void event(long userId, String type, String summary) {
         memory.event(userId, type, summary, null);
+    }
+
+    static String outcomeLabel(String outcome) {
+        if ("independent".equals(outcome)) return "独立完成";
+        if ("editorial".equals(outcome)) return "参考题解";
+        return "仍在探索";
     }
 
     private String clamp(String text, int limit) {

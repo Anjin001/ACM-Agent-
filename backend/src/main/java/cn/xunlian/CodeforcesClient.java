@@ -168,7 +168,7 @@ public class CodeforcesClient {
         return problem;
     }
 
-    private synchronized JsonNode request(String method) throws Exception {
+    synchronized JsonNode request(String method) throws Exception {
         long delay = interval - (System.currentTimeMillis() - lastRequest);
         if (delay > 0) Thread.sleep(delay);
         lastRequest = System.currentTimeMillis();

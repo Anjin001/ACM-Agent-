@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
@@ -7,5 +7,10 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: { '/api': 'http://127.0.0.1:18080' },
+  },
+  test: {
+    environment: 'jsdom',
+    globals: true,
+    include: ['src/**/*.test.ts'],
   },
 })

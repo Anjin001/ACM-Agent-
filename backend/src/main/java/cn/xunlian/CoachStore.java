@@ -13,42 +13,66 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.time.Clock;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
 import java.time.DayOfWeek;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 import static cn.xunlian.Models.*;
 
 @Repository
 @DependsOnDatabaseInitialization
 public class CoachStore {
+    private static final String REVISION_CONFLICT = "数据已有更新，请刷新后重试";
+    private static final List<String> DEMO_DATA_TABLES = List.of("workspace_tasks", "workspace_feedback",
+            "cf_submissions", "observations", "training_events", "code_reviews", "code_workspaces", "cf_verifications",
+            "judge_runs", "problem_hints", "review_schedules", "virtual_contests", "atcoder_accounts", "atcoder_submissions",
+            "team_members");
+    private static final String DEMO_TEAMMATE_PREFIX = "demo-member#";
+    private static final SecureRandom INVITES = new SecureRandom();
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final DatabaseMigrator migrator;
+    private final Clock clock;
+    private final AtomicInteger demoCreations = new AtomicInteger();
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private volatile List<Problem> catalog = List.of();
     private volatile Map<String, Problem> catalogById = Map.of();
 
-    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx) {
+    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx, DatabaseMigrator migrator, Clock clock) {
         this.db = db;
         this.json = json;
         this.tx = tx;
+        this.migrator = migrator;
+        this.clock = clock;
     }
 
     @PostConstruct
     void initialize() throws Exception {
-        List<Problem> seed = json.readValue(new ClassPathResource("catalog.json").getInputStream(), new TypeReference<>() {});
-        saveProblems(seed);
-        if (accountByName("demo") == null) {
-            createAccount("demo", UUID.randomUUID().toString(), true);
-            Account demo = accountByName("demo");
-            seedDemoCfSubmissions(demo.id());
-            seedDemoCodeWorkspace(demo.id());
-            seedDemoMemory(demo.id());
+        migrator.migrate();
+        try (var catalogStream = new ClassPathResource("catalog.json").getInputStream()) {
+            List<Problem> seed = json.readValue(catalogStream, new TypeReference<>() {});
+            saveProblems(seed);
         }
+        pruneExpiredDemos();
+        if (accountByName("demo") == null) {
+            tx.executeWithoutResult(status -> {
+                Account demo = createAccount("demo", UUID.randomUUID().toString(), true);
+                seedDemoCfSubmissions(demo.id());
+                seedDemoCodeWorkspace(demo.id());
+                seedDemoMemory(demo.id());
+            });
+        }
+        backfillWorkspaceRows();
     }
 
     public Account accountByName(String username) {
@@ -58,22 +82,23 @@ public class CoachStore {
     }
 
     public Account account(long id) {
-        return db.query("SELECT * FROM accounts WHERE id=?", (rs, row) ->
-                new Account(rs.getLong("id"), rs.getString("username"), rs.getString("password_hash"), rs.getBoolean("demo")), id)
-                .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请重新登录"));
+        Account account = findAccount(id);
+        if (account == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请重新登录");
+        return account;
     }
 
-    public synchronized Account createAccount(String username, String password, boolean demo) {
+    Account findAccount(long id) {
+        return db.query("SELECT * FROM accounts WHERE id=?", (rs, row) ->
+                new Account(rs.getLong("id"), rs.getString("username"), rs.getString("password_hash"), rs.getBoolean("demo")), id)
+                .stream().findFirst().orElse(null);
+    }
+
+    public Account createAccount(String username, String password, boolean demo) {
+        String hash = passwords.encode(password);
+        Workspace workspace = demo ? demoWorkspace() : new Workspace();
+        if (!demo) workspace.profile.name = username;
         try {
-            return tx.execute(status -> {
-                db.update("INSERT INTO accounts(username,password_hash,demo) VALUES(?,?,?)", username, passwords.encode(password), demo);
-                Account account = accountByName(username);
-                Workspace state = demo ? demoWorkspace() : new Workspace();
-                // 新账号默认用用户名当昵称，避免所有新账号都显示“新同学”。
-                if (!demo) state.profile.name = username;
-                db.update("INSERT INTO workspaces(user_id,revision,payload) VALUES(?,0,?)", account.id(), encode(state));
-                return account;
-            });
+            return tx.execute(status -> insertAccount(username, hash, demo, workspace));
         } catch (DuplicateKeyException ex) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "用户名已被使用");
         } catch (org.springframework.dao.DataAccessException ex) {
@@ -83,6 +108,220 @@ public class CoachStore {
             }
             throw ex;
         }
+    }
+
+    private Account insertAccount(String username, String hash, boolean demo, Workspace workspace) {
+        db.update("INSERT INTO accounts(username,password_hash,demo) VALUES(?,?,?)", username, hash, demo);
+        Account account = accountByName(username);
+        db.update("INSERT INTO workspaces(user_id,revision,payload) VALUES(?,0,?)", account.id(), encode(workspace));
+        insertTaskRows(account.id(), workspace.plan);
+        insertFeedbackRows(account.id(), workspace.feedback);
+        return account;
+    }
+
+    Account createEphemeralDemo(Long previousId) {
+        Account template = accountByName("demo");
+        Workspace workspace = snapshot(template.id()).workspace();
+        Map<String, String> feedbackIds = new HashMap<>();
+        for (Feedback feedback : workspace.feedback) {
+            if (feedback.id != null) {
+                String previous = feedback.id;
+                feedback.id = UUID.randomUUID().toString();
+                feedbackIds.put(previous, feedback.id);
+            }
+        }
+        workspace.feedback.add(demoFeedback("CF-71-A", "independent", 18, "先写出最短输入的预期缩写。", 1));
+        workspace.feedback.add(demoFeedback("CF-158-A", "editorial", 35, "参考题解才发现相同分值和零分的边界。", 2));
+        workspace.feedback.add(demoFeedback("CF-231-A", "independent", 22, "独立完成，用真值计数化简判断。", 4));
+        // Drop UUID separators to fit the existing MySQL username column.
+        String username = "demo#" + UUID.randomUUID().toString().replace("-", "");
+        Account demo = tx.execute(status -> {
+            Account account = insertAccount(username, template.passwordHash(), true, workspace);
+            db.update("INSERT INTO ephemeral_demos(user_id,created_at) VALUES(?,?)", account.id(), clock.instant().getEpochSecond());
+            cloneDemoData(template.id(), account.id(), feedbackIds);
+            seedDemoPlatformData(account);
+            if (previousId != null) deleteEphemeralDemo(previousId);
+            return account;
+        });
+        if (demoCreations.incrementAndGet() % 50 == 0) pruneExpiredDemos();
+        return demo;
+    }
+
+    private void cloneDemoData(long templateId, long userId, Map<String, String> feedbackIds) {
+        db.update("""
+                INSERT INTO cf_submissions(user_id,handle,submission_id,problem_id,verdict,submitted_at)
+                SELECT ?,handle,submission_id,problem_id,verdict,submitted_at FROM cf_submissions WHERE user_id=?
+                """, userId, templateId);
+        db.update("""
+                INSERT INTO code_workspaces(user_id,id,revision,payload)
+                SELECT ?,id,revision,payload FROM code_workspaces WHERE user_id=?
+                """, userId, templateId);
+        db.queryForList("SELECT * FROM observations WHERE user_id=?", templateId).forEach(row -> {
+            Object sourceId = row.get("source_id");
+            if ("feedback".equals(row.get("source_type")) && feedbackIds.containsKey(sourceId)) {
+                sourceId = feedbackIds.get(sourceId);
+            }
+            db.update("""
+                    INSERT INTO observations(id,user_id,kind,statement,detail,source_type,source_id,weight,active,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    """, UUID.randomUUID().toString(), userId, row.get("kind"), row.get("statement"), row.get("detail"),
+                    row.get("source_type"), sourceId, row.get("weight"), row.get("active"), row.get("created_at"), row.get("updated_at"));
+        });
+        db.queryForList("SELECT * FROM training_events WHERE user_id=?", templateId).forEach(row -> db.update("""
+                INSERT INTO training_events(id,user_id,type,summary,payload,created_at) VALUES(?,?,?,?,?,?)
+                """, UUID.randomUUID().toString(), userId, row.get("type"), row.get("summary"), row.get("payload"), row.get("created_at")));
+    }
+
+    void pruneExpiredDemos() {
+        long cutoff = clock.instant().minus(Duration.ofHours(24)).getEpochSecond();
+        List<Long> expired = db.queryForList("SELECT user_id FROM ephemeral_demos WHERE created_at<? ORDER BY user_id", Long.class, cutoff);
+        expired.forEach(id -> tx.executeWithoutResult(status -> deleteEphemeralDemo(id)));
+    }
+
+    private void deleteEphemeralDemo(long userId) {
+        if (db.update("DELETE FROM ephemeral_demos WHERE user_id=?", userId) == 0) return;
+        db.update("UPDATE workspaces SET revision=revision WHERE user_id=?", userId);
+        db.update("UPDATE teams SET invite_code=invite_code WHERE coach_user_id=?", userId);
+        List<Long> teammates = db.queryForList("""
+                SELECT DISTINCT a.id FROM accounts a JOIN team_members m ON m.user_id=a.id
+                JOIN teams t ON t.id=m.team_id WHERE t.coach_user_id=? AND a.demo=TRUE AND a.username LIKE ?
+                """, Long.class, userId, DEMO_TEAMMATE_PREFIX + "%");
+        db.update("DELETE FROM team_assignments WHERE team_id IN (SELECT id FROM teams WHERE coach_user_id=?)", userId);
+        db.update("DELETE FROM team_members WHERE team_id IN (SELECT id FROM teams WHERE coach_user_id=?)", userId);
+        db.update("DELETE FROM teams WHERE coach_user_id=?", userId);
+        teammates.forEach(this::deleteDemoAccountRows);
+        deleteDemoAccountRows(userId);
+    }
+
+    private void deleteDemoAccountRows(long userId) {
+        db.update("DELETE FROM workspaces WHERE user_id=?", userId);
+        for (String table : DEMO_DATA_TABLES) db.update("DELETE FROM " + table + " WHERE user_id=?", userId);
+        db.update("DELETE FROM accounts WHERE id=?", userId);
+    }
+
+    String insertTeam(long coachId, String name, String description) {
+        String id = UUID.randomUUID().toString();
+        String now = clock.instant().toString();
+        for (int attempt = 0; attempt < 5; attempt++) {
+            StringBuilder code = new StringBuilder(8);
+            for (int i = 0; i < 8; i++) code.append((char) ('A' + INVITES.nextInt(26)));
+            try {
+                db.update("INSERT INTO teams(id,name,invite_code,coach_user_id,description,created_at) VALUES(?,?,?,?,?,?)",
+                        id, name, code.toString(), coachId, description, now);
+            } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+                if (db.queryForList("SELECT id FROM teams WHERE invite_code=?", String.class, code.toString()).isEmpty()) throw ex;
+                continue;
+            }
+            db.update("INSERT INTO team_members(team_id,user_id,role,joined_at) VALUES(?,?,'coach',?)", id, coachId, now);
+            return id;
+        }
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "暂时无法生成队伍邀请码，请重试");
+    }
+
+    private Feedback demoFeedback(String problemId, String outcome, int minutes, String note, int daysAgo) {
+        Feedback feedback = new Feedback();
+        feedback.id = UUID.randomUUID().toString();
+        feedback.problemId = problemId;
+        feedback.outcome = outcome;
+        feedback.minutes = minutes;
+        feedback.note = note;
+        feedback.causes = Nlp.causes(note).stream().map(Nlp.Cause::tag).toList();
+        feedback.createdAt = clock.instant().minus(Duration.ofDays(daysAgo)).toString();
+        return feedback;
+    }
+
+    private void seedDemoPlatformData(Account demo) {
+        long userId = demo.id();
+        Instant now = clock.instant();
+        List<DemoReview> reviews = List.of(
+                new DemoReview("CF-158-A", 2, 3, -2, "editorial", "边界条件", "检查满分线是否包含同分选手。", 0, "active"),
+                new DemoReview("CF-1249-B2", 1, 1, -1, "stuck", "状态定义", "画一个小置换环，验证每次移动后的状态。", 1, "active"),
+                new DemoReview("LG-P2249", 2, 3, 1, "editorial", "边界条件", "重写查找首个等于目标值的位置。", 0, "active"),
+                new DemoReview("CF-1182-B", 4, 14, 5, "remembered", "遗漏情况", "用最小十字和多余星号验证。", 2, "active"),
+                new DemoReview("CF-706-B", 5, 30, 20, "remembered", "边界条件", "已能独立写出右边界二分。", 5, "mastered"));
+        for (DemoReview item : reviews) {
+            db.update("""
+                    INSERT INTO review_schedules(user_id,problem_id,stage,interval_days,due_at,last_outcome,causes,note,
+                        review_count,status,last_reviewed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, userId, item.problemId(), item.stage(), item.interval(), now.plus(Duration.ofDays(item.daysUntilDue())).toString(),
+                    item.outcome(), encode(List.of(item.cause())), item.note(), item.count(), item.status(),
+                    item.count() == 0 ? null : now.minus(Duration.ofDays(7)).toString(), now.toString());
+        }
+        seedDemoContest(userId, now);
+        seedDemoAtCoder(userId, now);
+        seedDemoTeam(demo, now);
+    }
+
+    private record DemoReview(String problemId, int stage, int interval, int daysUntilDue, String outcome,
+                              String cause, String note, int count, String status) {}
+
+    private void seedDemoContest(long userId, Instant now) {
+        VirtualContestService.ContestDto contest = new VirtualContestService.ContestDto();
+        contest.id = UUID.randomUUID().toString();
+        contest.title = "春训模拟赛 · 二分与双指针";
+        contest.category = "div3";
+        contest.durationMinutes = 90;
+        contest.startedAt = now.minus(Duration.ofDays(3)).getEpochSecond();
+        contest.endsAt = contest.startedAt + 5400;
+        contest.finishedAt = contest.endsAt;
+        contest.status = "finished";
+        for (String id : List.of("CF-71-A", "CF-706-B", "CF-474-B", "CF-279-B")) {
+            contest.problems.add(new VirtualContestService.ContestProblem(Objects.requireNonNull(problem(id))));
+        }
+        contest.problems.get(0).mark("solved", 480, "manual", "先实现再补边界样例");
+        contest.problems.get(1).mark("wrong", 1080, "manual", "同价商品没有全部计入");
+        contest.problems.get(1).mark("solved", 1860, "manual", "改用 upper_bound");
+        contest.problems.get(2).mark("wrong", 3700, "manual", "前缀和下标错一位");
+        VirtualContestService.summarize(contest, 1280);
+        db.update("""
+                INSERT INTO virtual_contests(id,user_id,title,category,duration_minutes,started_at,ends_at,finished_at,status,payload)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, contest.id, userId, contest.title, contest.category, contest.durationMinutes, contest.startedAt,
+                contest.endsAt, contest.finishedAt, contest.status, encode(contest));
+    }
+
+    private void seedDemoAtCoder(long userId, Instant now) {
+        db.update("INSERT INTO atcoder_accounts(user_id,handle,synced_at,submission_count,solved_count) VALUES(?,?,?,?,?)",
+                userId, "XunlianDemo", now.toString(), 4, 3);
+        String[][] tasks = {{"abc350_a", "Past ABCs", "AC"}, {"abc350_b", "Dentist Aoki", "AC"},
+                {"abc350_c", "Sort", "WA"}, {"abc350_c", "Sort", "AC"}};
+        for (int i = 0; i < tasks.length; i++) {
+            String[] task = tasks[i];
+            db.update("""
+                    INSERT INTO atcoder_submissions(user_id,submission_id,problem_id,contest_id,title,verdict,submitted_at,difficulty,url)
+                    VALUES(?,?,?,?,?,?,?,?,?)
+                    """, userId, i + 1, task[0], "abc350", task[1], task[2], now.minus(Duration.ofHours(80 - i * 9L)).getEpochSecond(),
+                    i < 2 ? 100 + i * 180 : 510, "https://atcoder.jp/contests/abc350/tasks/" + task[0]);
+        }
+    }
+
+    private void seedDemoTeam(Account demo, Instant now) {
+        String teamId = insertTeam(demo.id(), "ACM 校队春训一组", "每周完成专题训练，周末一起复盘虚拟赛。");
+        String[] names = {"林予安", "陈嘉禾", "周小满"};
+        String[][] exercises = {{"CF-706-B", "CF-474-B", "CF-279-B", "CF-4-A", "CF-71-A"},
+                {"CF-1100-B", "CF-1016-B", "CF-1003-C", "CF-279-B", "CF-158-A"},
+                {"CF-1037-C", "CF-1176-C", "CF-1182-B", "CF-474-B", "CF-231-A"}};
+        for (int i = 0; i < names.length; i++) {
+            Workspace learner = new Workspace();
+            learner.profile.name = names[i];
+            learner.profile.handle = "XunlianDemo" + (i + 1);
+            learner.profile.level = 1000 + i * 150;
+            for (int j = 0; j < exercises[i].length; j++) {
+                String outcome = j < 2 + i ? "independent" : j == 4 ? "stuck" : "editorial";
+                String note = "independent".equals(outcome) ? "写出思路和两个边界样例后独立通过。" : "边界条件漏判，需要限时重做。";
+                learner.feedback.add(demoFeedback(exercises[i][j], outcome, 24 + j * 5 + i * 3, note, j + 1));
+            }
+            Account teammate = insertAccount(DEMO_TEAMMATE_PREFIX + UUID.randomUUID().toString().replace("-", "").substring(0, 24),
+                    demo.passwordHash(), true, learner);
+            db.update("INSERT INTO team_members(team_id,user_id,role,joined_at) VALUES(?,?,'member',?)",
+                    teamId, teammate.id(), now.minus(Duration.ofDays(10 - i)).toString());
+        }
+        db.update("""
+                INSERT INTO team_assignments(id,team_id,title,description,problem_ids,due_date,created_at)
+                VALUES(?,?,?,?,?,?,?)
+                """, UUID.randomUUID().toString(), teamId, "第一周 · 二分边界", "提交后写出判定函数和一个容易漏掉的样例。",
+                encode(List.of("CF-706-B", "CF-474-B", "CF-279-B")),
+                LocalDate.ofInstant(now, ZoneId.of("Asia/Shanghai")).plusDays(4).toString(), now.toString());
     }
 
     public boolean verifyPassword(Account account, String password) {
@@ -95,8 +334,116 @@ public class CoachStore {
     }
 
     public void save(long userId, long revision, Workspace workspace) {
-        int count = db.update("UPDATE workspaces SET payload=?,revision=revision+1 WHERE user_id=? AND revision=?", encode(workspace), userId, revision);
-        if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, "数据已有更新，请刷新后重试");
+        tx.executeWithoutResult(status -> {
+            int count = db.update("UPDATE workspaces SET payload=?,revision=revision+1 WHERE user_id=? AND revision=?",
+                    encode(workspace), userId, revision);
+            if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT, REVISION_CONFLICT);
+            replaceWorkspaceRows(userId, workspace);
+        });
+    }
+
+    <T> T updateLatest(long userId, Function<Snapshot, T> update) {
+        return tx.execute(status -> {
+            // Claim the write before reading so a simultaneous sync cannot invalidate the feedback revision.
+            int count = db.update("UPDATE workspaces SET revision=revision+1 WHERE user_id=?", userId);
+            if (count != 1) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请重新登录");
+            Snapshot latest = snapshot(userId);
+            T result = update.apply(new Snapshot(latest.revision() - 1, latest.workspace()));
+            persistClaimedWorkspace(userId, latest.workspace());
+            return result;
+        });
+    }
+
+    Snapshot lockWorkspace(long userId) {
+        db.update("UPDATE workspaces SET revision=revision WHERE user_id=?", userId);
+        if (findAccount(userId) == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请重新登录");
+        return snapshot(userId);
+    }
+
+    private void persistClaimedWorkspace(long userId, Workspace workspace) {
+        db.update("UPDATE workspaces SET payload=? WHERE user_id=?", encode(workspace), userId);
+        replaceWorkspaceRows(userId, workspace);
+    }
+
+    private void backfillWorkspaceRows() {
+        for (long userId : db.queryForList("SELECT user_id FROM workspaces", Long.class)) {
+            tx.executeWithoutResult(status -> {
+                Workspace workspace = lockWorkspace(userId).workspace();
+                int taskCount = db.queryForObject("SELECT COUNT(*) FROM workspace_tasks WHERE user_id=?", Integer.class, userId);
+                int feedbackCount = db.queryForObject("SELECT COUNT(*) FROM workspace_feedback WHERE user_id=?", Integer.class, userId);
+                if (taskCount != (workspace.plan == null ? 0 : workspace.plan.tasks.size())) replaceTaskRows(userId, workspace.plan);
+                if (feedbackCount != workspace.feedback.size()) replaceFeedbackRows(userId, workspace.feedback);
+            });
+        }
+    }
+
+    private void replaceWorkspaceRows(long userId, Workspace workspace) {
+        replaceTaskRows(userId, workspace.plan);
+        replaceFeedbackRows(userId, workspace.feedback);
+    }
+
+    private void replaceTaskRows(long userId, Plan plan) {
+        db.update("DELETE FROM workspace_tasks WHERE user_id=?", userId);
+        insertTaskRows(userId, plan);
+    }
+
+    private void insertTaskRows(long userId, Plan plan) {
+        if (plan == null) return;
+        String updatedAt = clock.instant().toString();
+        db.batchUpdate("""
+                INSERT INTO workspace_tasks(user_id,task_id,week_start,problem_id,day_index,minutes,status,reason,updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                """, plan.tasks, 500, (ps, task) -> {
+            ps.setLong(1, userId);
+            ps.setString(2, task.id);
+            ps.setString(3, Objects.toString(plan.weekStart, ""));
+            ps.setString(4, task.problemId);
+            ps.setInt(5, task.day);
+            ps.setInt(6, task.minutes);
+            ps.setString(7, task.status);
+            ps.setString(8, task.reason);
+            ps.setString(9, updatedAt);
+        });
+    }
+
+    private void replaceFeedbackRows(long userId, List<Feedback> feedback) {
+        db.update("DELETE FROM workspace_feedback WHERE user_id=?", userId);
+        insertFeedbackRows(userId, feedback);
+    }
+
+    private void insertFeedbackRows(long userId, List<Feedback> feedback) {
+        List<Object[]> rows = new ArrayList<>(feedback.size());
+        for (int i = 0; i < feedback.size(); i++) {
+            Feedback item = feedback.get(i);
+            // Old payloads can lack IDs or timestamps. Keep their JSON intact during backfill.
+            String id = item.id;
+            if (id == null || id.isBlank()) {
+                id = UUID.nameUUIDFromBytes(("legacy-feedback:" + userId + ":" + i).getBytes(StandardCharsets.UTF_8)).toString();
+            }
+            rows.add(new Object[]{id, userId, item.taskId, item.problemId, item.outcome, item.minutes, item.note,
+                    item.editorialNotes, item.mistakeNote, encode(item.causes), Objects.toString(item.createdAt, "")});
+        }
+        db.batchUpdate("""
+                INSERT INTO workspace_feedback(id,user_id,task_id,problem_id,outcome,minutes,note,editorial_notes,mistake_note,causes,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """, rows);
+    }
+
+    public List<Map<String, Object>> queryTaskRows(long userId) {
+        return db.queryForList("SELECT * FROM workspace_tasks WHERE user_id=? ORDER BY day_index,task_id", userId);
+    }
+
+    public List<Map<String, Object>> queryFeedbackRows(long userId) {
+        return db.queryForList("SELECT * FROM workspace_feedback WHERE user_id=? ORDER BY created_at,id", userId);
+    }
+
+    Map<String, Boolean> feedbackCompletion(long userId) {
+        Map<String, Boolean> completion = new HashMap<>();
+        db.query("""
+                SELECT problem_id, MAX(CASE WHEN outcome<>'stuck' THEN 1 ELSE 0 END) AS completed
+                FROM workspace_feedback WHERE user_id=? GROUP BY problem_id
+                """, rs -> { completion.put(rs.getString("problem_id"), rs.getBoolean("completed")); }, userId);
+        return completion;
     }
 
     public synchronized void saveProblems(List<Problem> problems) {
@@ -201,38 +548,49 @@ public class CoachStore {
         return new HashSet<>(db.queryForList("SELECT DISTINCT problem_id FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?) AND verdict='OK'", String.class, userId, handle));
     }
 
-    public synchronized void saveSync(long userId, String handle, List<Submission> submissions, SyncInfo info) {
-        tx.executeWithoutResult(status -> {
+    public void saveSync(long userId, String handle, List<Submission> submissions, SyncInfo info) {
+        for (int retry = 0; retry <= 3; retry++) {
             Snapshot snapshot = snapshot(userId);
             if (!snapshot.workspace().profile.handle.equalsIgnoreCase(handle)) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "CF handle 已更改，请重新同步");
             }
-            Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
-            List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
-            List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
-            // Merge the fetched window, retaining older records and refreshing rejudged verdicts.
-            db.batchUpdate("INSERT INTO cf_submissions(user_id,handle,submission_id,problem_id,verdict,submitted_at) VALUES(?,?,?,?,?,?)", fresh, 500, (ps, submission) -> {
-                ps.setLong(1, userId);
-                ps.setString(2, handle);
-                ps.setLong(3, submission.id());
-                ps.setString(4, submission.problemId());
-                ps.setString(5, submission.verdict());
-                ps.setLong(6, submission.createdAt());
-            });
-            db.batchUpdate("UPDATE cf_submissions SET verdict=?,handle=? WHERE user_id=? AND submission_id=?", updates, 500, (ps, submission) -> {
-                ps.setString(1, submission.verdict());
-                ps.setString(2, handle);
-                ps.setLong(3, userId);
-                ps.setLong(4, submission.id());
-            });
-            Workspace workspace = snapshot.workspace();
-            info.submissionCount = db.queryForObject("SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)", Integer.class, userId, handle);
-            workspace.sync = info;
-            Set<String> solved = solved(userId, handle);
-            info.solvedCount = solved.size();
-            alignSyncedTasks(userId, workspace);
-            workspace.proposal = null;
-            save(userId, snapshot.revision(), workspace);
+            boolean saved = Boolean.TRUE.equals(tx.execute(status -> {
+                int count = db.update("UPDATE workspaces SET revision=revision+1 WHERE user_id=? AND revision=?",
+                        userId, snapshot.revision());
+                if (count == 0) return false;
+                mergeSubmissions(userId, handle, submissions);
+                Workspace workspace = snapshot.workspace();
+                info.submissionCount = db.queryForObject("SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)",
+                        Integer.class, userId, handle);
+                info.solvedCount = solved(userId, handle).size();
+                workspace.sync = info;
+                alignSyncedTasks(userId, workspace);
+                workspace.proposal = null;
+                persistClaimedWorkspace(userId, workspace);
+                return true;
+            }));
+            if (saved) return;
+        }
+        throw new ResponseStatusException(HttpStatus.CONFLICT, REVISION_CONFLICT);
+    }
+
+    private void mergeSubmissions(long userId, String handle, List<Submission> submissions) {
+        Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
+        List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
+        List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
+        db.batchUpdate("INSERT INTO cf_submissions(user_id,handle,submission_id,problem_id,verdict,submitted_at) VALUES(?,?,?,?,?,?)", fresh, 500, (ps, submission) -> {
+            ps.setLong(1, userId);
+            ps.setString(2, handle);
+            ps.setLong(3, submission.id());
+            ps.setString(4, submission.problemId());
+            ps.setString(5, submission.verdict());
+            ps.setLong(6, submission.createdAt());
+        });
+        db.batchUpdate("UPDATE cf_submissions SET verdict=?,handle=? WHERE user_id=? AND submission_id=?", updates, 500, (ps, submission) -> {
+            ps.setString(1, submission.verdict());
+            ps.setString(2, handle);
+            ps.setLong(3, userId);
+            ps.setLong(4, submission.id());
         });
     }
 

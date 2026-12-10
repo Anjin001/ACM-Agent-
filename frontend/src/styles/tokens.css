@@ -1,0 +1,109 @@
+/* Core design tokens for Xunlian ACM Workbench */
+:root {
+  --canvas: #f3f6fa;
+  --surface: #ffffff;
+  --surface-subtle: #f8fafd;
+  --line: #dce4f0;
+  --line-strong: #c6d2e4;
+  --ink: #162033;
+  --ink-muted: #5c6b82;
+  --cobalt: #2350d2;
+  --cobalt-soft: #ebf0ff;
+  --verdict-ac: #0d8a52;
+  --verdict-ac-bg: #e6f6ee;
+  --verdict-wa: #c93b2b;
+  --verdict-wa-bg: #fdeceb;
+  --verdict-tle: #b76e00;
+  --verdict-tle-bg: #fff4e0;
+  --verdict-ce: #6d28d9;
+  --verdict-ce-bg: #f3ecff;
+  --editor-bg: #101726;
+  --editor-surface: #172136;
+  --editor-ink: #e5edf9;
+  --editor-muted: #8a9bb8;
+  --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', monospace;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.verdict-pill.AC {
+  background: var(--verdict-ac-bg);
+  color: var(--verdict-ac);
+}
+.verdict-pill.WA,
+.verdict-pill.RE {
+  background: var(--verdict-wa-bg);
+  color: var(--verdict-wa);
+}
+.verdict-pill.TLE {
+  background: var(--verdict-tle-bg);
+  color: var(--verdict-tle);
+}
+.verdict-pill.CE {
+  background: var(--verdict-ce-bg);
+  color: var(--verdict-ce);
+}
+.verdict-pill.RAN {
+  background: var(--cobalt-soft);
+  color: var(--cobalt);
+}
+
+.verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--verdict-ac-bg);
+  color: var(--verdict-ac);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.nav-section-title {
+  margin: 14px 12px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8b96a8;
+  letter-spacing: 0.04em;
+}
+
+.nav-badge-alert {
+  margin-left: auto;
+  background: #fdeceb;
+  color: #c93b2b;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+@media print {
+  .sidebar,
+  .topbar,
+  .page-footer,
+  .no-print {
+    display: none !important;
+  }
+  .main-shell {
+    margin-left: 0 !important;
+  }
+  main {
+    padding: 0 !important;
+    max-width: 100% !important;
+  }
+}

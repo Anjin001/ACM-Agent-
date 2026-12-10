@@ -29,6 +29,18 @@ public class CodeReviewer {
     private static final Pattern DOUBLE_VAR = Pattern.compile("\\bdouble\\s+([A-Za-z_]\\w*)");
     private static final Pattern ARRAY_SIZE = Pattern.compile("const\\s+int\\s+[A-Za-z_]\\w*\\s*=\\s*([0-9]{1,6})");
     private static final Pattern UPPER_BOUND = Pattern.compile("for\\s*\\([^;]*;[^;]*<=\\s*([A-Za-z_]\\w*)");
+    private static final Pattern NON_CODE = Pattern.compile(
+            "//[^\\r\\n]*|/\\*(?s:.*?)\\*/|\"(?:\\\\.|[^\"\\\\\\r\\n])*+\"|'(?:\\\\.|[^'\\\\\\r\\n])*+'");
+    private static final Pattern GETS = Pattern.compile("\\bgets\\s*\\(");
+    private static final Pattern SHIFT = Pattern.compile("\\b1\\s*<<\\s*\\(?\\s*(\\d+|[A-Za-z_]\\w*)(?!\\w)");
+    private static final Pattern INTEGER_VALUE = Pattern.compile("\\b(?:int|long|auto)\\s+(\\w+)\\s*=\\s*(\\d{1,9})\\s*;");
+    private static final Pattern ASSIGNMENT = Pattern.compile("\\b(\\w+)\\s*=(?!=)");
+    private static final Pattern NEGATIVE_MOD = Pattern.compile("\\(\\s*[\\w.]+\\s*-\\s*[\\w.]+\\s*\\)\\s*%\\s*(\\w+)");
+    private static final Pattern SCOPE_TOKEN = Pattern.compile("[{}]|[^{};]+;");
+    private static final Pattern FUNCTION_HEADER = Pattern.compile("\\)(\\s*(?:const|noexcept|override|final))*\\s*$");
+    private static final Pattern LOCAL_ARRAY = Pattern.compile(
+            "\\s*(?:(?:const|volatile|signed|unsigned)\\s+)*(?:bool|char|short|int|long(?:\\s+long)?|float|double)"
+                    + "\\s+([A-Za-z_]\\w*)\\s*(?:\\[[^;\\]{}]+]\\s*)+;");
 
     private final JdbcTemplate db;
     private final ObjectMapper json;
@@ -89,6 +101,7 @@ public class CodeReviewer {
         List<Finding> findings = new ArrayList<>();
         for (SourceFile file : files) {
             String[] lines = file.content.split("\n", -1);
+            String codeOnly = NON_CODE.matcher(file.content).replaceAll(match -> match.group().replaceAll("[^\\r\\n]", " "));
             Set<String> longLongs = names(file.content, LONG_LONG);
             Set<String> doubles = names(file.content, DOUBLE_VAR);
             int[] loopDepth = loopDepth(lines);
@@ -156,6 +169,7 @@ public class CodeReviewer {
                             "累加变量声明为 int，n 较大时可能溢出", "求和改用 long long"));
                 }
             }
+            implementationRules(file, codeOnly, longLongs, findings);
 
             int maxDepth = Arrays.stream(loopDepth).max().orElse(0);
             if (maxDepth >= 2) {
@@ -177,6 +191,75 @@ public class CodeReviewer {
         findings.sort(Comparator.comparingInt((Finding item) -> severityRank(item.severity)).reversed()
                 .thenComparingInt(item -> item.line));
         return findings.stream().limit(40).toList();
+    }
+
+    private void implementationRules(SourceFile file, String codeOnly, Set<String> longLongs, List<Finding> findings) {
+        Map<String, Integer> integerValues = new HashMap<>();
+        Matcher integers = INTEGER_VALUE.matcher(codeOnly);
+        while (integers.find()) integerValues.put(integers.group(1), Integer.parseInt(integers.group(2)));
+
+        String[] lines = codeOnly.split("\n", -1);
+        for (int i = 0; i < lines.length; i++) {
+            String code = lines[i];
+            if (GETS.matcher(code).find()) {
+                findings.add(finding(file.name, i + 1, "high", "实现", code,
+                        "gets 无法限制输入长度，可能写出缓冲区", "用 std::getline 或指定缓冲区大小的 fgets"));
+            }
+            Matcher shifts = SHIFT.matcher(code);
+            while (shifts.find()) {
+                String amount = shifts.group(1);
+                Integer value = integerValues.get(amount);
+                if (Character.isDigit(amount.charAt(0))) value = amount.length() > 9 ? 31 : Integer.parseInt(amount);
+                String before = code.substring(0, shifts.start());
+                Matcher assignments = ASSIGNMENT.matcher(before);
+                String target = "";
+                while (assignments.find()) target = assignments.group(1);
+                if ((value != null && value >= 31) || longLongs.contains(target) || before.contains("long long")) {
+                    findings.add(finding(file.name, i + 1, "high", "溢出", code,
+                            "1 << " + amount + " 按 32 位 int 移位，位数达到 31 时可能得到负数或产生未定义行为",
+                            "用 1LL << " + amount + "，并按目标类型检查移位上界"));
+                }
+            }
+            Matcher remainder = NEGATIVE_MOD.matcher(code);
+            while (remainder.find()) {
+                String modulus = remainder.group(1);
+                String suffix = code.substring(remainder.end()).stripLeading();
+                if (!suffix.matches("^\\)*\\s*\\+\\s*" + Pattern.quote(modulus) + "\\b.*")) {
+                    findings.add(finding(file.name, i + 1, "medium", "边界", code,
+                            "减法结果为负时，C++ 的 % 可能产生负余数",
+                            "若需要非负结果且模数为正，使用 ((a - b) % " + modulus + " + " + modulus + ") % " + modulus));
+                }
+            }
+        }
+
+        localArrayRules(file, codeOnly, findings);
+    }
+
+    private void localArrayRules(SourceFile file, String code, List<Finding> findings) {
+        Deque<Boolean> scopes = new ArrayDeque<>();
+        Matcher tokens = SCOPE_TOKEN.matcher(code);
+        int cursor = 0;
+        int line = 1;
+        int previousTokenEnd = 0;
+        while (tokens.find()) {
+            String token = tokens.group();
+            if ("{".equals(token)) {
+                String header = code.substring(previousTokenEnd, tokens.start());
+                scopes.push(Boolean.TRUE.equals(scopes.peek()) || FUNCTION_HEADER.matcher(header).find());
+            } else if ("}".equals(token)) {
+                if (!scopes.isEmpty()) scopes.pop();
+            } else if (Boolean.TRUE.equals(scopes.peek())) {
+                Matcher array = LOCAL_ARRAY.matcher(token);
+                if (array.matches()) {
+                    int declaration = tokens.start() + token.indexOf(token.stripLeading());
+                    while (cursor < declaration) if (code.charAt(cursor++) == '\n') line++;
+                    findings.add(finding(file.name, line, "medium", "实现", token,
+                            "函数内的局部数组 " + array.group(1) + " 未初始化，先读后写会读取不确定值",
+                            "声明时用 {} 初始化，或确认每个元素在读取前已赋值"));
+                }
+            }
+            previousTokenEnd = tokens.end();
+        }
     }
 
     private int severityRank(String severity) {

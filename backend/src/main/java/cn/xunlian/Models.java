@@ -64,6 +64,7 @@ public final class Models {
         public String taskId;
         public String problemId;
         public String outcome;
+        public int hintLevelUsed;
         public int minutes;
         public String note;
         public String editorialNotes;

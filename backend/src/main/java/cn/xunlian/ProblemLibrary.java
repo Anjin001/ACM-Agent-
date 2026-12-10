@@ -14,9 +14,12 @@ public class ProblemLibrary {
     public ProblemPage search(long userId, String query, String platform, String topic, String completion, int minRating, int maxRating, int page, int pageSize, boolean acceptedOnly) {
         Workspace workspace = store.snapshot(userId).workspace();
         Map<String, long[]> accepted = store.acceptedStats(userId, workspace.profile.handle);
-        Set<String> completed = store.excluded(userId, workspace);
+        Set<String> completed = new HashSet<>(accepted.keySet());
         Set<String> attempted = store.attempted(userId, workspace.profile.handle);
-        workspace.feedback.forEach(feedback -> attempted.add(feedback.problemId));
+        store.feedbackCompletion(userId).forEach((problemId, done) -> {
+            attempted.add(problemId);
+            if (done) completed.add(problemId);
+        });
         String needle = query.trim().toLowerCase(Locale.ROOT);
         Map<String, Problem> candidates = new LinkedHashMap<>();
         store.problems().forEach(problem -> candidates.put(problem.id, problem));
