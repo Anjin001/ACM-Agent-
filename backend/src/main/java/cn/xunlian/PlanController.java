@@ -24,6 +24,9 @@ public class PlanController {
     private final CoachMemory memory;
     private final ProfileModeler modeler;
     private final UtilityModeler utility;
+    private final HintService hints;
+
+    private record RecordedFeedback(Workspace workspace, Feedback feedback) {}
 
     public PlanController(SessionSupport sessions,
             StateService stateService,
@@ -34,7 +37,8 @@ public class PlanController {
             CodeforcesClient cf,
             CoachMemory memory,
             ProfileModeler modeler,
-            UtilityModeler utility) {
+            UtilityModeler utility,
+            HintService hints) {
         this.sessions = sessions;
         this.stateService = stateService;
         this.store = store;
@@ -45,6 +49,7 @@ public class PlanController {
         this.memory = memory;
         this.modeler = modeler;
         this.utility = utility;
+        this.hints = hints;
     }
 
     @PutMapping("/profile")
@@ -110,13 +115,18 @@ public class PlanController {
         if (body.minutes() < 1 || body.minutes() > 600) bad("训练用时需在 1～600 分钟之间");
         if (body.note() == null || body.note().length() > 1500) bad("复盘最多 1500 个字符");
         long id = sessions.userId(session);
-        Workspace workspace = store.updateLatest(id, snapshot -> recordFeedback(id, snapshot, body));
+        RecordedFeedback recorded = store.updateLatest(id, snapshot -> recordFeedback(id, snapshot, body));
+        Workspace workspace = recorded.workspace();
         Map<String, Object> result = stateService.state(session);
-        result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
+        String receipt = utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt;
+        if ("independent".equals(body.outcome()) && "editorial".equals(recorded.feedback().outcome)) {
+            receipt += "（使用了第 " + recorded.feedback().hintLevelUsed + " 级提示，按参考题解计入画像）";
+        }
+        result.put("utilityReceipt", receipt);
         return result;
     }
 
-    private Workspace recordFeedback(long id, Snapshot snapshot, FeedbackRequest body) {
+    private RecordedFeedback recordFeedback(long id, Snapshot snapshot, FeedbackRequest body) {
         Workspace workspace = snapshot.workspace();
         Task task = workspace.plan == null ? null : workspace.plan.tasks.stream()
                 .filter(item -> item.id.equals(body.taskId())).findFirst().orElse(null);
@@ -129,7 +139,8 @@ public class PlanController {
         feedback.id = UUID.randomUUID().toString();
         feedback.taskId = task.id;
         feedback.problemId = task.problemId;
-        feedback.outcome = body.outcome();
+        feedback.hintLevelUsed = hints.maxLevel(id, task.problemId);
+        feedback.outcome = feedback.hintLevelUsed >= 3 && "independent".equals(body.outcome()) ? "editorial" : body.outcome();
         feedback.minutes = body.minutes();
         feedback.note = body.note().trim();
         feedback.editorialNotes = Objects.toString(body.editorialNotes(), "").strip();
@@ -140,13 +151,13 @@ public class PlanController {
         feedback.createdAt = Instant.now().toString();
         workspace.feedback.removeIf(item -> task.id.equals(item.taskId) && task.problemId.equals(item.problemId));
         workspace.feedback.add(feedback);
-        task.status = body.outcome();
+        task.status = feedback.outcome;
         workspace.proposal = null;
         Problem problem = store.problem(feedback.problemId);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code)
-                + "（" + CoachMemory.outcomeLabel(body.outcome()) + "）");
-        return workspace;
+                + "（" + CoachMemory.outcomeLabel(feedback.outcome) + "）");
+        return new RecordedFeedback(workspace, feedback);
     }
 
     @PostMapping("/plan/proposal")

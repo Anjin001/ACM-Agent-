@@ -66,6 +66,13 @@ public class SessionSupport {
         return account;
     }
 
+    Account localJudgeAccount(HttpServletRequest request) {
+        if (!LOOPBACK.contains(request.getRemoteAddr())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "本地判题与对拍仅限本机访问");
+        }
+        return sessionAccount(request.getSession(false));
+    }
+
     Snapshot checked(long userId, long revision) {
         Snapshot snapshot = store.snapshot(userId);
         if (revision != snapshot.revision()) throw revisionConflict();

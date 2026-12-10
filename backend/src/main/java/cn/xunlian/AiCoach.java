@@ -4,10 +4,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.*;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static cn.xunlian.Models.*;
 
@@ -17,16 +25,18 @@ public class AiCoach {
     private final CoachStore store;
     private final LocalAiSettings settings;
     private final UtilityModeler utility;
+    private final PromptTemplates prompts;
     private final String endpoint = System.getenv("AI_BASE_URL");
     private final String apiKey = System.getenv("AI_API_KEY");
     private final String model = System.getenv("AI_MODEL");
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    public AiCoach(ObjectMapper json, CoachStore store, LocalAiSettings settings, UtilityModeler utility) {
+    public AiCoach(ObjectMapper json, CoachStore store, LocalAiSettings settings, UtilityModeler utility, PromptTemplates prompts) {
         this.json = json;
         this.store = store;
         this.settings = settings;
         this.utility = utility;
+        this.prompts = prompts;
     }
 
     boolean configured(LocalAiSettings.Status status) {
@@ -87,14 +97,7 @@ public class AiCoach {
             context.put("baselinePlan", proposal.plan);
             context.put("candidates", pool);
             context.put("instruction", instruction);
-            String system = "你是 ACM 训练教练。根据画像、近期复盘、短测和重复错因生成或调整本周待做任务。只选 candidates 中的 problemId。"
-                    + "按近期错因给出具体的练法或开题前检查，区分学员自述和实际判题。"
-                    + "优先安排处于该学员「最近发展区」难度带内的题：独立完成率高（utility.topics 里 avgUtility 高或 trend 上升）的专题可上探难度，反复卡住的专题下调补基础。"
-                    + "对 utility 中趋势回落或遗忘风险高的专题，优先安排巩固与复习。"
-                    + "保留已完成任务由服务端负责，你只返回新安排的待做任务。遵守 baselinePlan.dailyMinutes 的每天预算和 weekStart，禁止安排过去日期。"
-                    + "用时至少为题目的 minutes。reason 必须说明调整依据，并引用 memory 中的观察。"
-                    + "输出 JSON 对象 {reason:中文调整理由,basis:[引用到的 memory 原文],tasks:[{problemId:候选题ID,day:0到6,minutes:整数,reason:中文推荐理由}]}。最多6道题。";
-            JsonNode result = json.readTree(complete(config, system, context, 40));
+            JsonNode result = json.readTree(complete(config, prompts.planRefine, context, 40));
             JsonNode tasks = result.path("tasks");
             if (!tasks.isArray() || tasks.size() == 0 || tasks.size() > 6) throw new IllegalArgumentException("模型返回的任务数量无效");
             Plan refined = store.copy(proposal.plan, Plan.class);
@@ -161,7 +164,7 @@ public class AiCoach {
         try {
             LocalAiSettings.Credentials config = credentials(account);
             if (config == null) return Map.of("ok", false, "message", "请先保存模型服务地址、模型名称和 API Key。");
-            JsonNode reply = json.readTree(complete(config, "只返回 JSON 对象 {\"ok\":true}。", Map.of(), 20));
+            JsonNode reply = json.readTree(complete(config, prompts.connectionTest, Map.of(), 20));
             boolean ok = reply != null && reply.path("ok").asBoolean();
             return Map.of("ok", ok, "message", ok ? "连接成功，模型已返回可用结果。" : "服务已响应，但未返回可用的 JSON 结果。");
         } catch (Exception ex) {
@@ -206,10 +209,7 @@ public class AiCoach {
                 snippets.add(Map.of("name", file.name, "lines", lines, "content", content));
             }
             context.put("files", snippets);
-            String system = "你是 C++ 竞赛代码审查教练。只针对给定片段，结合题目约束指出边界、复杂度、精度、溢出等问题。"
-                    + "行号必须是片段内的真实行号（从 1 开始），不要推测未提供的代码。"
-                    + "输出 JSON {summary:中文总评,issues:[{file,line,severity:high|medium|low,kind:中文类别,message:问题说明,suggestion:修改建议}]}，最多 10 条。";
-            JsonNode result = json.readTree(complete(config, system, context, 50));
+            JsonNode result = json.readTree(complete(config, prompts.codeReview, context, 50));
             List<Finding> extra = new ArrayList<>();
             for (JsonNode node : result.path("issues")) {
                 String file = node.path("file").asText("");
@@ -249,7 +249,98 @@ public class AiCoach {
         return json.createObjectNode();
     }
 
+    String socraticHint(Account account, Object context, boolean stream) {
+        try {
+            LocalAiSettings.Credentials config = credentials(account);
+            if (config == null) return "";
+            if (stream) {
+                try {
+                    String content = json.readTree(streamComplete(config, prompts.socraticHint, context))
+                            .path("content").asText("");
+                    if (!content.isBlank()) return content;
+                } catch (InterruptedException ex) {
+                    throw ex;
+                } catch (Exception ignored) {
+                    // Some compatible providers only implement ordinary JSON completions.
+                }
+            }
+            return json.readTree(complete(config, prompts.socraticHint, context, 20)).path("content").asText("");
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            return "";
+        }
+    }
+
+    String diagnoseStress(Account account, Object context) {
+        try {
+            LocalAiSettings.Credentials config = credentials(account);
+            if (config == null) return "";
+            return clip(json.readTree(complete(config, prompts.stressDiagnosis, context, 20))
+                    .path("diagnosis").asText("").strip(), 800);
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            return "";
+        }
+    }
+
     private String complete(LocalAiSettings.Credentials config, String system, Object context, int timeoutSeconds) throws Exception {
+        HttpResponse<String> response = http.send(completionRequest(config, system, context, timeoutSeconds, false),
+                HttpResponse.BodyHandlers.ofString());
+        return checkedContent(config, completionContent(response));
+    }
+
+    private String streamComplete(LocalAiSettings.Credentials config, String system, Object context) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        var pending = http.sendAsync(completionRequest(config, system, context, 20, true),
+                HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response;
+        try {
+            response = pending.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+        } finally {
+            if (!pending.isDone()) pending.cancel(true);
+        }
+        try (InputStream body = response.body()) {
+            if (response.statusCode() != 200) throw new ProviderStatus(response.statusCode());
+            boolean sse = response.headers().firstValue("Content-Type").orElse("")
+                    .toLowerCase(Locale.ROOT).contains("text/event-stream");
+            // Body reads need their own deadline after the HTTP client delivers the headers.
+            var reading = CompletableFuture.supplyAsync(() -> {
+                try {
+                    if (sse) return streamContent(new BufferedReader(new InputStreamReader(body, StandardCharsets.UTF_8)));
+                    return messageContent(json.readTree(body.readNBytes(65536)));
+                } catch (IOException ex) {
+                    throw new UncheckedIOException(ex);
+                }
+            });
+            return checkedContent(config, reading.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS));
+        }
+    }
+
+    private String streamContent(BufferedReader reader) throws IOException {
+        StringBuilder content = new StringBuilder();
+        StringBuilder data = new StringBuilder();
+        boolean finished = false;
+        String line;
+        while ((line = reader.readLine()) != null) {
+            if (line.startsWith("data:")) {
+                if (!data.isEmpty()) data.append('\n');
+                data.append(line.substring(5).stripLeading());
+                if (data.length() > 65536) throw new IllegalArgumentException("模型提示事件过长");
+            } else if (line.isEmpty() && !data.isEmpty()) {
+                if ("[DONE]".contentEquals(data)) return content.toString();
+                JsonNode choice = json.readTree(data.toString()).path("choices").path(0);
+                content.append(choice.path("delta").path("content").asText(""));
+                finished |= "stop".equals(choice.path("finish_reason").asText());
+                if (content.length() > 8000) throw new IllegalArgumentException("模型提示过长");
+                data.setLength(0);
+            }
+        }
+        if (!finished) throw new IllegalArgumentException("模型提示流提前结束");
+        return content.toString();
+    }
+
+    private HttpRequest completionRequest(LocalAiSettings.Credentials config, String system, Object context,
+                                          int timeoutSeconds, boolean stream) throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", config.model());
         body.put("messages", List.of(
@@ -257,13 +348,25 @@ public class AiCoach {
                 Map.of("role", "user", "content", json.writeValueAsString(context))));
         body.put("temperature", 0.3);
         body.put("response_format", Map.of("type", "json_object"));
+        if (stream) body.put("stream", true);
         String base = config.baseUrl().replaceAll("/+$", "");
-        HttpRequest request = HttpRequest.newBuilder(URI.create(base + "/chat/completions"))
-                .timeout(Duration.ofSeconds(timeoutSeconds)).header("Authorization", "Bearer " + config.apiKey())
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + "/chat/completions"))
+                .timeout(Duration.ofSeconds(timeoutSeconds)).header("Authorization", "Bearer " + config.apiKey());
+        if (stream) request.header("Accept", "text/event-stream");
+        return request
                 .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String completionContent(HttpResponse<String> response) throws Exception {
         if (response.statusCode() != 200) throw new ProviderStatus(response.statusCode());
-        String content = json.readTree(response.body()).path("choices").path(0).path("message").path("content").asText();
+        return messageContent(json.readTree(response.body()));
+    }
+
+    private String messageContent(JsonNode reply) {
+        return reply.path("choices").path(0).path("message").path("content").asText();
+    }
+
+    private String checkedContent(LocalAiSettings.Credentials config, String content) {
         if (config.apiKey().length() >= 8 && content.contains(config.apiKey())) {
             throw new IllegalArgumentException("模型返回中包含认证信息");
         }

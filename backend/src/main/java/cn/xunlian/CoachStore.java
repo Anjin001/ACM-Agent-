@@ -32,7 +32,8 @@ import static cn.xunlian.Models.*;
 public class CoachStore {
     private static final String REVISION_CONFLICT = "数据已有更新，请刷新后重试";
     private static final List<String> DEMO_DATA_TABLES = List.of("workspace_tasks", "workspace_feedback",
-            "cf_submissions", "observations", "training_events", "code_reviews", "code_workspaces", "cf_verifications");
+            "cf_submissions", "observations", "training_events", "code_reviews", "code_workspaces", "cf_verifications",
+            "judge_runs", "problem_hints");
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
@@ -208,6 +209,7 @@ public class CoachStore {
 
     Snapshot lockWorkspace(long userId) {
         db.update("UPDATE workspaces SET revision=revision WHERE user_id=?", userId);
+        if (findAccount(userId) == null) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请重新登录");
         return snapshot(userId);
     }
 

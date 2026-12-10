@@ -28,9 +28,10 @@ class DatabaseMigratorTest {
 
         migrator.migrate();
         var installed = db.queryForList("SELECT * FROM schema_migrations ORDER BY version");
-        assertThat(installed).hasSize(2);
+        assertThat(installed).hasSize(3);
         assertThat(installed.get(0)).containsEntry("version", "1").containsEntry("description", "baseline");
         assertThat(installed.get(1)).containsEntry("version", "2").containsEntry("description", "normalized and security");
+        assertThat(installed.get(2)).containsEntry("version", "3").containsEntry("description", "judge and hints");
         for (var row : installed) {
             String script = "db/migration/sqlite/V" + row.get("version") + "__"
                     + row.get("description").toString().replace(' ', '_') + ".sql";
@@ -63,7 +64,7 @@ class DatabaseMigratorTest {
         db.execute("DROP VIEW workspace_feedback");
         migrator.migrate();
         assertThat(db.queryForList("SELECT version FROM schema_migrations ORDER BY version", String.class))
-                .containsExactly("1", "2");
+                .containsExactly("1", "2", "3");
     }
 
     @Test
