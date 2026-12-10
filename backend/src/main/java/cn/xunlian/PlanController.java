@@ -25,6 +25,7 @@ public class PlanController {
     private final ProfileModeler modeler;
     private final UtilityModeler utility;
     private final HintService hints;
+    private final ReviewScheduleService reviews;
 
     private record RecordedFeedback(Workspace workspace, Feedback feedback) {}
 
@@ -38,7 +39,8 @@ public class PlanController {
             CoachMemory memory,
             ProfileModeler modeler,
             UtilityModeler utility,
-            HintService hints) {
+            HintService hints,
+            ReviewScheduleService reviews) {
         this.sessions = sessions;
         this.stateService = stateService;
         this.store = store;
@@ -50,6 +52,7 @@ public class PlanController {
         this.modeler = modeler;
         this.utility = utility;
         this.hints = hints;
+        this.reviews = reviews;
     }
 
     @PutMapping("/profile")
@@ -155,6 +158,7 @@ public class PlanController {
         workspace.proposal = null;
         Problem problem = store.problem(feedback.problemId);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
+        reviews.enrollFromFeedback(id, feedback);
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code)
                 + "（" + CoachMemory.outcomeLabel(feedback.outcome) + "）");
         return new RecordedFeedback(workspace, feedback);

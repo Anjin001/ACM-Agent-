@@ -13,6 +13,9 @@ public class PromptTemplates {
     final String connectionTest = load("connection-test");
     final String socraticHint = load("socratic-hint");
     final String stressDiagnosis = load("stress-diagnosis");
+    final String contestDebrief = load("contest-debrief");
+    final String growthReport = load("growth-report");
+    final String coachAgent = load("coach-agent");
 
     private static String load(String name) {
         try (var stream = new ClassPathResource("prompts/" + name + ".txt").getInputStream()) {

@@ -14,6 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -33,7 +34,10 @@ public class CoachStore {
     private static final String REVISION_CONFLICT = "数据已有更新，请刷新后重试";
     private static final List<String> DEMO_DATA_TABLES = List.of("workspace_tasks", "workspace_feedback",
             "cf_submissions", "observations", "training_events", "code_reviews", "code_workspaces", "cf_verifications",
-            "judge_runs", "problem_hints");
+            "judge_runs", "problem_hints", "review_schedules", "virtual_contests", "atcoder_accounts", "atcoder_submissions",
+            "team_members");
+    private static final String DEMO_TEAMMATE_PREFIX = "demo-member#";
+    private static final SecureRandom INVITES = new SecureRandom();
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
@@ -126,12 +130,16 @@ public class CoachStore {
                 feedbackIds.put(previous, feedback.id);
             }
         }
+        workspace.feedback.add(demoFeedback("CF-71-A", "independent", 18, "先写出最短输入的预期缩写。", 1));
+        workspace.feedback.add(demoFeedback("CF-158-A", "editorial", 35, "参考题解才发现相同分值和零分的边界。", 2));
+        workspace.feedback.add(demoFeedback("CF-231-A", "independent", 22, "独立完成，用真值计数化简判断。", 4));
         // Drop UUID separators to fit the existing MySQL username column.
         String username = "demo#" + UUID.randomUUID().toString().replace("-", "");
         Account demo = tx.execute(status -> {
             Account account = insertAccount(username, template.passwordHash(), true, workspace);
             db.update("INSERT INTO ephemeral_demos(user_id,created_at) VALUES(?,?)", account.id(), clock.instant().getEpochSecond());
             cloneDemoData(template.id(), account.id(), feedbackIds);
+            seedDemoPlatformData(account);
             if (previousId != null) deleteEphemeralDemo(previousId);
             return account;
         });
@@ -172,9 +180,148 @@ public class CoachStore {
 
     private void deleteEphemeralDemo(long userId) {
         if (db.update("DELETE FROM ephemeral_demos WHERE user_id=?", userId) == 0) return;
+        db.update("UPDATE workspaces SET revision=revision WHERE user_id=?", userId);
+        db.update("UPDATE teams SET invite_code=invite_code WHERE coach_user_id=?", userId);
+        List<Long> teammates = db.queryForList("""
+                SELECT DISTINCT a.id FROM accounts a JOIN team_members m ON m.user_id=a.id
+                JOIN teams t ON t.id=m.team_id WHERE t.coach_user_id=? AND a.demo=TRUE AND a.username LIKE ?
+                """, Long.class, userId, DEMO_TEAMMATE_PREFIX + "%");
+        db.update("DELETE FROM team_assignments WHERE team_id IN (SELECT id FROM teams WHERE coach_user_id=?)", userId);
+        db.update("DELETE FROM team_members WHERE team_id IN (SELECT id FROM teams WHERE coach_user_id=?)", userId);
+        db.update("DELETE FROM teams WHERE coach_user_id=?", userId);
+        teammates.forEach(this::deleteDemoAccountRows);
+        deleteDemoAccountRows(userId);
+    }
+
+    private void deleteDemoAccountRows(long userId) {
         db.update("DELETE FROM workspaces WHERE user_id=?", userId);
         for (String table : DEMO_DATA_TABLES) db.update("DELETE FROM " + table + " WHERE user_id=?", userId);
         db.update("DELETE FROM accounts WHERE id=?", userId);
+    }
+
+    String insertTeam(long coachId, String name, String description) {
+        String id = UUID.randomUUID().toString();
+        String now = clock.instant().toString();
+        for (int attempt = 0; attempt < 5; attempt++) {
+            StringBuilder code = new StringBuilder(8);
+            for (int i = 0; i < 8; i++) code.append((char) ('A' + INVITES.nextInt(26)));
+            try {
+                db.update("INSERT INTO teams(id,name,invite_code,coach_user_id,description,created_at) VALUES(?,?,?,?,?,?)",
+                        id, name, code.toString(), coachId, description, now);
+            } catch (org.springframework.dao.DataIntegrityViolationException ex) {
+                if (db.queryForList("SELECT id FROM teams WHERE invite_code=?", String.class, code.toString()).isEmpty()) throw ex;
+                continue;
+            }
+            db.update("INSERT INTO team_members(team_id,user_id,role,joined_at) VALUES(?,?,'coach',?)", id, coachId, now);
+            return id;
+        }
+        throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "暂时无法生成队伍邀请码，请重试");
+    }
+
+    private Feedback demoFeedback(String problemId, String outcome, int minutes, String note, int daysAgo) {
+        Feedback feedback = new Feedback();
+        feedback.id = UUID.randomUUID().toString();
+        feedback.problemId = problemId;
+        feedback.outcome = outcome;
+        feedback.minutes = minutes;
+        feedback.note = note;
+        feedback.causes = Nlp.causes(note).stream().map(Nlp.Cause::tag).toList();
+        feedback.createdAt = clock.instant().minus(Duration.ofDays(daysAgo)).toString();
+        return feedback;
+    }
+
+    private void seedDemoPlatformData(Account demo) {
+        long userId = demo.id();
+        Instant now = clock.instant();
+        List<DemoReview> reviews = List.of(
+                new DemoReview("CF-158-A", 2, 3, -2, "editorial", "边界条件", "检查满分线是否包含同分选手。", 0, "active"),
+                new DemoReview("CF-1249-B2", 1, 1, -1, "stuck", "状态定义", "画一个小置换环，验证每次移动后的状态。", 1, "active"),
+                new DemoReview("LG-P2249", 2, 3, 1, "editorial", "边界条件", "重写查找首个等于目标值的位置。", 0, "active"),
+                new DemoReview("CF-1182-B", 4, 14, 5, "remembered", "遗漏情况", "用最小十字和多余星号验证。", 2, "active"),
+                new DemoReview("CF-706-B", 5, 30, 20, "remembered", "边界条件", "已能独立写出右边界二分。", 5, "mastered"));
+        for (DemoReview item : reviews) {
+            db.update("""
+                    INSERT INTO review_schedules(user_id,problem_id,stage,interval_days,due_at,last_outcome,causes,note,
+                        review_count,status,last_reviewed_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                    """, userId, item.problemId(), item.stage(), item.interval(), now.plus(Duration.ofDays(item.daysUntilDue())).toString(),
+                    item.outcome(), encode(List.of(item.cause())), item.note(), item.count(), item.status(),
+                    item.count() == 0 ? null : now.minus(Duration.ofDays(7)).toString(), now.toString());
+        }
+        seedDemoContest(userId, now);
+        seedDemoAtCoder(userId, now);
+        seedDemoTeam(demo, now);
+    }
+
+    private record DemoReview(String problemId, int stage, int interval, int daysUntilDue, String outcome,
+                              String cause, String note, int count, String status) {}
+
+    private void seedDemoContest(long userId, Instant now) {
+        VirtualContestService.ContestDto contest = new VirtualContestService.ContestDto();
+        contest.id = UUID.randomUUID().toString();
+        contest.title = "春训模拟赛 · 二分与双指针";
+        contest.category = "div3";
+        contest.durationMinutes = 90;
+        contest.startedAt = now.minus(Duration.ofDays(3)).getEpochSecond();
+        contest.endsAt = contest.startedAt + 5400;
+        contest.finishedAt = contest.endsAt;
+        contest.status = "finished";
+        for (String id : List.of("CF-71-A", "CF-706-B", "CF-474-B", "CF-279-B")) {
+            contest.problems.add(new VirtualContestService.ContestProblem(Objects.requireNonNull(problem(id))));
+        }
+        contest.problems.get(0).mark("solved", 480, "manual", "先实现再补边界样例");
+        contest.problems.get(1).mark("wrong", 1080, "manual", "同价商品没有全部计入");
+        contest.problems.get(1).mark("solved", 1860, "manual", "改用 upper_bound");
+        contest.problems.get(2).mark("wrong", 3700, "manual", "前缀和下标错一位");
+        VirtualContestService.summarize(contest, 1280);
+        db.update("""
+                INSERT INTO virtual_contests(id,user_id,title,category,duration_minutes,started_at,ends_at,finished_at,status,payload)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
+                """, contest.id, userId, contest.title, contest.category, contest.durationMinutes, contest.startedAt,
+                contest.endsAt, contest.finishedAt, contest.status, encode(contest));
+    }
+
+    private void seedDemoAtCoder(long userId, Instant now) {
+        db.update("INSERT INTO atcoder_accounts(user_id,handle,synced_at,submission_count,solved_count) VALUES(?,?,?,?,?)",
+                userId, "XunlianDemo", now.toString(), 4, 3);
+        String[][] tasks = {{"abc350_a", "Past ABCs", "AC"}, {"abc350_b", "Dentist Aoki", "AC"},
+                {"abc350_c", "Sort", "WA"}, {"abc350_c", "Sort", "AC"}};
+        for (int i = 0; i < tasks.length; i++) {
+            String[] task = tasks[i];
+            db.update("""
+                    INSERT INTO atcoder_submissions(user_id,submission_id,problem_id,contest_id,title,verdict,submitted_at,difficulty,url)
+                    VALUES(?,?,?,?,?,?,?,?,?)
+                    """, userId, i + 1, task[0], "abc350", task[1], task[2], now.minus(Duration.ofHours(80 - i * 9L)).getEpochSecond(),
+                    i < 2 ? 100 + i * 180 : 510, "https://atcoder.jp/contests/abc350/tasks/" + task[0]);
+        }
+    }
+
+    private void seedDemoTeam(Account demo, Instant now) {
+        String teamId = insertTeam(demo.id(), "ACM 校队春训一组", "每周完成专题训练，周末一起复盘虚拟赛。");
+        String[] names = {"林予安", "陈嘉禾", "周小满"};
+        String[][] exercises = {{"CF-706-B", "CF-474-B", "CF-279-B", "CF-4-A", "CF-71-A"},
+                {"CF-1100-B", "CF-1016-B", "CF-1003-C", "CF-279-B", "CF-158-A"},
+                {"CF-1037-C", "CF-1176-C", "CF-1182-B", "CF-474-B", "CF-231-A"}};
+        for (int i = 0; i < names.length; i++) {
+            Workspace learner = new Workspace();
+            learner.profile.name = names[i];
+            learner.profile.handle = "XunlianDemo" + (i + 1);
+            learner.profile.level = 1000 + i * 150;
+            for (int j = 0; j < exercises[i].length; j++) {
+                String outcome = j < 2 + i ? "independent" : j == 4 ? "stuck" : "editorial";
+                String note = "independent".equals(outcome) ? "写出思路和两个边界样例后独立通过。" : "边界条件漏判，需要限时重做。";
+                learner.feedback.add(demoFeedback(exercises[i][j], outcome, 24 + j * 5 + i * 3, note, j + 1));
+            }
+            Account teammate = insertAccount(DEMO_TEAMMATE_PREFIX + UUID.randomUUID().toString().replace("-", "").substring(0, 24),
+                    demo.passwordHash(), true, learner);
+            db.update("INSERT INTO team_members(team_id,user_id,role,joined_at) VALUES(?,?,'member',?)",
+                    teamId, teammate.id(), now.minus(Duration.ofDays(10 - i)).toString());
+        }
+        db.update("""
+                INSERT INTO team_assignments(id,team_id,title,description,problem_ids,due_date,created_at)
+                VALUES(?,?,?,?,?,?,?)
+                """, UUID.randomUUID().toString(), teamId, "第一周 · 二分边界", "提交后写出判定函数和一个容易漏掉的样例。",
+                encode(List.of("CF-706-B", "CF-474-B", "CF-279-B")),
+                LocalDate.ofInstant(now, ZoneId.of("Asia/Shanghai")).plusDays(4).toString(), now.toString());
     }
 
     public boolean verifyPassword(Account account, String password) {

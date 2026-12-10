@@ -152,8 +152,7 @@ public class AiCoach {
         for (JsonNode node : result.path("basis")) {
             String text = node.asText("").trim();
             if (text.isEmpty() || picked.contains(text)) continue;
-            boolean grounded = allowed.stream().anyMatch(item -> item != null && !item.isBlank()
-                    && (item.contains(text) || text.contains(item)));
+            boolean grounded = allowed.stream().anyMatch(item -> item != null && !item.isBlank() && item.contains(text));
             if (grounded) picked.add(text.length() > 160 ? text.substring(0, 160) : text);
             if (picked.size() == 3) break;
         }
@@ -280,6 +279,16 @@ public class AiCoach {
         } catch (Exception ex) {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
             return "";
+        }
+    }
+
+    JsonNode featureCompletion(Account account, String prompt, Object context) {
+        try {
+            LocalAiSettings.Credentials config = credentials(account);
+            return config == null ? json.missingNode() : json.readTree(complete(config, prompt, context, 15));
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            return json.missingNode();
         }
     }
 
