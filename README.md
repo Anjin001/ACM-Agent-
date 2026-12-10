@@ -1,12 +1,20 @@
-# ACM-Agent- · 循练编程与算法成长平台
+# ACM-Agent- · 循练编程与算法成长平台 (v0.4)
 
-面向软件项目管理课程的本地迭代版。覆盖专题学习、理解题诊断、代码验证、公开做题记录、周计划与复盘调整，并包含能力评估、限时短测、教练记忆与本地代码工作区。
+面向软件项目管理课程与高校 ACM 备赛的 AI 算法训练平台。完整覆盖**周训练计划（ZPD + 间隔重复）**、**本地 C++17 编译判题与三程序自动对拍**、**苏格拉底 4 级分级提示（SSE 流式）**、**艾宾浩斯错题复习**、**虚拟赛场与赛后复盘**、**84 专题交互知识图谱**、**CF（含归属验证）+ AtCoder 多平台同步**、**周/月成长报告导出**、**教练与集训队热力图**及**工具调用型 AI 教练对话**。
 
 ## 快速启动
 
 在 Windows 双击根目录的 `启动.bat`，然后访问 [训练工作台](http://127.0.0.1:18080)。首次进入课程演示空间，可以从左下角创建独立账号。
 
-首次构建需要联网，要求 Node.js 22.12+、npm、JDK 17+。脚本会寻找 `JAVA_HOME` 或常见安装目录中的 JDK，优先使用已有 Maven，缺少 Maven 时下载到用户缓存。首次构建会安装前端依赖、构建页面，并运行 28 项后端测试（19 项接口与教练流程、4 项 CF 同步、5 项中文自然语言处理）。`frontend/node_modules` 存在且 `package-lock.json` 未变时会跳过依赖安装。
+首次构建需要联网，要求 Node.js 22.12+、npm、JDK 17+（如需体验本地 C++17 判题与对拍，本机需安装 `g++` 或 `clang++`）。脚本会寻找 `JAVA_HOME` 或常见安装目录中的 JDK，优先使用已有 Maven，缺少 Maven 时下载到用户缓存。首次构建会安装前端依赖、运行前端 Vitest 测试与构建，并运行 **76 项后端测试**（覆盖账号安全、版本化数据库迁移、会话隔离演示、本地 `g++` 判题对拍、苏格拉底提示、虚拟赛、错题复习、AtCoder 同步、集训队、12 场景 AI 评测等）。
+
+### 容器化一键部署（Docker）
+
+仓库根目录已提供多阶段 `Dockerfile`（内置 JRE 17 与 `g++`）与 `docker-compose.yml`：
+
+```powershell
+docker compose up --build -d
+```
 
 ```powershell
 # 构建并运行测试
@@ -61,9 +69,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start.ps1
 
 ## 数据与技术结构
 
-- 前端使用 Vue 3、TypeScript、Vite 与 Lucide 图标。页面覆盖概览、诊断验证、专题路线、题库、CF 已做题、周计划、能力评估、复盘、教练工作台与设置。
-- 训练起点支持 1～3500，默认跟随已同步的 CF Rating；结合原平台评分与人工精选练习安排任务，不同平台的难度分别保留。
-- 后端使用 Spring Boot 3.5.7、Java 17 API、JdbcTemplate。默认使用 SQLite 单文件库（`data/xunlian.db`），另附 MySQL 结构，可用 `DB_DRIVER`、`DB_SCHEMA` 切换。
+- 前端使用 Vue 3、TypeScript、**Vue Router 4**、**Pinia 3**、Vite、Vitest 与 Lucide 图标，主入口拆分为 14 个按需懒加载路由视图与组件级作用域样式。
+- 后端使用 Spring Boot 3.5.7、Java 17、JdbcTemplate，按领域拆分为 15 个轻量 Controller，内置 **V1–V4 版本化数据库迁移**（`DatabaseMigrator` + `schema_migrations` 校验和，支持 SQLite WAL 与 MySQL）并同步维护关系表 `workspace_tasks` / `workspace_feedback`。
+- **安全与多用户**：演示模式按 HTTP 会话隔离（`ephemeral_demos`，支持一键重置与过期自动清理）；登录启用滑窗防爆破限流（`AuthRateLimiter`）；支持 Codeforces 账号归属令牌 / 4A CE 验证；本地判题接口仅允许回环地址（`127.0.0.1`）访问。
+- **AI 工程化**：全部系统 Prompt 外置至 `backend/src/main/resources/prompts/`；支持 SSE 流式分级提示（强制源码泄露拦截）、工具调用型 AI 教练 Agent（5 类实时后端工具）与 12 场景离线评测集（`AiCoachEvalTest`）；GitHub Actions CI（`.github/workflows/ci.yml`）自动守门。
 - `accounts` 保存账号，`problems` 保存题目，`cf_submissions` 保存提交记录。`workspaces` 将偏好、计划、反馈与版本作为 JSON 聚合保存，使用 revision 乐观锁防止并发覆盖。
 - `observations` 保存教练记忆（目标、易错点、代码问题、优势、约束），`training_events` 保存计划生成、复盘、调整、审查等事件，`code_reviews` 保存审查结论。
 - 计划、反馈、诊断与挑战结果采用聚合存储，新增字段兼容已有工作区数据；题目查询使用内存目录与后端分页，工作区接口仅返回当前计划及复盘引用的题目。

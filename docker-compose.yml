@@ -1,0 +1,16 @@
+services:
+  xunlian:
+    build: .
+    container_name: xunlian-acm-coach
+    ports:
+      - "127.0.0.1:18080:18080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      SERVER_ADDRESS: "0.0.0.0"
+      XUNLIAN_PORT: "18080"
+      # Optional default AI provider settings (per-account settings can also be saved in UI):
+      # AI_BASE_URL: "https://api.example.com/v1"
+      # AI_MODEL: "gpt-4o-mini"
+      # AI_API_KEY: ""
+    restart: unless-stopped

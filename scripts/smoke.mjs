@@ -91,6 +91,82 @@ const reviews = await request('/code/review')
 assert.ok(reviews.length >= 1)
 console.log(`PASS 代码审查：${review.findings.length} 处提示（高 ${review.high} / 中 ${review.medium} / 低 ${review.low}）`)
 
+// 会话隔离演示空间：验证独立演示请求不会污染其他会话
+const demoRes1 = await fetch(`${base}/api/bootstrap`)
+const demoCookie1 = (demoRes1.headers.getSetCookie()[0] || '').split(';')[0]
+const demo1 = await demoRes1.json()
+assert.equal(demo1.demo, true)
+assert.equal(demo1.demoIsolated, true)
+assert.equal(demo1.username, 'demo')
+const demoRes2 = await fetch(`${base}/api/bootstrap`)
+const demoCookie2 = (demoRes2.headers.getSetCookie()[0] || '').split(';')[0]
+assert.notEqual(demoCookie1, demoCookie2)
+console.log('PASS 会话隔离演示空间：独立沙箱初始化成功')
+
+// 本地 C++17 判题与自动对拍
+const judgeStatus = await request('/judge/status')
+if (judgeStatus.available) {
+  const runRes = await request('/judge/run', 'POST', {
+    code: '#include <iostream>\nusing namespace std;\nint main(){long long a,b;cin>>a>>b;cout<<a+b<<"\\n";}',
+    cases: [{ input: '1000000000 2000000000\n', expectedOutput: '3000000000' }],
+  })
+  assert.equal(runRes.verdict, 'AC')
+  const stressRes = await request('/judge/stress', 'POST', {
+    bruteCode: '#include <iostream>\nusing namespace std;\nint main(){long long n;cin>>n;cout<<n*2<<"\\n";}',
+    fastCode: '#include <iostream>\nusing namespace std;\nint main(){long long n;cin>>n;cout<<(n%2==0?0:n*2)<<"\\n";}',
+    generatorCode: '#include <iostream>\nusing namespace std;\nint main(){long long s=0;cin>>s;cout<<(s<0?-s:s)%10+2<<"\\n";}',
+    rounds: 20,
+  })
+  assert.equal(stressRes.verdict, 'WA')
+  assert.ok(stressRes.roundsCompleted >= 1 && stressRes.failingInput)
+  console.log(`PASS 本地 C++17 判题与对拍（${judgeStatus.version}）：第 ${stressRes.roundsCompleted} 轮精准捕获反例`)
+} else {
+  console.log('SKIP 本地 C++ 编译器不可用，跳过编译运行检查')
+}
+
+// 苏格拉底分级提示
+const hint1 = await request('/hints/request', 'POST', { problemId: task.problemId })
+assert.equal(hint1.maxLevelUnlocked, 1)
+assert.ok(hint1.levels[0].content.length > 0)
+console.log(`PASS 苏格拉底分级提示：已解锁 L${hint1.maxLevelUnlocked}`)
+
+// 错题本与艾宾浩斯复习
+const due = await request('/reviews/due')
+assert.ok(typeof due.dueCount === 'number')
+const mistakes = await request('/reviews/mistakes')
+assert.ok(Array.isArray(mistakes.items))
+console.log(`PASS 错题本与间隔复习：待复习 ${due.dueCount} / 错题 ${mistakes.items.length}`)
+
+// 虚拟赛生命周期与赛后复盘
+const contest = await request('/contests', 'POST', { mode: 'weakness', durationMinutes: 75, count: 3 })
+assert.equal(contest.status, 'running')
+assert.ok(contest.problems.length >= 2)
+await request(`/contests/${contest.id}/mark`, 'POST', { problemId: contest.problems[0].problem.id, action: 'solved' })
+const finished = await request(`/contests/${contest.id}/finish`, 'POST')
+assert.equal(finished.status, 'finished')
+assert.ok(finished.debrief && finished.debrief.length > 0)
+console.log(`PASS 虚拟赛与赛后复盘：通过 ${finished.solvedCount}/${finished.problems.length} 题`)
+
+// 成长报告（Markdown）
+const report = await request('/reports/growth?period=weekly')
+assert.ok(report.markdown && report.markdown.includes('#'))
+console.log(`PASS 成长报告导出：Markdown ${report.markdown.length} 字符`)
+
+// 教练与集训队模式
+const team = await request('/teams', 'POST', { name: `验收队_${Date.now()}`, description: '冒烟验证' })
+assert.ok(team.inviteCode && team.leaderboard.length >= 1)
+const assigned = await request(`/teams/${team.id}/assignments`, 'POST', {
+  title: '二分巩固题单',
+  problemIds: [task.problemId],
+})
+assert.equal(assigned.assignments.length, 1)
+console.log(`PASS 集训队空间：邀请码 ${team.inviteCode}，热力图与题单正常`)
+
+// 工具调用型 AI 教练 Agent
+const agentReply = await request('/coach/agent', 'POST', { message: '帮我看看今天有哪些错题要复习，并推荐一道二分题' })
+assert.ok(agentReply.answer.length > 0 && agentReply.toolCalls.length > 0)
+console.log(`PASS AI 工具调用教练：调用 ${agentReply.toolCalls.length} 个实时工具`)
+
 if (process.env.SMOKE_CF === '1') {
   await request('/sync', 'POST')
   let job

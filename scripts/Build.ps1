@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Tools.ps1"
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $env:JAVA_HOME = Find-JavaHome
@@ -24,6 +24,8 @@ try {
     } else {
         Write-Host 'Frontend dependencies unchanged, skipping npm ci.'
     }
+    & npm.cmd test
+    if ($LASTEXITCODE -ne 0) { throw 'Frontend tests failed.' }
     & npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
     $static = "$projectRoot/backend/src/main/resources/static"
