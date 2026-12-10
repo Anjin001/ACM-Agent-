@@ -15,11 +15,14 @@ import static cn.xunlian.Models.*;
 @RequestMapping("/api/learning")
 public class LearningController {
     private final CoachStore store;
-    private final CoachController coach;
+    private final SessionSupport sessions;
+    private final StateService stateService;
     private final List<Question> questions;
 
-    public LearningController(CoachStore store, CoachController coach, ObjectMapper json) throws Exception {
-        this.store = store; this.coach = coach;
+    public LearningController(CoachStore store, SessionSupport sessions, StateService stateService, ObjectMapper json) throws Exception {
+        this.store = store;
+        this.sessions = sessions;
+        this.stateService = stateService;
         questions = json.readValue(new ClassPathResource("questions.json").getInputStream(), new TypeReference<>() {});
     }
 
@@ -37,12 +40,12 @@ public class LearningController {
     @PostMapping("/hint")
     public Map<String,Object> hint(@RequestBody HintRequest body, HttpSession session) {
         long id = userId(session);
-        Snapshot snapshot = checked(id,body.revision());
+        Snapshot snapshot = sessions.checked(id,body.revision());
         Question question = questions.stream().filter(item -> item.id().equals(body.questionId())).findFirst().orElseThrow(() -> bad("诊断题不存在"));
         int level = Math.min(question.hints().size(),snapshot.workspace().learningHints.getOrDefault(question.id(),0)+1);
         snapshot.workspace().learningHints.put(question.id(),level);
         store.save(id,snapshot.revision(),snapshot.workspace());
-        return Map.of("state",coach.state(session),"hint",question.hints().get(level-1),"level",level);
+        return Map.of("state",stateService.state(session),"hint",question.hints().get(level-1),"level",level);
     }
 
     @PostMapping("/assessment")
@@ -50,7 +53,7 @@ public class LearningController {
         List<Question> selected = questions.stream().filter(question -> question.route().equals(body.route())).toList();
         if(selected.isEmpty() || body.answers()==null || body.answers().size()!=selected.size())throw bad("请完成当前路线的全部理解题");
         long id=userId(session);
-        Snapshot snapshot=checked(id,body.revision());
+        Snapshot snapshot=sessions.checked(id,body.revision());
         List<AssessmentItem> items=new ArrayList<>();
         Set<String> suggested=new LinkedHashSet<>();
         for(Question question:selected) {
@@ -66,7 +69,7 @@ public class LearningController {
         snapshot.workspace().assessments.add(result);
         selected.forEach(question->snapshot.workspace().learningHints.remove(question.id()));
         store.save(id,snapshot.revision(),snapshot.workspace());
-        return Map.of("state",coach.state(session),"result",result);
+        return Map.of("state",stateService.state(session),"result",result);
     }
 
     @PostMapping("/challenge")
@@ -75,7 +78,7 @@ public class LearningController {
         if(body.numbers()==null || body.numbers().isEmpty() || body.numbers().size()>30 || body.numbers().stream().anyMatch(value->value==null || value < -1000000000 || value>1000000000))throw bad("请输入 1～30 个范围在正负十亿以内的整数");
         if(body.fix()<0 || body.fix()>2 || body.explanation()==null || body.explanation().isBlank() || body.explanation().length()>1500)throw bad("请选择修复方式并填写 1～1500 字的解释");
         long id=userId(session);
-        Snapshot snapshot=checked(id,body.revision());
+        Snapshot snapshot=sessions.checked(id,body.revision());
         String buggy;
         String reference;
         int correctFix;
@@ -108,18 +111,11 @@ public class LearningController {
         ChallengeResult result=new ChallengeResult(UUID.randomUUID().toString(),body.challengeId(),List.copyOf(body.numbers()),body.target(),buggy,reference,!buggy.equals(reference),body.fix()==correctFix,body.explanation().trim(),Instant.now().toString());
         snapshot.workspace().challenges.add(result);
         store.save(id,snapshot.revision(),snapshot.workspace());
-        return Map.of("state",coach.state(session),"result",result);
+        return Map.of("state",stateService.state(session),"result",result);
     }
 
     private long userId(HttpSession session) {
-        Object id=session.getAttribute("userId");
-        if(!(id instanceof Long))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"请先登录");
-        return (Long)id;
-    }
-    private Snapshot checked(long userId,long revision) {
-        Snapshot snapshot=store.snapshot(userId);
-        if(snapshot.revision()!=revision)throw new ResponseStatusException(HttpStatus.CONFLICT,"数据已有更新，请刷新后重试");
-        return snapshot;
+        return sessions.userId(session, "请先登录");
     }
     private ResponseStatusException bad(String message){return new ResponseStatusException(HttpStatus.BAD_REQUEST,message);}
 }

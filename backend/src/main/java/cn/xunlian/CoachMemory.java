@@ -75,6 +75,12 @@ public class CoachMemory {
         memory.event(userId, type, summary, null);
     }
 
+    static String outcomeLabel(String outcome) {
+        if ("independent".equals(outcome)) return "独立完成";
+        if ("editorial".equals(outcome)) return "参考题解";
+        return "仍在探索";
+    }
+
     private String clamp(String text, int limit) {
         if (text == null) return "";
         String flat = text.replaceAll("\\s+", " ").trim();
