@@ -68,6 +68,8 @@ public final class Models {
         public String note;
         public String editorialNotes;
         public String mistakeNote;
+        /** 单题陪练：仅学员已核实的错因；空串表示未确认，null 表示旧版反馈。 */
+        public String confirmedCause;
         public String createdAt;
         /** 由复盘文字抽取出的错因标签，用于画像与记忆。 */
         public List<String> causes = new ArrayList<>();
@@ -101,6 +103,7 @@ public final class Models {
         public Profile profile = new Profile();
         public Plan plan;
         public List<Feedback> feedback = new ArrayList<>();
+        public Map<String, PracticeController.Practice> practices = new java.util.HashMap<>();
         public List<Plan> history = new ArrayList<>();
         public Proposal proposal;
         public SyncInfo sync = new SyncInfo();

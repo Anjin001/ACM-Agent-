@@ -2,13 +2,15 @@
 import { Check, Clock3, ArrowUpRight, MessageSquare, CircleHelp } from 'lucide-vue-next'
 import type { Problem, Task } from '../types'
 
-defineProps<{ tasks: Task[]; problems: Record<string, Problem>; showDay?: boolean }>()
-defineEmits<{ feedback: [task: Task] }>()
+defineProps<{ tasks: Task[]; problems: Record<string, Problem>; showDay?: boolean; reviewed?: string[]; practices?: Record<string, { finishedAt: number | null }> }>()
+defineEmits<{ feedback: [task: Task]; practice: [task: Task] }>()
 const days = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 const labels: Record<string, string> = {
   independent: '独立完成',
   editorial: '参考题解',
   stuck: '仍在探索',
+  assisted: '有帮助通过',
+  unverified: '通过 · 独立性未确认',
   synced: 'CF 已通过',
   todo: '待训练',
 }
@@ -45,7 +47,11 @@ const labels: Record<string, string> = {
           <span class="icon-text"><Clock3 :size="12" />{{ task.minutes }} 分钟</span>
         </div>
       </div>
+      <button v-if="practices?.[task.id] || !reviewed?.includes(task.id)" class="text-button" @click="$emit('practice', task)">
+        {{ practices?.[task.id]?.finishedAt ? '查看练习' : practices?.[task.id] ? '继续练习' : '开始练习' }}
+      </button>
       <button
+        v-if="!practices?.[task.id]"
         class="task-feedback"
         :aria-label="`${task.status === 'todo' || task.status === 'synced' ? '写复盘' : '更新复盘'} ${problems[task.problemId]?.title || task.problemId}`"
         @click="$emit('feedback', task)"

@@ -230,6 +230,7 @@ public class CoachController {
         Snapshot snapshot = checked(id, body.revision());
         Workspace workspace = snapshot.workspace();
         if (workspace.plan == null) bad("请先生成训练计划");
+        if (workspace.practices.containsKey(body.taskId())) bad("请在单题陪练页完成这次复盘");
         Task task = workspace.plan.tasks.stream().filter(item -> item.id.equals(body.taskId())).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "训练任务已变化，请刷新"));
         Feedback feedback = new Feedback();

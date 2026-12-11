@@ -83,7 +83,8 @@ public class AiCoach {
                 context.put("recentTimedAssessment", latestAssessment.results);
                 context.put("learnerReportedReflection", latestAssessment.reflection);
             }
-            context.put("recentFeedback", workspace.feedback.stream().skip(Math.max(0, workspace.feedback.size() - 8)).toList());
+            context.put("recentFeedback", workspace.feedback.stream().skip(Math.max(0, workspace.feedback.size() - 8))
+                    .map(AiCoach::planningFeedback).toList());
             context.put("baselinePlan", proposal.plan);
             context.put("candidates", pool);
             context.put("instruction", instruction);
@@ -237,6 +238,13 @@ public class AiCoach {
             if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
             return false;
         }
+    }
+
+    // Unverified hypotheses and future checks belong in the practice journal, not the plan's evidence.
+    static Object planningFeedback(Feedback feedback) {
+        if (feedback.confirmedCause == null) return feedback;
+        return Map.of("problemId", feedback.problemId, "outcome", feedback.outcome, "minutes", feedback.minutes,
+                "confirmedCause", feedback.confirmedCause);
     }
 
     JsonNode workspaceReply(Account account, String system, Object context) {

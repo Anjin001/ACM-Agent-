@@ -29,12 +29,13 @@ public class CoachMemory {
     public List<String> observeFeedback(long userId, Feedback feedback, Problem problem) {
         List<String> tags = new ArrayList<>();
         String topic = problem == null || problem.tags.isEmpty() ? "" : problem.tags.get(0);
-        for (Nlp.Cause cause : Nlp.causes(feedback.note)) {
+        String causeText = feedback.confirmedCause == null ? feedback.note : feedback.confirmedCause;
+        for (Nlp.Cause cause : Nlp.causes(causeText)) {
             tags.add(cause.tag());
             String statement = (topic.isBlank() ? "近期训练" : "「" + topic + "」训练")
                     + "中容易在" + cause.tag() + "上出错";
             String detail = "来自 " + (problem == null ? feedback.problemId : problem.code)
-                    + " 的复盘：" + clamp(feedback.note, 60);
+                    + " 的复盘：" + clamp(causeText, 60);
             memory.upsert(userId, "error_pattern", statement, detail, "feedback", feedback.id, cause.weight());
         }
         if (problem != null && problem.minutes > 0 && feedback.minutes > 0

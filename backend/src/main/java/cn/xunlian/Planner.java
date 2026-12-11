@@ -156,7 +156,7 @@ public class Planner {
         }
         // 间隔重复：为「曾独立通过但久未练习」的专题混入一道复习题，对抗遗忘曲线。
         if (added < 6) {
-            Task review = reviewTask(workspace, available, used, firstDay, calibration);
+            Task review = reviewTask(workspace, plan, available, used, firstDay, calibration);
             if (review != null) {
                 plan.tasks.add(review);
                 used.add(review.problemId);
@@ -184,7 +184,7 @@ public class Planner {
      * 间隔重复：找出「曾独立通过但已超过 14 天未再练习」的专题，从中挑一道未用过的候选题作为复习，
      * 优先排在本周较早且仍有时间预算的一天。对抗遗忘曲线，样本不足时返回 null。
      */
-    private Task reviewTask(Workspace workspace, List<Problem> available, Set<String> used, int firstDay,
+    private Task reviewTask(Workspace workspace, Plan plan, List<Problem> available, Set<String> used, int firstDay,
                             Map<String, Double> calibration) {
         Instant now = Instant.now();
         Map<String, Instant> lastIndependent = new HashMap<>();
@@ -216,7 +216,9 @@ public class Planner {
         for (Problem problem : reviewCandidates) {
             int minutes = estimate(problem, calibration);
             for (int day = firstDay; day < 7; day++) {
-                int remaining = workspace.profile.dailyMinutes.get(day);
+                final int slot = day;
+                int remaining = plan.dailyMinutes.get(day) - plan.tasks.stream()
+                        .filter(task -> task.day == slot).mapToInt(task -> task.minutes).sum();
                 if (minutes > remaining) continue;
                 long days = problem.tags.stream()
                         .mapToLong(tag -> Duration.between(lastIndependent.getOrDefault(tag, now), now).toDays())

@@ -41,7 +41,7 @@ import ProblemLibrary from './components/ProblemLibrary.vue'
 import TopicsPage from './components/TopicsPage.vue'
 import CfSyncPage from './components/CfSyncPage.vue'
 import TopicPicker from './components/TopicPicker.vue'
-import LearningPage from './components/LearningPage.vue'
+import PracticeSession from './components/PracticeSession.vue'
 import { api, ApiError } from './api'
 import type {
   AppState,
@@ -57,7 +57,7 @@ import type {
 type Page =
   | 'dashboard'
   | 'plan'
-  | 'learn'
+  | 'practice'
   | 'topics'
   | 'library'
   | 'cf'
@@ -68,7 +68,6 @@ type Page =
 const navigation = [
   { id: 'dashboard' as Page, label: '训练概览', icon: LayoutDashboard },
   { id: 'plan' as Page, label: '周训练计划', icon: CalendarDays },
-  { id: 'learn' as Page, label: '诊断与验证', icon: Target },
   { id: 'topics' as Page, label: '专题与路线', icon: BookOpen },
   { id: 'library' as Page, label: '训练题库', icon: Library },
   { id: 'cf' as Page, label: 'CF 已做题', icon: Link2 },
@@ -81,6 +80,7 @@ const state = ref<AppState | null>(null)
 const topics = computed(() => state.value?.topics || [])
 const libraryTopic = ref('all')
 const page = ref<Page>(readPage())
+const practiceTaskId = ref(readPracticeId())
 const sidebarOpen = ref(false)
 const busy = ref('')
 const fatal = ref('')
@@ -91,7 +91,7 @@ let polling = false
 let previousFocus: HTMLElement | null = null
 const modal = ref<'feedback' | 'adjust' | 'auth' | 'account' | null>(null)
 const activeTask = ref<Task | null>(null)
-const feedback = ref({ outcome: 'independent', minutes: 40, note: '', editorialNotes: '', mistakeNote: '' })
+const feedback = ref({ outcome: '', minutes: '' as number | string, note: '', editorialNotes: '', mistakeNote: '' })
 const instruction = ref('针对最近参考题解才完成的题，再安排一次独立练习。')
 const authMode = ref<'login' | 'register'>('register')
 const credentials = ref({ username: '', password: '' })
@@ -130,6 +130,9 @@ const trainingLevel = computed(() => {
 })
 const plan = computed(() => workspace.value?.plan)
 const tasks = computed(() => plan.value?.tasks || [])
+const reviewedTaskIds = computed(() => workspace.value?.feedback.map(item => item.taskId) || [])
+const detachedPractices = computed(() => Object.entries(workspace.value?.practices || {})
+  .filter(([taskId, practice]) => !practice.finishedAt && !tasks.value.some(task => task.id === taskId)))
 // 从“跟随 CF”切到“手动设置”时，用当前参考难度作为起点，避免出现空值或旧值。
 watch(
   () => draft.value?.manualLevel,
@@ -224,16 +227,19 @@ const heroTitle = computed(() =>
 )
 const activePageTitle = computed(
   () =>
-    [...navigation, { id: 'settings', label: '个人设置' }].find((item) => item.id === page.value)
+    [...navigation, { id: 'settings', label: '个人设置' }, { id: 'practice', label: '单题陪练' }].find((item) => item.id === page.value)
       ?.label,
 )
 
+function readPracticeId(): string {
+  return location.hash.match(/^#practice\/([a-zA-Z0-9-]+)$/)?.[1] || ''
+}
 function readPage(): Page {
+  if (readPracticeId()) return 'practice'
   const hash = location.hash.replace('#', '')
   return [
     'dashboard',
     'plan',
-    'learn',
     'topics',
     'library',
     'cf',
@@ -252,6 +258,7 @@ function navigate(value: Page) {
   window.scrollTo(0, 0)
 }
 function handleHash() {
+  practiceTaskId.value = readPracticeId()
   page.value = readPage()
 }
 watch([query, platform, topic], () => {
@@ -391,7 +398,7 @@ function openFeedback(task: Task) {
   feedback.value = previous
     ? { outcome: previous.outcome, minutes: previous.minutes, note: previous.note,
         editorialNotes: previous.editorialNotes ?? '', mistakeNote: previous.mistakeNote ?? '' }
-    : { outcome: 'independent', minutes: task.minutes, note: '', editorialNotes: '', mistakeNote: '' }
+    : { outcome: '', minutes: '', note: '', editorialNotes: '', mistakeNote: '' }
   modal.value = 'feedback'
 }
 function saveFeedback() {
@@ -536,8 +543,27 @@ function setTopics(names: string[]) {
     notify('训练方向已保存，可在周计划中生成新的安排')
   })
 }
-function adoptLearning(value: AppState) {
-  if (value.username === state.value?.username) adopt(value)
+function openPractice(task: Task) {
+  if (state.value?.demo) {
+    modal.value = 'auth'
+    notify('请登录个人账号后开始单题陪练')
+    return
+  }
+  act('practice', async () => {
+    await api('/practice', 'POST', { taskId: task.id })
+    adopt(await api<AppState>('/state'), false)
+    enterPractice(task.id)
+  })
+}
+function enterPractice(id: string) {
+  practiceTaskId.value = id
+  page.value = 'practice'
+  sidebarOpen.value = false
+  location.hash = 'practice/' + id
+  window.scrollTo(0, 0)
+}
+function refreshPracticeState() {
+  act('practice', async () => { adopt(await api<AppState>('/state'), false) })
 }
 function addTopic(name: string) {
   setTopics([...workspace.value!.profile.topics, name])
@@ -948,6 +974,9 @@ onUnmounted(() => {
                   :tasks="visibleTasks"
                   :problems="problemMap"
                   :show-day="selectedDay < 0"
+                  :practices="workspace?.practices"
+                  :reviewed="reviewedTaskIds"
+                  @practice="openPractice"
                   @feedback="openFeedback"
                 />
               </section>
@@ -1010,6 +1039,12 @@ onUnmounted(() => {
         </template>
 
         <template v-if="page === 'plan'">
+          <section v-if="detachedPractices.length" class="panel">
+            <h2>换计划前未完成的练习</h2>
+            <p v-for="[id, session] in detachedPractices" :key="id">
+              <button class="text-button" @click="enterPractice(id)">继续 {{ session.title || session.problemId }}</button>
+            </p>
+          </section>
           <div class="page-heading">
             <div>
               <h1>把目标，安排进这一周。</h1>
@@ -1103,7 +1138,10 @@ onUnmounted(() => {
               <TaskList
                 :tasks="tasks.filter((task) => task.day === index)"
                 :problems="problemMap"
-                @feedback="openFeedback"
+                :practices="workspace?.practices"
+                  :reviewed="reviewedTaskIds"
+                  @practice="openPractice"
+                  @feedback="openFeedback"
               />
             </section>
           </div>
@@ -1130,11 +1168,16 @@ onUnmounted(() => {
             CF 题目来自官方题库快照。洛谷题目为人工精选，名称为训练主题，题目难度与内容以原题为准。
           </p>
         </template>
-        <LearningPage
-          v-if="page === 'learn'"
-          :state="state"
-          @update="adoptLearning"
-          @route="setTopics"
+        <PracticeSession
+          v-if="page === 'practice' && practiceTaskId"
+          :key="state.username + ':' + practiceTaskId"
+          :username="state.username"
+          :task-id="practiceTaskId"
+          :ai-configured="state.aiConfigured"
+          :sync-status="syncJob.status"
+          @back="navigate('plan')"
+          @sync="syncCf('incremental')"
+          @saved="refreshPracticeState"
         />
         <TopicsPage
           v-if="page === 'topics'"
@@ -1186,7 +1229,7 @@ onUnmounted(() => {
                         ? '独立完成'
                         : item.outcome === 'editorial'
                           ? '参考题解'
-                          : '仍在探索'
+                          : item.outcome === 'assisted' ? '有帮助通过' : item.outcome === 'unverified' ? '通过 · 独立性未确认' : '仍在探索'
                     }}</span>
                   </div>
                   <p>{{ item.note || '这次记录了用时和完成情况。下次可以补充思路与卡点。' }}</p>
@@ -1505,7 +1548,7 @@ onUnmounted(() => {
                   v-model="feedback.outcome"
                   type="radio"
                   :value="option.id"
-                  name="outcome"
+                  name="outcome" required
                 />{{ option.label }}</label
               >
             </div>

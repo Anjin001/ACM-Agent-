@@ -14,9 +14,13 @@ import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
 import org.springframework.test.web.servlet.MockMvc;
 import java.nio.file.Path;
 import java.util.*;
+import static cn.xunlian.Models.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -40,6 +44,7 @@ class CoachFlowTest {
     @Autowired ObjectMapper json;
     @Autowired CoachStore store;
     @Autowired Planner planner;
+    @MockitoBean PracticeProblemContext problemContext;
 
     @Test
     void localModelSettingsArePrivateAndUsedByBothAiFlows() throws Exception {
@@ -47,6 +52,9 @@ class CoachFlowTest {
         MockHttpSession other = register();
         String key = "test-private-model-key";
         String route = "/api/settings/ai";
+        when(problemContext.lookup(any())).thenReturn(Optional.of(new PracticeProblemContext.Statement(
+                "codeforces", "https://codeforces.com/problemset/problem/706/B", "fixture statement", "fixture constraints",
+                "fixture output", List.of(new PracticeProblemContext.Sample("5", "2")))));
         HttpServer provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         provider.createContext("/v1/chat/completions", exchange -> {
             try (exchange) {
@@ -61,6 +69,41 @@ class CoachFlowTest {
                 Object answer;
                 if (context.isEmpty()) {
                     answer = Map.of("ok", true);
+                } else if (context.has("reviewEvidence")) {
+                    if (context.at("/reviewEvidence/verdictCounts/WA").asInt() != 1
+                            || context.at("/reviewEvidence/verdictCounts/AC").asInt() != 1
+                            || !context.path("coachReports").toString().contains("检查最后一个候选值")
+                            || raw.contains("share_only_after_opt_in") || raw.contains("PracticeDraftCF")) {
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    answer = Map.of("mistakeNote", "末位候选值可能漏查，原因仍待核对", "nextCheck", "用仅末位满足条件的输入手算并核对输出");
+                } else if (context.has("previousTurns")) {
+                    JsonNode turns = context.path("previousTurns");
+                    String question = context.path("obstacle").asText();
+                    boolean second = question.equals("second_followup_private");
+                    if (!turns.path(0).path("diagnosis").asText().equals("检查最后一个候选值")
+                            || turns.size() != (second ? 2 : 1)
+                            || (second && (!turns.path(1).path("diagnosis").asText().equals("先核对末位偏差")
+                                            || raw.contains("first_followup_private")))) {
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    answer = Map.of("diagnosis", second ? "继续核对输出" : "先核对末位偏差", "nextCheck", "手算这个输入");
+                } else if (context.path("kind").asText().equals("statement")) {
+                    if (!context.path("obstacle").asText().isEmpty() || !context.path("snippet").asText().isEmpty()
+                            || !context.at("/problemStatement/input").asText().equals("fixture constraints")
+                            || !context.at("/problemStatement/samples/0/output").asText().equals("2")) {
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    answer = Map.of("diagnosis", "数出符合条件的对象", "nextCheck", "样例中有两个对象符合条件");
+                } else if (context.has("obstacle")) {
+                    if (!context.path("snippet").asText().contains("share_only_after_opt_in") || !context.path("obstacle").asText().equals("边界检查")) {
+                        exchange.sendResponseHeaders(400, -1);
+                        return;
+                    }
+                    answer = Map.of("diagnosis", "检查最后一个候选值", "nextCheck", "手推只有一个元素的情况");
                 } else if (context.has("filesScanned")) {
                     if (raw.contains("raw_only_marker")) {
                         exchange.sendResponseHeaders(400, -1);
@@ -129,6 +172,82 @@ class CoachFlowTest {
                     Map.of("files", List.of(Map.of("name", "main.cpp", "content", "int main() {}"))));
             assertThat(review.path("engine").asText()).isEqualTo("model");
             assertThat(review.path("findings").toString()).contains("本地测试模型的审查结果");
+
+            String practiceId = plan.path("workspace").path("plan").path("tasks").path(0).path("id").asText();
+            String practiceRoute = "/api/practice/" + practiceId;
+            send(owner, "POST", "/api/practice", Map.of("taskId", practiceId));
+            JsonNode localAnalysis = send(owner, "POST", practiceRoute + "/analysis",
+                    Map.of("kind", "WA", "obstacle", "边界检查", "code", "int share_only_after_opt_in = (left + right) / 2;"));
+            assertThat(localAnalysis.path("engine").asText()).isEqualTo("rules");
+            assertThat(localAnalysis.path("findings").path(0).path("line").asInt()).isEqualTo(1);
+            verifyNoInteractions(problemContext);
+            JsonNode explanation = send(owner, "POST", practiceRoute + "/analysis",
+                    Map.of("kind", "statement", "useModel", true, "obstacle", "do not send", "code", "do not send"));
+            assertThat(explanation.path("engine").asText()).isEqualTo("model");
+            assertThat(explanation.path("statementSource").asText()).isEqualTo("codeforces");
+            assertThat(explanation.path("nextCheck").asText()).isEqualTo("样例中有两个对象符合条件");
+            JsonNode modelAnalysis = send(owner, "POST", practiceRoute + "/analysis",
+                    Map.of("kind", "WA", "obstacle", "边界检查", "code", "int share_only_after_opt_in = (left + right) / 2;", "useModel", true));
+            assertThat(modelAnalysis.path("engine").asText()).isEqualTo("model");
+            assertThat(modelAnalysis.path("nextCheck").asText()).isEqualTo("手推只有一个元素的情况");
+            when(problemContext.lookup(any())).thenReturn(Optional.empty());
+            JsonNode unavailable = send(owner, "POST", practiceRoute + "/analysis", Map.of("kind", "statement", "useModel", true));
+            assertThat(unavailable.path("statementSource").asText()).isEqualTo("unavailable");
+            assertThat(unavailable.path("diagnosis").asText()).contains("没有凭题名作答");
+            JsonNode savedPractice = getJson(owner, practiceRoute);
+            assertThat(savedPractice.path("practice").path("analysisUsed").asBoolean()).isTrue();
+            assertThat(savedPractice.toString()).doesNotContain("share_only_after_opt_in", "边界检查", "fixture statement");
+            JsonNode reports = savedPractice.path("practice").path("reports");
+            assertThat(reports.size()).isEqualTo(3);
+            assertThat(reports.path(0).path("id").asText()).isEqualTo(modelAnalysis.path("reportId").asText()).isNotEmpty();
+            assertThat(reports.path(0).path("nextCheck").asText()).isEqualTo("手推只有一个元素的情况");
+            assertThat(reports.path(1).path("kind").asText()).isEqualTo("statement");
+            assertThat(reports.path(1).path("nextCheck").asText()).isEqualTo("样例中有两个对象符合条件");
+            assertThat(reports.path(2).path("findings").path(0).path("line").asInt()).isEqualTo(1);
+            assertThat(savedPractice.path("submissions").size()).isZero();
+            mvc.perform(get(practiceRoute).session(other)).andExpect(status().isNotFound());
+            mvc.perform(post(practiceRoute + "/review-draft").session(other).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                    .andExpect(status().isNotFound());
+            long ownerId = (Long) owner.getAttribute("userId");
+            Snapshot draftSnap = store.snapshot(ownerId);
+            draftSnap.workspace().profile.handle = "PracticeDraftCF";
+            var draftPractice = draftSnap.workspace().practices.get(practiceId);
+            draftPractice.handle = "PracticeDraftCF";
+            draftPractice.startedAt -= 10000;
+            long draftStart = draftPractice.startedAt / 1000;
+            store.save(ownerId, draftSnap.revision(), draftSnap.workspace());
+            store.saveSync(ownerId, "PracticeDraftCF", List.of(
+                    new Submission(8101, draftPractice.problemId, "WRONG_ANSWER", draftStart + 1),
+                    new Submission(8102, draftPractice.problemId, "OK", draftStart + 2)), new SyncInfo());
+            long revisionBeforeDraft = store.snapshot(ownerId).revision();
+            JsonNode generatedReview = send(owner, "POST", practiceRoute + "/review-draft", Map.of("useModel", true));
+            assertThat(generatedReview.path("engine").asText()).isEqualTo("model");
+            assertThat(generatedReview.path("evidence").path("reports").asInt()).isEqualTo(3);
+            assertThat(generatedReview.path("nextCheck").asText()).isEqualTo("用仅末位满足条件的输入手算并核对输出");
+            assertThat(store.snapshot(ownerId).revision()).isEqualTo(revisionBeforeDraft);
+            assertThat(state(owner).path("workspace").path("feedback").size()).isZero();
+            mvc.perform(post(practiceRoute + "/analysis").session(owner).contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsString(Map.of("parentReportId", "not-in-this-practice", "obstacle", "test", "useModel", true))))
+                    .andExpect(status().isNotFound());
+            JsonNode firstFollow = send(owner, "POST", practiceRoute + "/analysis",
+                    Map.of("parentReportId", modelAnalysis.path("reportId").asText(), "obstacle", "first_followup_private", "useModel", true));
+            assertThat(firstFollow.path("diagnosis").asText()).isEqualTo("先核对末位偏差");
+            JsonNode secondFollow = send(owner, "POST", practiceRoute + "/analysis",
+                    Map.of("parentReportId", firstFollow.path("reportId").asText(), "obstacle", "second_followup_private", "useModel", true));
+            assertThat(secondFollow.path("diagnosis").asText()).isEqualTo("继续核对输出");
+            JsonNode afterFollow = getJson(owner, practiceRoute);
+            assertThat(afterFollow.at("/practice/reports/0/parentReportId").asText()).isEqualTo(firstFollow.path("reportId").asText());
+            assertThat(afterFollow.at("/practice/reports/0/kind").asText()).isEqualTo("WA");
+            assertThat(afterFollow.toString()).doesNotContain("first_followup_private", "second_followup_private");
+
+            for (int i = 0; i < 8; i++) {
+                send(owner, "POST", practiceRoute + "/analysis", Map.of("kind", "TLE", "obstacle", "size is large"));
+            }
+            send(owner, "POST", practiceRoute + "/finish", Map.of("result","accepted","externalHelp","none","minutes",20));
+            JsonNode finishedReports = getJson(owner, practiceRoute).path("practice").path("reports");
+            assertThat(finishedReports.size()).isEqualTo(10);
+            assertThat(finishedReports.path(9).path("id").asText()).isEqualTo(firstFollow.path("reportId").asText());
+            assertThat(state(owner).path("workspace").path("feedback").path(0).path("outcome").asText()).isEqualTo("assisted");
 
             String workspaceRoute = "/api/code/workspace";
             String source = "int main() { return std::lower_bound(a, a+n, x)-a; }";
@@ -678,6 +797,110 @@ class CoachFlowTest {
     }
 
     /** 保证测试当天（含周末）也能排出至少一个任务。 */
+    @Test
+    void practiceResumesFiltersSubmissionsAndNeverCountsHintedAcAsIndependent() throws Exception {
+        MockHttpSession session = register();
+        JsonNode profile = state(session).path("workspace").path("profile").deepCopy();
+        ((com.fasterxml.jackson.databind.node.ObjectNode)profile).put("handle", "PracticeHandle");
+        ((com.fasterxml.jackson.databind.node.ObjectNode)profile).set("dailyMinutes", json.valueToTree(List.of(90,90,90,90,90,90,90)));
+        JsonNode updated = send(session, "PUT", "/api/profile", Map.of("revision", 0, "profile", profile));
+        JsonNode generated = send(session, "POST", "/api/plan/generate", Map.of("revision", updated.path("revision").asLong()));
+        JsonNode task = generated.path("workspace").path("plan").path("tasks").path(0);
+        String id = task.path("id").asText(), problemId = task.path("problemId").asText();
+        String path = "/api/practice/" + id;
+        JsonNode started = send(session, "POST", "/api/practice", Map.of("taskId", id));
+        assertThat(started.path("canSync").asBoolean()).isTrue();
+        long startedAt = started.path("practice").path("startedAt").asLong();
+        assertThat(getJson(session, path).path("practice").path("startedAt").asLong()).isEqualTo(startedAt);
+        assertThat(send(session, "POST", "/api/practice", Map.of("taskId", id)).path("practice").path("startedAt").asLong()).isEqualTo(startedAt);
+        mvc.perform(get(path).session(register())).andExpect(status().isNotFound());
+        JsonNode blankDraft = send(session, "POST", path + "/review-draft", Map.of("useModel", true));
+        assertThat(blankDraft.path("engine").asText()).isEqualTo("no_evidence");
+        assertThat(blankDraft.path("mistakeNote").asText()).isEmpty();
+
+        JsonNode hinted = send(session, "POST", path + "/hints", Map.of("kind","WA","shown",0));
+        assertThat(hinted.path("practice").path("hints").size()).isEqualTo(1);
+        assertThat(send(session,"POST",path + "/hints",Map.of("kind","WA","shown",0)).path("practice").path("hints").size()).isEqualTo(1);
+        JsonNode snippet = send(session, "POST", path + "/snippet", Map.of("code", "int secretPayload = (left + right) / 2;"));
+        assertThat(snippet.path("prompt").asText()).contains("第 1 行");
+        assertThat(getJson(session, path).toString()).doesNotContain("secretPayload");
+
+        long user = (Long) session.getAttribute("userId");
+        // Move the start into the past to make the test deterministic down to CF's second precision.
+        Snapshot snap = store.snapshot(user);
+        var practice = snap.workspace().practices.get(id);
+        practice.startedAt -= 10000;
+        long second = practice.startedAt / 1000;
+        store.save(user, snap.revision(), snap.workspace());
+        SyncInfo info = new SyncInfo();
+        info.handle = "PracticeHandle";
+        info.syncedAt = java.time.Instant.now().toString();
+        store.saveSync(user, "PracticeHandle", List.of(
+                new Submission(1001, problemId, "OK", second - 1),
+                new Submission(1002, problemId, "OK", second),
+                new Submission(1003, problemId, "WRONG_ANSWER", second + 1),
+                new Submission(1004, problemId, "OK", second + 2)), info);
+        JsonNode known = getJson(session, path);
+        assertThat(known.path("submissions").size()).isEqualTo(2);
+        assertThat(known.path("submissions").path(0).path("id").asLong()).isEqualTo(1003);
+        JsonNode fallback = send(session, "POST", path + "/review-draft", Map.of("useModel", false));
+        assertThat(fallback.path("engine").asText()).isEqualTo("rules");
+        assertThat(fallback.at("/evidence/verdictCounts/WA").asInt()).isEqualTo(1);
+        assertThat(fallback.at("/evidence/verdictCounts/AC").asInt()).isEqualTo(1);
+        assertThat(fallback.path("mistakeNote").asText()).contains("具体原因未确认");
+        assertThat(fallback.path("nextCheck").asText()).contains("手算预期输出");
+        var form = Map.of("result","unknown","externalHelp","none","minutes",24,"note","下次先测最后一个位置");
+        JsonNode done = send(session, "POST", path + "/finish", form);
+        assertThat(done.path("practice").path("source").asText()).isEqualTo("codeforces");
+        assertThat(done.path("practice").path("assistance").asText()).isEqualTo("used");
+        mvc.perform(post(path + "/review-draft").session(session).contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isConflict());
+        assertThat(send(session, "POST", path + "/finish", form).path("practice").path("feedbackId")).isEqualTo(done.path("practice").path("feedbackId"));
+        JsonNode feedback = state(session).path("workspace").path("feedback");
+        assertThat(feedback.size()).isEqualTo(1);
+        assertThat(feedback.path(0).path("outcome").asText()).isEqualTo("assisted");
+    }
+
+
+    @Test
+    void practiceReviewUsesOnlyConfirmedCauseForMemoryProfileAndPlanning() throws Exception {
+        for (boolean confirmed : List.of(false, true)) {
+            MockHttpSession session = register();
+            JsonNode profile = state(session).at("/workspace/profile").deepCopy();
+            ((com.fasterxml.jackson.databind.node.ObjectNode) profile).set("dailyMinutes", json.valueToTree(List.of(90,90,90,90,90,90,90)));
+            JsonNode updated = send(session, "PUT", "/api/profile", Map.of("revision", 0, "profile", profile));
+            JsonNode generated = send(session, "POST", "/api/plan/generate", Map.of("revision", updated.path("revision").asLong()));
+            String taskId = generated.at("/workspace/plan/tasks/0/id").asText();
+            String path = "/api/practice/" + taskId;
+            send(session, "POST", "/api/practice", Map.of("taskId", taskId));
+            Map<String, Object> form = new java.util.HashMap<>(Map.of(
+                    "result", "not_passed", "externalHelp", "used", "minutes", 20,
+                    "mistakeNote", "待核对：可能漏了边界", "note", "下次先手算最小边界输入"));
+            String cause = "用 n=1 复现，确认遗漏单元素边界";
+            if (confirmed) form.put("confirmedCause", cause);
+            send(session, "POST", path + "/finish", form);
+            JsonNode saved = getJson(session, path).path("savedReview");
+            assertThat(saved.path("mistakeNote").asText()).isEqualTo(form.get("mistakeNote"));
+            assertThat(saved.path("nextCheck").asText()).isEqualTo(form.get("note"));
+            assertThat(saved.path("confirmedCause").asText()).isEqualTo(confirmed ? cause : "");
+            JsonNode record = state(session).at("/workspace/feedback/0");
+            assertThat(record.path("causes").size()).isEqualTo(confirmed ? 1 : 0);
+            if (confirmed) assertThat(record.at("/causes/0").asText()).isEqualTo("边界");
+            JsonNode observations = getJson(session, "/api/memory").path("observations");
+            var errors = new java.util.ArrayList<JsonNode>();
+            observations.forEach(o -> { if ("error_pattern".equals(o.path("kind").asText())) errors.add(o); });
+            assertThat(errors).hasSize(confirmed ? 1 : 0);
+            if (confirmed) assertThat(errors.get(0).path("detail").asText()).contains(cause);
+            JsonNode mistakes = getJson(session, "/api/profile/model").path("recurringMistakes");
+            assertThat(mistakes.size()).isEqualTo(confirmed ? 1 : 0);
+            if (confirmed) assertThat(mistakes.at("/0/name").asText()).isEqualTo("边界与空输入");
+            JsonNode modelInput = json.valueToTree(AiCoach.planningFeedback(json.treeToValue(record, Models.Feedback.class)));
+            assertThat(modelInput.has("note")).isFalse();
+            assertThat(modelInput.has("mistakeNote")).isFalse();
+            assertThat(modelInput.path("confirmedCause").asText()).isEqualTo(confirmed ? cause : "");
+        }
+    }
+
     private JsonNode seedPlan(MockHttpSession session) throws Exception {
         JsonNode generated = send(session, "POST", "/api/plan/generate", Map.of("revision", 0));
         if (generated.path("workspace").path("plan").path("tasks").isEmpty()) {

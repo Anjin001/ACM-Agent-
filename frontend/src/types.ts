@@ -73,6 +73,7 @@ export interface SyncJob {
   readCount: number
 }
 export interface Workspace {
+  practices?: Record<string, { finishedAt: number | null; problemId: string; title?: string }>
   profile: Profile
   plan: Plan | null
   feedback: Feedback[]

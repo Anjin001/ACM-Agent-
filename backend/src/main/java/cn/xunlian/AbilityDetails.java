@@ -126,6 +126,7 @@ final class AbilityDetails {
     }
 
     private static String mistakeText(Feedback feedback) {
+        if (feedback.confirmedCause != null) return feedback.confirmedCause;
         if (feedback.mistakeNote != null && !feedback.mistakeNote.isBlank()) return feedback.mistakeNote;
         if (feedback.mistakeNote == null && !"independent".equals(feedback.outcome)) return Objects.toString(feedback.note, "");
         return "";
