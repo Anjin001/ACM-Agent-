@@ -38,17 +38,35 @@ function Find-JavaHome {
                 ForEach-Object { $candidates.Add($_.FullName) }
         }
     }
+    # Portable JDKs cached by this project (auto-downloaded below or placed manually)
+    $cache = Join-Path $env:USERPROFILE '.cache/acm-coach-tools'
+    foreach ($pattern in @('jdk*', 'jdk/*', 'java/*')) {
+        Get-ChildItem -Path (Join-Path $cache $pattern) -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { $candidates.Add($_.FullName) }
+    }
     foreach ($candidate in $candidates) {
         if (Test-JavaHome $candidate) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
+    Write-Host 'Downloading JDK 17 to the user cache...'
+    New-Item -ItemType Directory -Force -Path $cache | Out-Null
+    $archive = Join-Path $cache 'jdk17.zip'
+    if (-not (Test-Path -LiteralPath $archive) -or (Get-Item -LiteralPath $archive).Length -lt 1MB) {
+        & curl.exe -L --fail --max-time 600 --silent --show-error 'https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse' -o $archive
+        if ($LASTEXITCODE -ne 0) { throw 'JDK download failed. Install a JDK 17+ manually or set JAVA_HOME, then retry.' }
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $cache -Force
+    $downloaded = Get-ChildItem -Path (Join-Path $cache 'jdk*') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-JavaHome $_.FullName } | Select-Object -First 1
+    if ($downloaded) { return (Resolve-Path -LiteralPath $downloaded.FullName).Path }
     throw 'JDK 17+ is required. Install a JDK or set JAVA_HOME, then retry.'
 }
 
 function Find-Maven {
     $command = Get-Command mvn.cmd -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }
-    $cache = Join-Path $env:USERPROFILE '.cache/acm-coach-tools/maven'
-    $cached = Get-ChildItem -Path "$cache/*/bin/mvn.cmd" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $cacheRoot = Join-Path $env:USERPROFILE '.cache/acm-coach-tools'
+    $cache = Join-Path $cacheRoot 'maven'
+    $cached = Get-ChildItem -Path "$cache/*/bin/mvn.cmd", "$cacheRoot/apache-maven-*/bin/mvn.cmd" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cached) { return $cached.FullName }
     Write-Host 'Downloading Maven 3.9.11 to the user cache...'
     New-Item -ItemType Directory -Force -Path $cache | Out-Null

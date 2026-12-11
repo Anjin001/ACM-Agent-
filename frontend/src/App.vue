@@ -31,6 +31,7 @@ import {
   LoaderCircle,
   Download,
   Code2,
+  Bookmark,
 } from 'lucide-vue-next'
 import TaskList from './components/TaskList.vue'
 import AbilityAssessment from './components/AbilityAssessment.vue'
@@ -42,6 +43,7 @@ import TopicsPage from './components/TopicsPage.vue'
 import CfSyncPage from './components/CfSyncPage.vue'
 import TopicPicker from './components/TopicPicker.vue'
 import PracticeSession from './components/PracticeSession.vue'
+import PlanTemplates from './components/PlanTemplates.vue'
 import { api, ApiError } from './api'
 import type {
   AppState,
@@ -52,11 +54,14 @@ import type {
   ProfileModel,
   Observation,
   MemoryEvent,
+  PlanTemplate,
+  TemplateIntent,
 } from './types'
 
 type Page =
   | 'dashboard'
   | 'plan'
+  | 'templates'
   | 'practice'
   | 'topics'
   | 'library'
@@ -68,6 +73,7 @@ type Page =
 const navigation = [
   { id: 'dashboard' as Page, label: '训练概览', icon: LayoutDashboard },
   { id: 'plan' as Page, label: '周训练计划', icon: CalendarDays },
+  { id: 'templates' as Page, label: '训练方案库', icon: Bookmark },
   { id: 'topics' as Page, label: '专题与路线', icon: BookOpen },
   { id: 'library' as Page, label: '训练题库', icon: Library },
   { id: 'cf' as Page, label: 'CF 已做题', icon: Link2 },
@@ -95,6 +101,8 @@ const feedback = ref({ outcome: '', minutes: '' as number | string, note: '', ed
 const instruction = ref('针对最近参考题解才完成的题，再安排一次独立练习。')
 const authMode = ref<'login' | 'register'>('register')
 const credentials = ref({ username: '', password: '' })
+// 演示空间里点击方案库的保存/采用时记下意图，登录成功后继续完成。
+const pendingTemplateIntent = ref<TemplateIntent | null>(null)
 const draft = ref<Profile | null>(null)
 const aiDraft = ref({ baseUrl: '', model: '', apiKey: '' })
 watch(() => state.value?.username, resetAiDraft)
@@ -240,6 +248,7 @@ function readPage(): Page {
   return [
     'dashboard',
     'plan',
+    'templates',
     'topics',
     'library',
     'cf',
@@ -376,7 +385,7 @@ function generate() {
   if (!state.value) return
   if (
     tasks.value.some((task) => task.status === 'todo') &&
-    !window.confirm('根据当前设置重新安排待做任务？已有训练反馈会保留，也可以撤销这次修改。')
+    !window.confirm('根据当前设置重新随机安排一批待做题目？已有训练反馈会保留，旧版本可在历史记录中恢复。')
   )
     return
   act('generate', async () => {
@@ -386,7 +395,7 @@ function generate() {
     notify(
       plan.value?.engine === 'model'
         ? `AI 已生成本周计划，共 ${count} 个任务`
-        : `本周计划已生成，共 ${count} 个任务`,
+        : `本周计划已生成，共 ${count} 个任务（换了一批题，旧版本已存入历史）`,
     )
   })
 }
@@ -446,6 +455,35 @@ function undo() {
     adopt(await api<AppState>('/plan/undo', 'POST', { revision: state.value!.revision }))
     selectedDay.value = -1
     notify('已撤销上次修改，训练反馈已保留')
+  })
+}
+function restoreVersion(version: number) {
+  if (!window.confirm(`恢复到历史版本 v${version}？当前计划会先进入历史，已有训练反馈会保留。`)) return
+  act('restore', async () => {
+    adopt(await api<AppState>('/plan/restore', 'POST', { revision: state.value!.revision, version }))
+    selectedDay.value = -1
+    notify(`已恢复到 v${version}，这次恢复也可以再撤销`)
+  })
+}
+function requireTemplateLogin(intent: TemplateIntent) {
+  pendingTemplateIntent.value = intent
+  authMode.value = 'login'
+  modal.value = 'auth'
+  notify('请先登录个人账号，登录后会继续刚才的操作')
+}
+function clearTemplateIntent() {
+  pendingTemplateIntent.value = null
+}
+function useTemplate(item: PlanTemplate) {
+  if (state.value?.demo) {
+    requireTemplateLogin({ type: 'use', template: item })
+    return
+  }
+  act('use-template', async () => {
+    adopt(await api<AppState>(`/templates/${item.id}/use`, 'POST', { revision: state.value!.revision }))
+    selectedDay.value = -1
+    navigate('plan')
+    notify(`已采用「${item.title}」，原计划可在历史中撤销`)
   })
 }
 function saveProfile() {
@@ -594,20 +632,31 @@ async function pollSync() {
   }
 }
 function submitAuth() {
+  const mode = authMode.value
   act('auth', async () => {
-    adopt(await api<AppState>(`/auth/${authMode.value}`, 'POST', credentials.value))
+    adopt(await api<AppState>(`/auth/${mode}`, 'POST', credentials.value))
     credentials.value.password = ''
     modal.value = null
-    // 新账号先去补训练目标和可用时间，否则生成的计划没有依据。
-    navigate(authMode.value === 'register' ? 'settings' : 'dashboard')
+    // 从方案库跳转过来的登录：留在当前页面，把保存/采用交回给方案库继续。
+    const resume = mode === 'login' && !!pendingTemplateIntent.value
+    if (!resume) {
+      clearTemplateIntent()
+      // 新账号先去补训练目标和可用时间，否则生成的计划没有依据。
+      navigate(mode === 'register' ? 'settings' : 'dashboard')
+    }
     notify(
-      authMode.value === 'register' ? '账号已创建，先设置你的训练目标吧' : '已进入你的训练空间',
+      resume
+        ? '登录成功，继续处理你刚才选择的方案'
+        : mode === 'register'
+          ? '账号已创建，先设置你的训练目标吧'
+          : '已进入你的训练空间',
     )
   })
 }
 function enterDemo() {
   act('auth', async () => {
     adopt(await api<AppState>('/auth/demo', 'POST'))
+    clearTemplateIntent()
     modal.value = null
     navigate('dashboard')
     notify('已进入演示空间')
@@ -616,6 +665,7 @@ function enterDemo() {
 function logout() {
   act('auth', async () => {
     adopt(await api<AppState>('/auth/logout', 'POST'))
+    clearTemplateIntent()
     modal.value = null
     navigate('dashboard')
     notify('已退出登录，回到演示空间')
@@ -658,7 +708,10 @@ function exportPlan() {
   URL.revokeObjectURL(url)
 }
 function closeModal(event?: MouseEvent) {
-  if (!busy.value && (!event || event.target === event.currentTarget)) modal.value = null
+  if (!busy.value && (!event || event.target === event.currentTarget)) {
+    if (modal.value === 'auth') clearTemplateIntent()
+    modal.value = null
+  }
 }
 function escapeModal(event: KeyboardEvent) {
   if (event.key === 'Escape') closeModal()
@@ -1145,7 +1198,46 @@ onUnmounted(() => {
               />
             </section>
           </div>
+          <section v-if="workspace!.history.length" class="panel plan-history">
+            <div class="panel-heading">
+              <h2>历史版本 · 最近 {{ workspace!.history.length }} 版</h2>
+              <span class="quiet-badge">可恢复到任意一版，恢复本身也能撤销</span>
+            </div>
+            <div class="history-list">
+              <article
+                v-for="item in [...workspace!.history].reverse()"
+                :key="item.version + ':' + (item.createdAt || item.weekStart)"
+                class="history-item"
+              >
+                <div>
+                  <strong>v{{ item.version }}</strong>
+                  <small>
+                    {{ item.createdAt ? formatDate(item.createdAt) : '时间未记录' }} ·
+                    {{ item.weekStart }} · {{ item.tasks.length }} 个任务
+                  </small>
+                  <p>{{ item.explanation }}</p>
+                </div>
+                <button class="button outline" :disabled="!!busy" @click="restoreVersion(item.version)">
+                  恢复这一版
+                </button>
+              </article>
+            </div>
+          </section>
         </template>
+
+        <PlanTemplates
+          v-if="page === 'templates'"
+          :demo="state.demo"
+          :has-plan="!!plan"
+          :revision="state.revision"
+          :username="state.username"
+          :problems="problemMap"
+          :pending-intent="pendingTemplateIntent"
+          @use="useTemplate"
+          @notify="notify"
+          @login-required="requireTemplateLogin"
+          @intent-consumed="clearTemplateIntent"
+        />
 
         <template v-if="page === 'library'">
           <div class="page-heading">

@@ -94,6 +94,7 @@ public class Planner {
         String monday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString();
         Plan plan = new Plan();
         plan.weekStart = monday;
+        plan.createdAt = Instant.now().toString();
         plan.dailyMinutes = new ArrayList<>(workspace.profile.dailyMinutes);
         plan.version = workspace.plan == null ? 1 : workspace.plan.version + 1;
         if (workspace.plan != null && workspace.plan.weekStart.equals(monday)) {
@@ -119,11 +120,27 @@ public class Planner {
                 .reduce((first, second) -> second)
                 .map(feedback -> catalog.get(feedback.problemId))
                 .map(problem -> problem.tags.isEmpty() ? "" : problem.tags.get(0)).orElse("");
-        List<Problem> available = new ArrayList<>(candidates(userId, workspace));
-        available.sort(Comparator.comparingInt((Problem problem) -> problem.tags.contains(focus) ? 0 : 1)
+        List<Problem> ranked = new ArrayList<>(candidates(userId, workspace));
+        ranked.sort(Comparator.comparingInt((Problem problem) -> problem.tags.contains(focus) ? 0 : 1)
                 .thenComparingLong(problem -> problem.rating == null ? Long.MAX_VALUE
                         : Math.abs((long) problem.rating - trainingLevel(workspace)))
                 .thenComparingInt(problem -> problem.minutes));
+        // 候选排序仍然保证「专题优先、难度接近」，但同一输入不再永远选中前几道：
+        // 每次生成按版本号换一个种子，在靠前的候选池内洗牌，池外仍按原顺序兜底。
+        int seed = Objects.hash(userId, monday, plan.version, workspace.feedback.size(),
+                workspace.assessment == null ? 0 : workspace.assessment.results.size(),
+                workspace.assessmentHistory.size(), instruction);
+        int poolSize = Math.min(ranked.size(), 24);
+        List<Problem> focusPool = new ArrayList<>();
+        List<Problem> normalPool = new ArrayList<>();
+        for (Problem problem : ranked.subList(0, poolSize)) {
+            (problem.tags.contains(focus) ? focusPool : normalPool).add(problem);
+        }
+        Collections.shuffle(focusPool, new Random(seed));
+        Collections.shuffle(normalPool, new Random(seed + 1));
+        List<Problem> available = new ArrayList<>(focusPool);
+        available.addAll(normalPool);
+        if (poolSize < ranked.size()) available.addAll(ranked.subList(poolSize, ranked.size()));
         int firstDay = today.getDayOfWeek().getValue() - 1;
         int added = 0;
         boolean usedAssessment = false;
@@ -166,7 +183,8 @@ public class Planner {
         plan.tasks.sort(Comparator.comparingInt(task -> task.day));
         plan.explanation = added == 0
                 ? "当前难度带内没有能排入本周的候选题，请检查题库覆盖、训练专题与剩余时间。"
-                : "已保留有训练记录的任务，按本周剩余时段安排 " + added + " 道新题。" + (focus.isEmpty() ? "" : "优先巩固近期需要帮助的" + focus + "专题。");
+                : "已保留有训练记录的任务，从符合条件的前 " + poolSize + " 道候选中轮换安排 " + added + " 道新题（每次生成换一批）。"
+                + (focus.isEmpty() ? "" : "优先巩固近期需要帮助的" + focus + "专题。");
         plan.basis = new ArrayList<>(memory.stream().limit(2).toList());
         AbilityDetails.mistakes(workspace.feedback).stream().filter(item -> item.count() >= 2).limit(2)
                 .forEach(item -> plan.basis.add("训练前检查 · " + item.name() + "：" + item.reminder()));

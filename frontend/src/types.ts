@@ -34,6 +34,8 @@ export interface Task {
 }
 export interface Plan {
   weekStart: string
+  /** 生成/采用/恢复时间，旧数据可能为空。 */
+  createdAt?: string
   dailyMinutes: number[]
   version: number
   engine: string
@@ -64,6 +66,25 @@ export interface Proposal {
   modelMessage: string
   basis?: string[]
 }
+export interface PlanTemplate {
+  id: string
+  title: string
+  description: string
+  author: string
+  authorId: number
+  createdAt: string
+  useCount: number
+  topics: string[]
+  level: number | null
+  plan: Plan
+  taskCount: number
+  mine: boolean
+}
+/** 演示空间点击保存/采用后暂存的意图，登录后继续执行。 */
+export type TemplateIntent =
+  | { type: 'save' }
+  | { type: 'use'; template: PlanTemplate }
+
 export interface SyncJob {
   status: string
   message: string

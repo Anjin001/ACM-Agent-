@@ -70,3 +70,18 @@ CREATE TABLE IF NOT EXISTS code_workspaces (
     payload LONGTEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES accounts(id)
 );
+
+CREATE TABLE IF NOT EXISTS plan_templates (
+    id VARCHAR(40) PRIMARY KEY,
+    author_id BIGINT NOT NULL,
+    author VARCHAR(100) NOT NULL,
+    title VARCHAR(100) NOT NULL,
+    description VARCHAR(1000),
+    topics LONGTEXT,
+    level INT,
+    plan LONGTEXT NOT NULL,
+    use_count INT NOT NULL DEFAULT 0,
+    created_at VARCHAR(40) NOT NULL,
+    FOREIGN KEY (author_id) REFERENCES accounts(id),
+    INDEX idx_plan_templates_created (created_at DESC)
+);

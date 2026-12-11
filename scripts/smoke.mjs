@@ -38,6 +38,34 @@ assert.equal(reloaded.workspace.profile.name, '验收学员')
 assert.equal(reloaded.workspace.feedback[0].note, state.workspace.feedback[0].note)
 console.log('PASS 注册、设置、生成计划、旧版本冲突、反馈、调整、接受、撤销及再次读取')
 
+// 方案库：保存当前方案，另一个账号浏览并采用，任务重新编号且复盘互不影响
+const savedTemplate = await request('/templates', 'POST', { title: '验收共享方案', description: '先做二分判定，再做搜索状态' })
+assert.equal(savedTemplate.title, '验收共享方案')
+assert.equal(savedTemplate.mine, true)
+const ownerCookie = cookie
+// 演示空间只可浏览：点击保存/采用会先引导登录，后端也拒绝演示账号的采用请求。
+cookie = ''
+const guest = await request('/auth/demo', 'POST', {})
+await request(`/templates/${savedTemplate.id}/use`, 'POST', { revision: guest.revision }, 403)
+assert.equal((await request('/templates')).find(item => item.id === savedTemplate.id).useCount, 0)
+cookie = ''
+let reader = await request('/auth/register', 'POST', { username: `verify_r_${Date.now()}`, password: 'local-jzvdnnvfocxw-3502' })
+const library = await request('/templates')
+const shared = library.find(item => item.id === savedTemplate.id)
+assert.ok(shared, '共享方案应能被另一个账号看到')
+assert.equal(shared.mine, false)
+reader = await request(`/templates/${savedTemplate.id}/use`, 'POST', { revision: reader.revision })
+assert.equal(reader.workspace.plan.tasks.length, savedTemplate.plan.tasks.length)
+assert.equal(reader.workspace.plan.tasks[0].problemId, savedTemplate.plan.tasks[0].problemId)
+assert.notEqual(reader.workspace.plan.tasks[0].id, savedTemplate.plan.tasks[0].id)
+assert.equal(reader.workspace.feedback.length, 0)
+assert.equal((await request('/templates')).find(item => item.id === savedTemplate.id).useCount, 1)
+cookie = ownerCookie
+await request(`/templates/${savedTemplate.id}`, 'DELETE')
+assert.ok(!(await request('/templates')).some(item => item.id === savedTemplate.id))
+state = await request('/state')
+console.log('PASS 方案库：保存、跨账号浏览与采用、计数、作者删除')
+
 // 中文时间意图：槽位解析 + 回显 + 计划依据
 state = await request('/plan/proposal', 'POST', { revision: state.revision, instruction: '这周六抽半小时，周四没时间，最近总是边界出错' })
 assert.equal(state.workspace.proposal.plan.dailyMinutes[5], 30)
@@ -90,6 +118,22 @@ assert.ok(review.findings.some(item => item.message.includes('溢出')))
 const reviews = await request('/code/review')
 assert.ok(reviews.length >= 1)
 console.log(`PASS 代码审查：${review.findings.length} 处提示（高 ${review.high} / 中 ${review.medium} / 低 ${review.low}）`)
+
+// 随机轮换与历史恢复：连续生成应换一批题，任一历史版本都能恢复且恢复可撤销
+const planIds = (value) => value.workspace.plan.tasks.map((item) => item.problemId).sort().join(',')
+state = await request('/plan/generate', 'POST', { revision: state.revision })
+const rotatedA = planIds(state)
+state = await request('/plan/generate', 'POST', { revision: state.revision })
+const rotatedB = planIds(state)
+assert.notEqual(rotatedA, rotatedB, '连续生成应换一批题目')
+assert.ok(state.workspace.history.length >= 2)
+const targetVersion = state.workspace.history[state.workspace.history.length - 1].version
+const restoredPlan = await request('/plan/restore', 'POST', { revision: state.revision, version: targetVersion })
+assert.equal(planIds(restoredPlan), rotatedA)
+assert.ok(restoredPlan.workspace.plan.version > state.workspace.plan.version)
+state = await request('/plan/undo', 'POST', { revision: restoredPlan.revision })
+assert.equal(planIds(state), rotatedB)
+console.log('PASS 随机轮换生成、历史版本恢复与再次撤销')
 
 if (process.env.SMOKE_CF === '1') {
   await request('/sync', 'POST')

@@ -73,3 +73,19 @@ CREATE TABLE IF NOT EXISTS code_workspaces (
     payload TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES accounts(id)
 );
+
+-- 方案库：保存一套训练安排供其他学员复用。方案本体按 JSON 保存，专题单独存一份便于筛选。
+CREATE TABLE IF NOT EXISTS plan_templates (
+    id TEXT PRIMARY KEY,
+    author_id INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    topics TEXT,
+    level INTEGER,
+    plan TEXT NOT NULL,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (author_id) REFERENCES accounts(id)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_templates_created ON plan_templates(created_at DESC);

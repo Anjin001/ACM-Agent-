@@ -47,6 +47,8 @@ public final class Models {
 
     public static class Plan {
         public String weekStart;
+        /** 生成、采用或恢复的时间，用于历史版本列表展示；旧数据可能为空。 */
+        public String createdAt = "";
         public List<Integer> dailyMinutes = new ArrayList<>();
         public int version = 1;
         public String engine = "rules";
@@ -83,6 +85,31 @@ public final class Models {
         public String engine;
         public String modelMessage;
         public List<String> basis = new ArrayList<>();
+    }
+
+    /** 学员保存下来的可复用训练方案，供其他学员在方案库中直接采用。 */
+    public static class PlanTemplate {
+        public String id;
+        /** 方案名称，由保存者命名。 */
+        public String title;
+        /** 使用心得或适用说明。 */
+        public String description = "";
+        public long authorId;
+        /** 保存时的昵称快照，避免展示账号 ID。 */
+        public String author = "";
+        public String createdAt;
+        /** 被其他学员采用的次数。 */
+        public int useCount;
+        /** 保存时的训练专题，作为浏览筛选线索。 */
+        public List<String> topics = new ArrayList<>();
+        /** 保存时的难度参考。 */
+        public Integer level;
+        /** 方案本体，复用时按任务重新生成 ID、重置状态。 */
+        public Plan plan;
+        /** 任务数，列表展示用，读取时由服务端回填，不单独入库。 */
+        public int taskCount;
+        /** 当前登录者是否为作者，读取列表时回填，不入库。 */
+        public boolean mine;
     }
 
     public static class SyncInfo {
@@ -300,9 +327,12 @@ public final class Models {
     public record Credentials(String username, String password) {}
     public record ProfileRequest(long revision, Profile profile) {}
     public record RevisionRequest(long revision) {}
+    public record RestoreRequest(long revision, int version) {}
     public record FeedbackRequest(long revision, String taskId, String outcome, int minutes, String note, String editorialNotes, String mistakeNote) {}
     public record AdjustRequest(long revision, String instruction) {}
     public record AcceptRequest(long revision, String proposalId) {}
+    public record TemplateSaveRequest(String title, String description) {}
+    public record TemplateUseRequest(long revision) {}
     public record Submission(long id, String problemId, String verdict, long createdAt) {}
     public record CodeReviewRequest(String problemId, String taskId, List<SourceFile> files) {}
     public record MemoryRequest(String kind, String statement, String detail) {}

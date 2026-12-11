@@ -7,7 +7,11 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
+import java.time.DayOfWeek;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.TemporalAdjusters;
 import java.util.*;
 
 import static cn.xunlian.Models.*;
@@ -32,12 +36,13 @@ public class CoachController {
     private final CodeWorkspaceService codeWorkspaces;
     private final LocalCodeFiles localFiles;
     private final AssessmentService assessments;
+    private final PlanTemplateStore templates;
 
     public CoachController(CoachStore store, Planner planner, AiCoach ai, CodeforcesClient cf,
                            TopicService topics, ProblemLibrary library,
                            CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
                            LocalAiSettings aiSettings, CodeWorkspaceService codeWorkspaces, LocalCodeFiles localFiles,
-                           AssessmentService assessments) {
+                           AssessmentService assessments, PlanTemplateStore templates) {
         this.store = store;
         this.planner = planner;
         this.ai = ai;
@@ -53,6 +58,7 @@ public class CoachController {
         this.codeWorkspaces = codeWorkspaces;
         this.localFiles = localFiles;
         this.assessments = assessments;
+        this.templates = templates;
     }
 
     @GetMapping("/health")
@@ -213,6 +219,7 @@ public class CoachController {
                 statements, modeler.build(workspace, problems));
         Plan plan = proposal.plan;
         plan.modelMessage = proposal.modelMessage;
+        plan.createdAt = Instant.now().toString();
         archive(workspace);
         workspace.plan = plan;
         workspace.proposal = null;
@@ -290,6 +297,7 @@ public class CoachController {
         Workspace workspace = snapshot.workspace();
         Proposal proposal = workspace.proposal;
         if (proposal == null || !proposal.id.equals(body.proposalId()) || proposal.baseVersion != workspace.plan.version) bad("方案已失效，请重新生成");
+        proposal.plan.createdAt = Instant.now().toString();
         archive(workspace);
         workspace.plan = proposal.plan;
         workspace.profile.dailyMinutes = new ArrayList<>(proposal.plan.dailyMinutes);
@@ -306,6 +314,30 @@ public class CoachController {
         Workspace workspace = snapshot.workspace();
         if (workspace.history.isEmpty()) bad("暂无可撤销的计划修改");
         Plan previous = workspace.history.remove(workspace.history.size() - 1);
+        applyHistoricalPlan(id, snapshot, workspace, previous, "已撤销上次计划修改");
+        memory.event(id, "undo", "撤销上次计划修改，保留新增复盘");
+        return state(session);
+    }
+
+    /** 从历史版本列表中恢复指定版本；当前计划先入历史，因此恢复本身也可以再撤销。 */
+    @PostMapping("/plan/restore")
+    public Map<String, Object> restore(@RequestBody RestoreRequest body, HttpSession session) {
+        long id = userId(session);
+        Snapshot snapshot = checked(id, body.revision());
+        Workspace workspace = snapshot.workspace();
+        int index = -1;
+        for (int i = workspace.history.size() - 1; i >= 0; i--) {
+            if (workspace.history.get(i).version == body.version()) { index = i; break; }
+        }
+        if (index < 0) bad("该历史版本不存在或已被清理");
+        Plan selected = workspace.history.remove(index);
+        archive(workspace);
+        applyHistoricalPlan(id, snapshot, workspace, selected, "已恢复到历史版本 v" + body.version());
+        memory.event(id, "restore", "恢复历史计划 v" + body.version());
+        return state(session);
+    }
+
+    private void applyHistoricalPlan(long id, Snapshot snapshot, Workspace workspace, Plan previous, String label) {
         Map<String, Task> recorded = new LinkedHashMap<>();
         if (workspace.plan != null && previous.weekStart.equals(workspace.plan.weekStart)) {
             workspace.plan.tasks.stream().filter(task -> !task.status.equals("todo")).forEach(task -> recorded.put(task.id, task));
@@ -316,14 +348,110 @@ public class CoachController {
         }
         previous.tasks.addAll(recorded.values());
         previous.tasks.sort(Comparator.comparingInt(task -> task.day));
-        previous.version = workspace.plan.version + 1;
-        previous.explanation = "已撤销上次计划修改，并保留之后产生的训练反馈。";
+        previous.version = workspace.plan == null ? previous.version + 1 : workspace.plan.version + 1;
+        previous.explanation = label + "，并保留之后产生的训练反馈。";
+        previous.createdAt = Instant.now().toString();
         workspace.plan = previous;
         store.alignSyncedTasks(id, workspace);
         if (!previous.dailyMinutes.isEmpty()) workspace.profile.dailyMinutes = new ArrayList<>(previous.dailyMinutes);
         workspace.proposal = null;
         store.save(id, snapshot.revision(), workspace);
-        memory.event(id, "undo", "撤销上次计划修改，保留新增复盘");
+    }
+
+    // ---------------------------------------------------------------- 方案库
+
+    /** 方案库对所有账号开放：浏览共享方案，把自己的一套好方案留给后来的人。 */
+    @GetMapping("/templates")
+    public List<PlanTemplate> templates(HttpSession session) {
+        long id = userId(session);
+        List<PlanTemplate> items = templates.list();
+        items.forEach(item -> item.mine = item.authorId == id);
+        return items;
+    }
+
+    /** 把当前周计划保存为一份静态方案；执行状态和原作者的记忆依据留在原账号里。 */
+    @PostMapping("/templates")
+    public PlanTemplate saveTemplate(@RequestBody TemplateSaveRequest body, HttpSession session) {
+        long id = userId(session);
+        Account account = store.account(id);
+        if (account.demo()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请登录个人账号后保存方案");
+        String title = body.title() == null ? "" : body.title().trim();
+        if (title.isEmpty() || title.length() > 60) bad("方案名称需要 1～60 个字符");
+        String description = Objects.toString(body.description(), "").strip();
+        if (description.length() > 500) bad("使用说明最多 500 个字符");
+        Workspace workspace = store.snapshot(id).workspace();
+        Plan current = workspace.plan;
+        if (current == null || current.tasks == null || current.tasks.isEmpty()) bad("请先生成一套训练方案，再保存下来");
+
+        PlanTemplate item = new PlanTemplate();
+        item.id = UUID.randomUUID().toString();
+        item.title = title;
+        item.description = description;
+        item.authorId = id;
+        item.author = workspace.profile.name == null || workspace.profile.name.isBlank() ? account.username() : workspace.profile.name;
+        item.createdAt = Instant.now().toString();
+        item.topics = new ArrayList<>(workspace.profile.topics == null ? List.of() : workspace.profile.topics);
+        item.level = workspace.profile.level;
+        item.plan = store.copy(current, Plan.class);
+        for (Task task : item.plan.tasks) task.status = "todo";
+        item.plan.basis = new ArrayList<>();
+        item.plan.timeEcho = "";
+        item.plan.modelMessage = "";
+        item.taskCount = item.plan.tasks.size();
+        item.mine = true;
+        templates.insert(item);
+        memory.event(id, "template", "保存方案：" + title);
+        return item;
+    }
+
+    /** 只有作者本人能撤回自己共享的方案。 */
+    @DeleteMapping("/templates/{id}")
+    public Map<String, Object> deleteTemplate(@PathVariable String id, HttpSession session) {
+        long userId = userId(session);
+        Account account = store.account(userId);
+        if (account.demo()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "演示空间不能删除共享方案");
+        PlanTemplate item = templates.find(id);
+        if (item == null || item.authorId != userId) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "方案不存在，或不是你保存的");
+        templates.delete(id, userId);
+        memory.event(userId, "template", "删除方案：" + item.title);
+        return Map.of("deleted", id);
+    }
+
+    /** 采用共享方案：按本周重新排期、任务换新 ID 并重置为待训练，原计划进入历史可撤销。 */
+    @PostMapping("/templates/{id}/use")
+    public Map<String, Object> useTemplate(@PathVariable String id, @RequestBody TemplateUseRequest body, HttpSession session) {
+        long userId = userId(session);
+        Account account = store.account(userId);
+        if (account.demo()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "请登录个人账号后采用方案");
+        Snapshot snapshot = checked(userId, body.revision());
+        Workspace workspace = snapshot.workspace();
+        PlanTemplate item = templates.find(id);
+        if (item == null || item.plan == null || item.plan.tasks == null || item.plan.tasks.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "方案不存在或没有可用任务");
+        }
+        Plan reused = store.copy(item.plan, Plan.class);
+        LocalDate monday = LocalDate.now(ZoneId.of("Asia/Shanghai")).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+        reused.weekStart = monday.toString();
+        reused.createdAt = Instant.now().toString();
+        reused.version = (workspace.plan == null ? 0 : workspace.plan.version) + 1;
+        String note = item.description == null || item.description.isBlank() ? "" : item.description + "。";
+        reused.explanation = "采用「" + item.title + "」的训练安排。" + note
+                + " " + Objects.toString(item.plan.explanation, "");
+        reused.basis = new ArrayList<>();
+        reused.timeEcho = "";
+        reused.modelMessage = "";
+        for (Task task : reused.tasks) {
+            task.id = UUID.randomUUID().toString();
+            task.status = "todo";
+        }
+        archive(workspace);
+        workspace.plan = reused;
+        if (!reused.dailyMinutes.isEmpty()) workspace.profile.dailyMinutes = new ArrayList<>(reused.dailyMinutes);
+        workspace.proposal = null;
+        store.alignSyncedTasks(userId, workspace);
+        store.save(userId, snapshot.revision(), workspace);
+        templates.incrementUse(id);
+        memory.event(userId, "template", "采用共享方案：" + item.title);
         return state(session);
     }
 
