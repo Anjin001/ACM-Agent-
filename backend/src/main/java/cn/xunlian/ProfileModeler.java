@@ -81,6 +81,87 @@ public class ProfileModeler {
                 .toList();
     }
 
+    public List<RatingBucket> cfRatingBuckets(List<Problem> problems, Set<String> attempted, Set<String> accepted) {
+        Map<Integer, int[]> byRating = new TreeMap<>();
+        for (Problem problem : problems) {
+            if (!"CF".equals(problem.platform) || problem.rating == null || !attempted.contains(problem.id)) continue;
+            int bucket = Math.min(2400, (problem.rating / 100) * 100);
+            int[] counts = byRating.computeIfAbsent(bucket, key -> new int[2]);
+            counts[0]++;
+            if (accepted.contains(problem.id)) counts[1]++;
+        }
+        return byRating.entrySet().stream()
+                .map(entry -> new RatingBucket(entry.getKey(), entry.getValue()[1], entry.getValue()[0]))
+                .toList();
+    }
+
+    /** 领域 × CF 难度段掌握矩阵（参考 AtCoder Problems），同时融合 CF 提交与站内复盘。 */
+    public List<AreaDifficultyRow> areaDifficultyMatrix(Workspace workspace, List<Problem> problems,
+                                                        Set<String> attempted, Set<String> accepted) {
+        record Band(String label, int min, int max) {}
+        List<Band> bands = List.of(
+                new Band("800–1100", 800, 1199),
+                new Band("1200–1300", 1200, 1399),
+                new Band("1400–1500", 1400, 1599),
+                new Band("1600–1700", 1600, 1799),
+                new Band("1800–1900", 1800, 1999),
+                new Band("2000–2100", 2000, 2199),
+                new Band("2200+", 2200, 9999));
+
+        Set<String> solvedAny = new HashSet<>(accepted);
+        Set<String> attemptedAny = new HashSet<>(attempted);
+        for (Feedback fb : workspace.feedback) {
+            attemptedAny.add(fb.problemId);
+            if ("independent".equals(fb.outcome) || "editorial".equals(fb.outcome) || "assisted".equals(fb.outcome)) {
+                solvedAny.add(fb.problemId);
+            }
+        }
+
+        List<AreaDifficultyRow> rows = new ArrayList<>();
+        for (Area area : AREAS) {
+            int[][] counts = new int[bands.size()][2]; // [solved, attempted]
+            int totalSolved = 0;
+            for (Problem p : problems) {
+                if (p.rating == null || !attemptedAny.contains(p.id)) continue;
+                if (Collections.disjoint(area.tags(), p.tags)) continue;
+                int bIdx = -1;
+                for (int i = 0; i < bands.size(); i++) {
+                    if (p.rating >= bands.get(i).min() && p.rating <= bands.get(i).max()) {
+                        bIdx = i;
+                        break;
+                    }
+                }
+                if (bIdx < 0) continue;
+                counts[bIdx][1]++;
+                if (solvedAny.contains(p.id)) {
+                    counts[bIdx][0]++;
+                    totalSolved++;
+                }
+            }
+            List<DifficultyCell> cells = new ArrayList<>(bands.size());
+            for (int i = 0; i < bands.size(); i++) {
+                cells.add(new DifficultyCell(bands.get(i).label(), bands.get(i).min(), counts[i][0], counts[i][1]));
+            }
+            rows.add(new AreaDifficultyRow(area.name(), cells, totalSolved));
+        }
+        return rows;
+    }
+
+    public int currentStreak(List<ActivityDay> heatmap) {
+        if (heatmap == null || heatmap.isEmpty()) return 0;
+        int streak = 0;
+        int idx = heatmap.size() - 1;
+        // 如果今天还没有记录，允许从昨天开始延续当前连击。
+        ActivityDay today = heatmap.get(idx);
+        if (today.cfSubmissions() + today.reviews() == 0 && idx > 0) idx--;
+        for (; idx >= 0; idx--) {
+            ActivityDay day = heatmap.get(idx);
+            if (day.cfSubmissions() + day.reviews() > 0) streak++;
+            else break;
+        }
+        return streak;
+    }
+
     public ProfileModel build(Workspace workspace, List<Problem> problems) {
         Map<String, Problem> byId = new HashMap<>();
         problems.forEach(problem -> byId.put(problem.id, problem));

@@ -110,6 +110,8 @@ public final class Models {
         public int taskCount;
         /** 当前登录者是否为作者，读取列表时回填，不入库。 */
         public boolean mine;
+        /** 任务题目展示名映射（problemId -> "code · title"），读取列表时回填，不入库。 */
+        public Map<String, String> problemTitles = new java.util.LinkedHashMap<>();
     }
 
     public static class SyncInfo {
@@ -206,6 +208,17 @@ public final class Models {
 
     public record PlatformCoverage(String topic, int attempted, int accepted) {}
 
+    public record RatingBucket(int rating, int accepted, int attempted) {}
+
+    public record DifficultyCell(String band, int minRating, int solved, int attempted) {}
+
+    public record AreaDifficultyRow(String area, List<DifficultyCell> cells, int totalSolved) {}
+
+    public record ActivityDay(String date, int cfSubmissions, int cfAccepted, int reviews) {}
+
+    public record UpsolvingItem(Problem problem, String problemId, int attempts, String lastVerdict,
+                                long lastSubmittedAt, boolean inPlan) {}
+
     // ---------------------------------------------------------------- 训练效用
 
     /** 单题训练效用：一次反馈对能力发展的贡献，可逐项解释。 */
@@ -265,6 +278,14 @@ public final class Models {
         public List<String> basis = new ArrayList<>();
         /** 训练效用总览，来自 UtilityModeler，随画像一起返回。 */
         public UtilitySummary utility;
+        /** CF 已同步题目的按分值段分布（800, 900, ...），冷启动即可展示。 */
+        public List<RatingBucket> cfRatingBuckets = new ArrayList<>();
+        /** 近 182 天（26 周）每日活跃热力图（CF 提交 + 站内复盘）。 */
+        public List<ActivityDay> activityHeatmap = new ArrayList<>();
+        /** 领域 × CF 难度段掌握矩阵（参考 AtCoder Problems）。 */
+        public List<AreaDifficultyRow> areaDifficultyMatrix = new ArrayList<>();
+        public int currentStreak;
+        public int activeDays90;
     }
 
     // ---------------------------------------------------------------- 代码审查
@@ -327,6 +348,7 @@ public final class Models {
     public record Credentials(String username, String password) {}
     public record ProfileRequest(long revision, Profile profile) {}
     public record RevisionRequest(long revision) {}
+    public record AddTaskRequest(long revision, String problemId, Integer day, Integer minutes, String reason) {}
     public record RestoreRequest(long revision, int version) {}
     public record FeedbackRequest(long revision, String taskId, String outcome, int minutes, String note, String editorialNotes, String mistakeNote) {}
     public record AdjustRequest(long revision, String instruction) {}

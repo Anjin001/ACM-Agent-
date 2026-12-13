@@ -257,6 +257,67 @@ public class AiCoach {
         return json.createObjectNode();
     }
 
+    /** 桌宠 / 主页毛怪的轻量不剧透思路提示，优先走用户配置的模型，未配置时回退至 ACM 规则提示。 */
+    Map<String, Object> petHint(Account account, Workspace workspace, String question, Problem problem) {
+        String q = question == null ? "" : question.strip();
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("question", q);
+        context.put("level", Planner.trainingLevel(workspace));
+        context.put("goal", workspace.profile.goal);
+        if (problem != null) {
+            context.put("problem", Map.of(
+                    "code", problem.code,
+                    "title", problem.title,
+                    "rating", problem.rating == null ? 0 : problem.rating,
+                    "tags", problem.tags));
+        }
+        String system = "你是 ACM 训练平台「循练」里的刷题陪伴桌宠「毛怪」，性格机灵温和，略带一点可爱俏皮但干货扎实。"
+                + "选手在刷题卡壳时问你思路：绝不剧透完整代码，给 1～2 句精准切入点 + 1 条具体自检项。"
+                + "输出 JSON 对象 {reply:中文思路提示(不超过120字),nextCheck:一条简短自检动作(不超过50字)}。";
+        JsonNode aiReply = workspaceReply(account, system, context);
+        if (aiReply != null && !aiReply.path("reply").asText("").isBlank()) {
+            return Map.of(
+                    "engine", "model",
+                    "reply", clip(aiReply.path("reply").asText(), 240),
+                    "nextCheck", clip(aiReply.path("nextCheck").asText("手推一个极限小样例验证你的边界假设。"), 120),
+                    "problemCode", problem == null ? "" : problem.code);
+        }
+        // 规则兜底：按题目算法标签或提问关键词给出针对性 ACM 切入提示
+        String lower = q.toLowerCase(Locale.ROOT);
+        String tags = problem == null ? "" : String.join(" ", problem.tags);
+        String combined = lower + " " + tags;
+        String reply;
+        String nextCheck;
+        if (combined.contains("tle") || combined.contains("超时") || combined.contains("复杂度")) {
+            reply = "先估最坏输入规模（如 n=2e5 时 O(n²) 必炸），检查有没有把重复线性扫描优化成前缀和、双指针或二分，以及 C++ 是否关了同步流。";
+            nextCheck = "写下当前最深循环的运算次数上限，核对是否 ≤ 1e8。";
+        } else if (combined.contains("wa") || combined.contains("错误") || combined.contains("错")) {
+            reply = "先查三大高频坑：1) 中间乘法或累加是否爆 int（开 long long）；2) 多测清空是否漏掉局部/全局数组；3) n=1、全相等、0 等极端输入。";
+            nextCheck = "构造一个含最大值与 n=1 的小样例手算核对输出。";
+        } else if (combined.contains("二分") || combined.contains("binary")) {
+            reply = "先明确单调性：固定 check(mid) 的真假分界，统一区间开闭约定（如 [l, r] 或 (l, r]），避免 mid=(l+r)/2 死循环。";
+            nextCheck = "专门手推只剩 2 个候选值（l 和 l+1）时循环能否终止。";
+        } else if (combined.contains("动态规划") || combined.contains("dp") || combined.contains("背包")) {
+            reply = "卡 DP 时别急着写转移，先把状态语义写成一句中文（如 dp[i] 表示前 i 项……），再列举最后一个元素的全部决策分支。";
+            nextCheck = "检查非法状态的初始值（0 还是 -INF）与遍历顺序。";
+        } else if (combined.contains("图论") || combined.contains("最短路") || combined.contains("搜索") || combined.contains("bfs") || combined.contains("dfs") || combined.contains("树")) {
+            reply = "先确认图是否连通、有无重边/自环/负权，状态图搜索记得在入队时就标记 vis，Dijkstra 弹出过期节点直接 continue。";
+            nextCheck = "画出 3～4 个点的含环小图，追踪队列/递归栈变化。";
+        } else if (problem != null) {
+            reply = String.format("这道 %s（%s，标签：%s）建议先拆子问题，盯紧数据范围反推目标复杂度，再从最简单的样例找不变量。",
+                    problem.code, problem.title, tags.isBlank() ? "综合" : tags);
+            nextCheck = "先用 3 分钟在草稿纸上写出暴力做法与瓶颈所在。";
+        } else {
+            reply = "可以告诉我具体题号（如 455A / 1742E）或卡在哪一步（WA / TLE / 没思路），我按题型给你不剧透的切入点！";
+            nextCheck = "贴上题号和当前复杂度估计，咱们一步步拆。";
+        }
+        return Map.of(
+                "engine", "rules",
+                "reply", reply,
+                "nextCheck", nextCheck,
+                "problemCode", problem == null ? "" : problem.code);
+    }
+
     private String complete(LocalAiSettings.Credentials config, String system, Object context, int timeoutSeconds) throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", config.model());

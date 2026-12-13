@@ -1,0 +1,13 @@
+{
+  "name": "xunlian-desktop",
+  "version": "0.3.0",
+  "description": "循练 ACM 竞赛训练桌面客户端 + 毛怪刷题陪伴桌宠",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.1.5"
+  }
+}

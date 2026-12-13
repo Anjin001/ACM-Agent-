@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>毛怪 · 循练桌面伴侣</title>
+    <link rel="stylesheet" href="./pet.css" />
+  </head>
+  <body>
+    <div id="pet-root" class="pet-root">
+      <!-- Sleek Frosted Mini Companion Panel (Toggled on Click/Right-Click) -->
+      <section id="mini-panel" class="mini-panel interactive hidden" aria-label="毛怪刷题快捷面板">
+        <header class="mp-head">
+          <div class="mp-tabs" role="tablist">
+            <button type="button" class="mp-tab active" data-tab="today">今日</button>
+            <button type="button" class="mp-tab" data-tab="upsolving">补题 <span id="upsolve-count" class="mp-badge">0</span></button>
+            <button type="button" class="mp-tab" data-tab="ask">问思路</button>
+          </div>
+          <button type="button" id="mp-close" class="mp-close" aria-label="收起面板">✕</button>
+        </header>
+
+        <div id="tab-today" class="mp-body">
+          <div id="today-list" class="mp-list"></div>
+        </div>
+
+        <div id="tab-upsolving" class="mp-body hidden">
+          <div id="upsolving-list" class="mp-list"></div>
+        </div>
+
+        <div id="tab-ask" class="mp-body hidden">
+          <div id="ask-answer" class="mp-answer">
+            告诉我题号（如 455A）或卡住的报错（WA / TLE），我给你不剧透的切入思路！
+          </div>
+          <form id="ask-form" class="mp-ask-form">
+            <input id="ask-input" type="text" maxlength="240" placeholder="输入题号或卡点…" autocomplete="off" />
+            <button type="submit" id="ask-send">问</button>
+          </form>
+        </div>
+
+        <footer class="mp-foot">
+          <span id="mp-status" class="mono">连击 0 天</span>
+          <button type="button" id="mp-open-main" class="mp-link">打开主工作台 ↗</button>
+        </footer>
+      </section>
+
+      <!-- Floating Interactive Speech Bubble (Supports Quick Action Buttons) -->
+      <div id="speech-bubble" class="speech-bubble interactive hidden">
+        <p id="speech-text"></p>
+        <div id="speech-actions" class="speech-actions hidden"></div>
+      </div>
+
+      <!-- Draggable Interactive MaoGuai + AC Balloon Sprite -->
+      <div id="mascot-zone" class="mascot-zone interactive mood-idle" title="拖动可移动位置（贴边可探头躲藏）· 连戳有彩蛋 · 右键开面板">
+        <svg id="maoguai-svg" viewBox="0 0 220 220" class="maoguai-svg" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <radialGradient id="mgFur" cx="42%" cy="32%" r="65%">
+              <stop offset="0%" stop-color="#B07A56" />
+              <stop offset="58%" stop-color="#8A5739" />
+              <stop offset="100%" stop-color="#6B3F27" />
+            </radialGradient>
+            <radialGradient id="mgBelly" cx="50%" cy="40%" r="60%">
+              <stop offset="0%" stop-color="#F7E6D4" />
+              <stop offset="100%" stop-color="#E4C6A8" />
+            </radialGradient>
+            <radialGradient id="acBalloon" cx="35%" cy="28%" r="70%">
+              <stop offset="0%" stop-color="#86EFAC" />
+              <stop offset="38%" stop-color="#22C55E" />
+              <stop offset="100%" stop-color="#15803D" />
+            </radialGradient>
+            <linearGradient id="mgIris" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#9A3412" />
+              <stop offset="55%" stop-color="#EA580C" />
+              <stop offset="100%" stop-color="#FBBF24" />
+            </linearGradient>
+            <filter id="petDrop" x="-20%" y="-20%" width="140%" height="140%">
+              <feDropShadow dx="0" dy="5" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.22" />
+            </filter>
+          </defs>
+
+          <g filter="url(#petDrop)">
+            <!-- Floating Emerald AC Balloon -->
+            <g class="mg-balloon-group">
+              <path d="M 164 82 Q 158 112 146 132 T 136 146" fill="none" stroke="#E5E7EB" stroke-width="2.2" stroke-linecap="round" />
+              <polygon points="164,81 159,88 169,88" fill="#15803D" />
+              <ellipse cx="164" cy="52" rx="28" ry="32" fill="url(#acBalloon)" stroke="#14532D" stroke-width="2.2" />
+              <ellipse cx="152" cy="39" rx="6" ry="11" transform="rotate(-22 152 39)" fill="rgba(255,255,255,0.48)" />
+              <circle cx="147" cy="52" r="2.2" fill="rgba(255,255,255,0.52)" />
+              <text x="164" y="59" text-anchor="middle" font-family="'JetBrains Mono','Segoe UI',sans-serif" font-weight="800" font-size="20" fill="#FFFFFF">AC</text>
+              <g class="sparkles-happy">
+                <path d="M 196 24 L 199 31 L 206 34 L 199 37 L 196 44 L 193 37 L 186 34 L 193 31 Z" fill="#F59E0B" />
+                <path d="M 130 22 L 132 27 L 137 29 L 132 31 L 130 36 L 128 31 L 123 29 L 128 27 Z" fill="#22C55E" />
+              </g>
+            </g>
+
+            <!-- Fluffy Chestnut MaoGuai Body -->
+            <g class="mg-body-group">
+              <ellipse cx="75" cy="187" rx="14" ry="9" fill="#6B3F27" stroke="#3F2212" stroke-width="2.4" />
+              <ellipse cx="117" cy="187" rx="14" ry="9" fill="#6B3F27" stroke="#3F2212" stroke-width="2.4" />
+
+              <path
+                d="M 96 76 C 113 76, 128 82, 137 93 C 146 96, 151 107, 148 118 C 154 128, 154 144, 147 156 C 145 170, 134 182, 118 186 C 104 190, 88 190, 74 186 C 58 182, 47 170, 45 156 C 38 144, 38 128, 44 118 C 41 107, 46 96, 55 93 C 64 82, 79 76, 96 76 Z"
+                fill="url(#mgFur)"
+                stroke="#3F2212"
+                stroke-width="2.6"
+                stroke-linejoin="round"
+              />
+
+              <!-- Puffed angry aura mark -->
+              <g class="puffed-mark">
+                <path d="M 136 86 L 143 92 M 143 86 L 136 92" stroke="#EF4444" stroke-width="3" stroke-linecap="round" />
+                <path d="M 129 80 Q 134 86 128 90 M 145 81 Q 140 86 146 91" fill="none" stroke="#EF4444" stroke-width="2.2" stroke-linecap="round" />
+              </g>
+
+              <!-- Signature Ahoge Hair Tuft -->
+              <g class="mg-ahoge">
+                <path d="M 91 77 C 86 58, 102 47, 113 57 C 105 58, 100 66, 101 77 Z" fill="#8A5739" stroke="#3F2212" stroke-width="2.4" stroke-linejoin="round" />
+                <path d="M 85 78 C 76 66, 81 56, 89 63 C 87 68, 88 73, 91 77" fill="#9E6846" stroke="#3F2212" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+              </g>
+
+              <ellipse cx="96" cy="158" rx="31" ry="22" fill="url(#mgBelly)" />
+              <path d="M 96 146 Q 94 154 96 162" stroke="#C79F7A" stroke-width="1.8" stroke-linecap="round" fill="none" opacity="0.7" />
+              <ellipse class="mg-blush" cx="64" cy="133" rx="9" ry="5.2" fill="#FB923C" opacity="0.45" />
+              <ellipse class="mg-blush" cx="128" cy="133" rx="9" ry="5.2" fill="#FB923C" opacity="0.45" />
+
+              <!-- Open Eyes (idle + thinking + shy) -->
+              <g class="eyes-open">
+                <g class="mg-eye-blink">
+                  <ellipse cx="76" cy="119" rx="10.5" ry="11.5" fill="#2D160B" />
+                  <g class="eye-pupil">
+                    <ellipse cx="76" cy="121" rx="7.2" ry="7.8" fill="url(#mgIris)" />
+                    <circle cx="76" cy="119" r="4.2" fill="#2D160B" />
+                    <circle cx="72.5" cy="114.5" r="3" fill="#FFFFFF" />
+                    <circle cx="79.5" cy="123" r="1.4" fill="#FFFFFF" />
+                  </g>
+                </g>
+                <g class="mg-eye-blink">
+                  <ellipse cx="116" cy="119" rx="10.5" ry="11.5" fill="#2D160B" />
+                  <g class="eye-pupil">
+                    <ellipse cx="116" cy="121" rx="7.2" ry="7.8" fill="url(#mgIris)" />
+                    <circle cx="116" cy="119" r="4.2" fill="#2D160B" />
+                    <circle cx="112.5" cy="114.5" r="3" fill="#FFFFFF" />
+                    <circle cx="119.5" cy="123" r="1.4" fill="#FFFFFF" />
+                  </g>
+                </g>
+                <g class="coder-glasses" stroke="#1F2937" stroke-width="2.2" fill="rgba(255,255,255,0.25)">
+                  <circle cx="76" cy="120" r="14.5" />
+                  <circle cx="116" cy="120" r="14.5" />
+                  <line x1="90.5" y1="120" x2="101.5" y2="120" />
+                </g>
+              </g>
+
+              <!-- Happy Eyes -->
+              <g class="eyes-happy">
+                <path d="M 66 122 Q 76 110 86 122" fill="none" stroke="#2D160B" stroke-width="3.4" stroke-linecap="round" />
+                <path d="M 106 122 Q 116 110 126 122" fill="none" stroke="#2D160B" stroke-width="3.4" stroke-linecap="round" />
+              </g>
+
+              <!-- Puffed / Sassy Eyes (> <) -->
+              <g class="eyes-puffed">
+                <path d="M 66 114 L 84 121 L 66 127" fill="none" stroke="#2D160B" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M 126 114 L 108 121 L 126 127" fill="none" stroke="#2D160B" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+              </g>
+
+              <!-- Sleepy Eyes -->
+              <g class="eyes-sleepy">
+                <path d="M 66 121 Q 76 128 86 121" fill="none" stroke="#2D160B" stroke-width="3" stroke-linecap="round" />
+                <path d="M 106 121 Q 116 128 126 121" fill="none" stroke="#2D160B" stroke-width="3" stroke-linecap="round" />
+                <g class="mg-zzz" fill="#334155" font-family="'JetBrains Mono',sans-serif" font-weight="700">
+                  <text x="128" y="95" font-size="11">z</text>
+                  <text x="137" y="84" font-size="14">Z</text>
+                </g>
+              </g>
+
+              <!-- Mouths -->
+              <path class="mouth-idle" d="M 86 132 Q 91 138 96 133 Q 101 138 106 132" fill="none" stroke="#2D160B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+              <path class="mouth-happy" d="M 87 132 Q 96 146 105 132 Z" fill="#EF4444" stroke="#2D160B" stroke-width="2.2" stroke-linejoin="round" />
+              <ellipse class="mouth-thinking" cx="96" cy="136" rx="4" ry="4.5" fill="#2D160B" />
+              <path class="mouth-puffed" d="M 86 139 Q 96 130 106 139" fill="none" stroke="#2D160B" stroke-width="2.8" stroke-linecap="round" />
+              <path class="mouth-sleepy" d="M 91 134 Q 96 138 101 134" fill="none" stroke="#2D160B" stroke-width="2.4" stroke-linecap="round" />
+
+              <!-- Paws -->
+              <ellipse class="paw-left-idle" cx="49" cy="146" rx="12" ry="9" transform="rotate(18 49 146)" fill="#8A5739" stroke="#3F2212" stroke-width="2.4" />
+              <ellipse class="paw-left-happy" cx="44" cy="126" rx="12" ry="9" transform="rotate(-35 44 126)" fill="#8A5739" stroke="#3F2212" stroke-width="2.4" />
+              <ellipse class="paw-left-thinking" cx="78" cy="144" rx="11" ry="8.5" transform="rotate(24 78 144)" fill="#9E6846" stroke="#3F2212" stroke-width="2.4" />
+              <ellipse cx="141" cy="144" rx="12" ry="9" transform="rotate(-16 141 144)" fill="#8A5739" stroke="#3F2212" stroke-width="2.4" />
+            </g>
+          </g>
+        </svg>
+
+        <!-- Hover Quick Dock -->
+        <div class="pet-dock">
+          <button type="button" id="dock-panel">面板</button>
+          <button type="button" id="dock-spot">指令</button>
+          <button type="button" id="dock-feed">投喂</button>
+          <button type="button" id="dock-main">主窗</button>
+          <button type="button" id="dock-hide">收起</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="./pet.js"></script>
+  </body>
+</html>

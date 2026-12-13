@@ -109,6 +109,13 @@ public class CoachController {
         return library.search(userId(session), q, "CF", topic, "solved", 0, 0, page, pageSize, true);
     }
 
+    @GetMapping("/cf/upsolving")
+    public List<UpsolvingItem> upsolving(HttpSession session) {
+        long id = userId(session);
+        Workspace workspace = store.snapshot(id).workspace();
+        return store.upsolving(id, workspace.profile.handle, workspace);
+    }
+
     @PostMapping("/settings/ai/test")
     public Map<String, Object> testAiSettings(HttpServletRequest request) {
         return ai.testConnection(localAiAccount(request));
@@ -225,6 +232,87 @@ public class CoachController {
         workspace.proposal = null;
         store.save(id, snapshot.revision(), workspace);
         memory.event(id, "plan", "生成本周计划 v" + plan.version + "，共 " + plan.tasks.size() + " 个任务");
+        return state(session);
+    }
+
+    /** 从题库、专题或补题清单中一键加入一道题到本周训练计划。 */
+    @PostMapping("/plan/tasks")
+    public Map<String, Object> addTaskToPlan(@RequestBody AddTaskRequest body, HttpSession session) {
+        if (body.problemId() == null || body.problemId().isBlank()) bad("请选择要加入的题目");
+        Problem problem = store.problem(body.problemId().trim());
+        if (problem == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "题库中未找到该题目");
+        long id = userId(session);
+        Snapshot snapshot = checked(id, body.revision());
+        Workspace workspace = snapshot.workspace();
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        String monday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString();
+        if (workspace.plan == null) {
+            Plan plan = new Plan();
+            plan.weekStart = monday;
+            plan.createdAt = Instant.now().toString();
+            plan.dailyMinutes = new ArrayList<>(workspace.profile.dailyMinutes);
+            plan.version = 1;
+            plan.explanation = "手动选题创建的本周训练计划。";
+            workspace.plan = plan;
+        }
+        boolean duplicate = workspace.plan.tasks.stream()
+                .anyMatch(t -> t.problemId.equals(problem.id) && "todo".equals(t.status));
+        if (duplicate) bad("这道题已经在当前待做计划中了");
+        int day;
+        if (body.day() != null && body.day() >= 0 && body.day() <= 6) {
+            day = body.day();
+        } else {
+            int todayIdx = today.getDayOfWeek().getValue() - 1;
+            int picked = todayIdx;
+            int minLoad = Integer.MAX_VALUE;
+            for (int d = todayIdx; d < 7; d++) {
+                final int slot = d;
+                int budget = workspace.plan.dailyMinutes.size() > d ? workspace.plan.dailyMinutes.get(d) : 60;
+                int used = workspace.plan.tasks.stream().filter(t -> t.day == slot).mapToInt(t -> t.minutes).sum();
+                if (budget > 0 && used < minLoad) {
+                    minLoad = used;
+                    picked = d;
+                }
+            }
+            day = picked;
+        }
+        int minutes = body.minutes() != null && body.minutes() >= 10 && body.minutes() <= 240
+                ? body.minutes()
+                : Math.max(20, Math.min(90, problem.minutes > 0 ? problem.minutes : 40));
+        Task task = new Task();
+        task.id = UUID.randomUUID().toString();
+        task.problemId = problem.id;
+        task.day = day;
+        task.minutes = minutes;
+        task.status = "todo";
+        task.reason = body.reason() != null && !body.reason().isBlank()
+                ? body.reason().trim().substring(0, Math.min(200, body.reason().trim().length()))
+                : "手动加入本周训练计划（" + problem.code + "）。";
+        workspace.plan.tasks.add(task);
+        workspace.plan.tasks.sort(Comparator.comparingInt(t -> t.day));
+        workspace.proposal = null;
+        store.alignSyncedTasks(id, workspace);
+        store.save(id, snapshot.revision(), workspace);
+        memory.event(id, "plan", "手动加入训练任务：" + problem.code + " " + problem.title);
+        return state(session);
+    }
+
+    /** 从当前周计划中移除尚未记录复盘/陪练的待做任务。 */
+    @DeleteMapping("/plan/tasks/{taskId}")
+    public Map<String, Object> removeTaskFromPlan(@PathVariable String taskId, @RequestParam long revision, HttpSession session) {
+        long id = userId(session);
+        Snapshot snapshot = checked(id, revision);
+        Workspace workspace = snapshot.workspace();
+        if (workspace.plan == null) bad("当前没有周计划");
+        Task target = workspace.plan.tasks.stream().filter(t -> t.id.equals(taskId)).findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "任务不存在或已移除"));
+        if (!"todo".equals(target.status) || workspace.practices.containsKey(taskId)) {
+            bad("已有训练或复盘记录的任务不可直接删除");
+        }
+        workspace.plan.tasks.remove(target);
+        workspace.proposal = null;
+        store.save(id, snapshot.revision(), workspace);
+        memory.event(id, "plan", "从周计划移除待做任务：" + target.problemId);
         return state(session);
     }
 
@@ -365,7 +453,17 @@ public class CoachController {
     public List<PlanTemplate> templates(HttpSession session) {
         long id = userId(session);
         List<PlanTemplate> items = templates.list();
-        items.forEach(item -> item.mine = item.authorId == id);
+        items.forEach(item -> {
+            item.mine = item.authorId == id;
+            if (item.plan != null && item.plan.tasks != null) {
+                for (Task task : item.plan.tasks) {
+                    Problem p = store.problem(task.problemId);
+                    if (p != null) {
+                        item.problemTitles.put(task.problemId, p.code + " · " + p.title);
+                    }
+                }
+            }
+        });
         return items;
     }
 
@@ -488,7 +586,13 @@ public class CoachController {
             accepted = store.solved(id, handle);
             model.codeforcesCoverage = modeler.platformCoverage(problems, attempted, accepted);
             model.codeforcesCoverageTruncated = workspace.sync.truncated;
+            model.cfRatingBuckets = modeler.cfRatingBuckets(problems, attempted, accepted);
         }
+        model.activityHeatmap = store.activityHeatmap(id, handle, workspace, 364);
+        model.areaDifficultyMatrix = modeler.areaDifficultyMatrix(workspace, problems, attempted, accepted);
+        model.currentStreak = modeler.currentStreak(model.activityHeatmap);
+        model.activeDays90 = (int) model.activityHeatmap.stream()
+                .filter(d -> d.cfSubmissions() + d.reviews() > 0).count();
         model.skillGroups = AbilityDetails.details(problems, workspace.feedback, accepted);
         model.recurringMistakes = AbilityDetails.mistakes(workspace.feedback);
         model.abilityAreas = modeler.abilityAreas(workspace, problems, attempted, accepted);
@@ -676,6 +780,30 @@ public class CoachController {
     @GetMapping("/code/review")
     public List<CodeReview> reviews(@RequestParam(defaultValue = "6") int limit, HttpSession session) {
         return reviewer.history(userId(session), Math.max(1, Math.min(20, limit)));
+    }
+
+    /** 桌宠 / 主页毛怪速问思路提示（自动识别提问里的 CF/洛谷题号，优先走模型、离线走规则兜底）。 */
+    @PostMapping("/pet/hint")
+    public Map<String, Object> petHint(@RequestBody Map<String, String> body, HttpSession session) {
+        long id = userId(session);
+        Account account = store.account(id);
+        Workspace workspace = store.snapshot(id).workspace();
+        String question = Objects.toString(body.get("question"), "").strip();
+        if (question.isBlank() || question.length() > 400) bad("请输入 1～400 字的问题或题号");
+        Problem problem = null;
+        String upper = question.toUpperCase(Locale.ROOT);
+        for (Problem candidate : store.problems()) {
+            if (candidate.code != null && candidate.code.length() >= 3
+                    && upper.contains(candidate.code.toUpperCase(Locale.ROOT))) {
+                problem = candidate;
+                break;
+            }
+        }
+        String explicitId = Objects.toString(body.get("problemId"), "").strip();
+        if (problem == null && !explicitId.isEmpty()) {
+            problem = store.problem(explicitId);
+        }
+        return ai.petHint(account, workspace, question, problem);
     }
 
     private void archive(Workspace workspace) {

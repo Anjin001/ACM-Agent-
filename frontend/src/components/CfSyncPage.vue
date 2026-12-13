@@ -2,9 +2,26 @@
 import { ref, watch } from 'vue'
 import { RefreshCw, Link2, CheckCircle2, Square, ArrowUpRight } from 'lucide-vue-next'
 import ProblemLibrary from './ProblemLibrary.vue'
-import type { AppState, SyncJob } from '../types'
-const props = defineProps<{ state: AppState; job: SyncJob; busy: string }>()
-const emit = defineEmits<{ connect: [handle: string]; sync: [mode: string]; cancel: [] }>()
+import UpsolvingPanel from './UpsolvingPanel.vue'
+import type { AppState, SyncJob, UpsolvingItem } from '../types'
+import { cfRank } from '../utils/cf'
+
+const props = defineProps<{
+  state: AppState
+  job: SyncJob
+  busy: string
+  upsolving: UpsolvingItem[]
+  upsolvingLoading?: boolean
+  embedded?: boolean
+}>()
+const emit = defineEmits<{
+  connect: [handle: string]
+  sync: [mode: string]
+  cancel: []
+  'add-to-plan': [problemId: string, reason: string]
+  'refresh-upsolving': []
+}>()
+
 const handle = ref(props.state.workspace.profile.handle)
 watch(
   () => props.state.workspace.profile.handle,
@@ -18,11 +35,12 @@ function date(value: string) {
   )
 }
 </script>
+
 <template>
-  <div class="page-heading">
+  <div v-if="!embedded" class="page-heading">
     <div>
-      <h1>把做过的题，接回你的训练。</h1>
-      <p>同步公开提交，查看已通过题目，生成新计划时自动排除已知完成题。</p>
+      <h1>Codeforces 同步与补题</h1>
+      <p>同步公开提交，自动生成未通过补题清单，并在排期时排除已 AC 题目。</p>
     </div>
     <a
       v-if="state.workspace.profile.handle"
@@ -30,91 +48,105 @@ function date(value: string) {
       :href="`https://codeforces.com/profile/${encodeURIComponent(state.workspace.profile.handle)}`"
       target="_blank"
       rel="noopener noreferrer"
-      >查看 CF 主页<ArrowUpRight :size="15"
-    /></a>
+    >
+      CF 主页<ArrowUpRight :size="14" />
+    </a>
   </div>
+
   <section class="panel cf-connect-panel">
     <form class="cf-connect-form" @submit.prevent="emit('connect', handle.trim())">
-      <label
-        ><span>Codeforces handle</span
-        ><input
+      <label>
+        <span>Codeforces Handle</span>
+        <input
           v-model="handle"
           required
           pattern="[A-Za-z0-9_.\-]{1,24}"
           maxlength="24"
-          placeholder="输入你的 CF 用户名"
-          aria-label="CF 用户名" /></label
-      ><button class="button primary" :disabled="!!busy" type="submit">
-        <Link2 :size="16" />保存并同步
+          placeholder="输入你的 CF 用户名（如 tourist）"
+          aria-label="CF 用户名"
+        />
+      </label>
+      <button class="button primary" :disabled="!!busy" type="submit">
+        <Link2 :size="15" />保存并同步
       </button>
     </form>
-    <p class="panel-note">
-      填写公开用户名即可关联记录。该关联用于读取公开数据，账号归属由本人确认。
-    </p>
     <div class="cf-sync-actions">
       <button
         class="button outline"
         :disabled="!state.workspace.profile.handle || job.status === 'running' || !!busy"
         @click="emit('sync', 'incremental')"
       >
-        <RefreshCw :size="15" />快速更新</button
-      ><button
+        <RefreshCw :size="14" />快速增量同步
+      </button>
+      <button
         class="button outline"
         :disabled="!state.workspace.profile.handle || job.status === 'running' || !!busy"
         @click="emit('sync', 'full')"
       >
-        重新同步完整历史</button
-      ><button v-if="job.status === 'running'" class="text-button" @click="emit('cancel')">
-        <Square :size="14" />取消本次同步</button
-      ><span class="filter-help"
-        >首次自动读取完整历史，后续快速更新最近记录。完整同步可刷新较早的重判结果。</span
+        完整历史重同步
+      </button>
+      <button v-if="job.status === 'running'" class="text-button" @click="emit('cancel')">
+        <Square :size="13" />取消同步
+      </button>
+      <a
+        v-if="embedded && state.workspace.profile.handle"
+        class="text-button"
+        :href="`https://codeforces.com/profile/${encodeURIComponent(state.workspace.profile.handle)}`"
+        target="_blank"
+        rel="noopener noreferrer"
       >
+        打开 CF 主页<ArrowUpRight :size="13" />
+      </a>
     </div>
+
     <div
       v-if="job.status !== 'idle'"
       class="notice"
       :class="{ error: job.status === 'error' }"
       role="status"
     >
-      <RefreshCw v-if="job.status === 'running'" :size="16" class="spinning" /><CheckCircle2
-        v-else
-        :size="16"
-      />
-      <span
-        >{{ job.message
-        }}<small v-if="job.status === 'running'" class="sync-progress">
-          已完成 {{ job.pages }} 页 · 已读取 {{ job.readCount.toLocaleString() }} 条提交</small
-        ></span
-      >
+      <RefreshCw v-if="job.status === 'running'" :size="15" class="spinning" />
+      <CheckCircle2 v-else :size="15" />
+      <span>
+        {{ job.message }}
+        <small v-if="job.status === 'running'" class="sync-progress mono">
+          已拉取 {{ job.pages }} 页 · {{ job.readCount.toLocaleString() }} 条提交
+        </small>
+      </span>
     </div>
+
     <div class="cf-stats">
       <div>
-        <small>当前关联</small><strong>{{ state.workspace.profile.handle || '待填写' }}</strong>
+        <small>当前账号</small>
+        <strong class="mono" :style="{ color: cfRank(state.workspace.sync.rating).color }">
+          {{ state.workspace.profile.handle || '未绑定' }}
+        </strong>
       </div>
       <div>
-        <small>已通过题目</small
-        ><strong>{{ state.cfSolvedIds.length.toLocaleString() }} <em>道</em></strong>
+        <small>CF Rating</small>
+        <strong class="mono" :style="{ color: cfRank(state.workspace.sync.rating).color }">
+          {{ state.workspace.sync.rating ?? '—' }}
+          <em v-if="state.workspace.sync.rating">{{ cfRank(state.workspace.sync.rating).short }}</em>
+        </strong>
       </div>
       <div>
-        <small>已保存提交</small
-        ><strong
-          >{{
-            state.workspace.sync.handle.toLowerCase() ===
-            state.workspace.profile.handle.toLowerCase()
+        <small>已通过题目</small>
+        <strong class="mono">{{ state.cfSolvedIds.length.toLocaleString() }} <em>题</em></strong>
+      </div>
+      <div>
+        <small>待补题（未 AC）</small>
+        <strong class="mono">{{ upsolving.length }} <em>题</em></strong>
+      </div>
+      <div>
+        <small>同步提交总数</small>
+        <strong class="mono">
+          {{
+            state.workspace.sync.handle.toLowerCase() === state.workspace.profile.handle.toLowerCase()
               ? state.workspace.sync.submissionCount.toLocaleString()
               : 0
           }}
-          <em>条</em></strong
-        >
-      </div>
-      <div>
-        <small>覆盖情况</small
-        ><strong>{{
-          state.workspace.sync.handle.toLowerCase() ===
-            state.workspace.profile.handle.toLowerCase() && state.workspace.sync.fullHistory
-            ? '完整历史已读取'
-            : '等待完整同步'
-        }}</strong>
+          <em>条</em>
+        </strong>
       </div>
     </div>
     <p
@@ -124,14 +156,22 @@ function date(value: string) {
       "
       class="panel-note"
     >
-      上次同步 {{ date(state.workspace.sync.syncedAt) }}。已通过状态来自 CF
-      判题，独立完成情况通过复盘记录。
+      最近同步 {{ date(state.workspace.sync.syncedAt) }} ·
+      {{ state.workspace.sync.fullHistory ? '完整历史已覆盖' : '增量模式（可点击完整历史重同步补全早期记录）' }}
     </p>
   </section>
+
+  <UpsolvingPanel
+    :items="upsolving"
+    :loading="upsolvingLoading"
+    :busy="busy"
+    @add-to-plan="(id, reason) => emit('add-to-plan', id, reason)"
+    @refresh="emit('refresh-upsolving')"
+  />
+
   <div class="section-heading">
-    <h2>已通过题目</h2>
-    <span>按最近通过时间排序，支持原题跳转</span>
+    <h2>CF 已通过题目</h2>
+    <span>按最近 AC 时间倒序</span>
   </div>
-  <p class="panel-note">旧记录缺少题目详情时仍保留题号和原题入口，重新同步完整历史可补齐详情。</p>
   <ProblemLibrary :topics="state.topics" :revision="state.revision" accepted-only />
 </template>
