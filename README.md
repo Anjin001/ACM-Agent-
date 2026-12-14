@@ -232,3 +232,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start.ps1
 合并中人工处理的冲突集中在：`CoachController`（接口取并集）、`Models`（工作区字段取并集）、`Planner`（候选过滤改为动态专题 + 等级区间）、`CodeforcesClient`（采用完整/增量同步并补写覆盖时间字段）、`App.vue`（导航与页面取并集，专题选择改为 `TopicPicker`）、`catalog.json`（按 id 合并 11582 题）。测试侧把 `CodeforcesSyncTest` 从 H2 切到与生产一致的 SQLite 临时库。
 
 验证结果：前端 `vue-tsc` 与 `vite build` 通过；后端 `mvn verify` 通过（28 项测试，0 失败）；打包后的 JAR 实际启动后，`/api/bootstrap`、`/api/problems`、`/api/learning`、`/api/memory`、`/api/profile/model`、`/api/plan/generate` 均返回 200，题库 11582 道、84 个专题；`code-review` 的 9 项测试全部通过。详见 `docs/验收记录.md` 的「合并版本复验」一节。
+
+## 反例实验与跨题复测
+
+在个人账号下进入「跨题复测 → 打开反例实验题」，展开陪练页的「反例实验室」。输入你自己的运行输出，系统用固定的参考规则找差异；你确认错因后，才会进入记忆或安排手算复测。详见 [十轮迭代与验收记录](docs/evidence-iteration.md)。

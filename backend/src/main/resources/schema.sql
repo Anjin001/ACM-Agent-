@@ -89,3 +89,11 @@ CREATE TABLE IF NOT EXISTS plan_templates (
     FOREIGN KEY (author_id) REFERENCES accounts(id)
 );
 CREATE INDEX IF NOT EXISTS idx_plan_templates_created ON plan_templates(created_at DESC);
+
+-- Private first-attempt and counterexample evidence; never copied to plan templates.
+CREATE TABLE IF NOT EXISTS transfer_study (
+  user_id BIGINT PRIMARY KEY,
+  revision BIGINT NOT NULL,
+  payload TEXT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);

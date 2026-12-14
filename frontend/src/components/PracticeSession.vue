@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api } from '../api'
+import { api, ApiError } from '../api'
+import CounterexampleLab from './CounterexampleLab.vue'
 import type { Problem, SyncJob } from '../types'
 
 const props = defineProps<{ taskId: string; username: string; syncStatus: SyncJob['status']; aiConfigured: boolean }>()
-const emit = defineEmits<{ back: []; sync: []; saved: [] }>()
+const emit = defineEmits<{ back: []; sync: []; saved: []; retest: [] }>()
 interface Attempt { id: number; verdict: string; createdAt: number }
 interface View {
   problem: Problem
@@ -95,6 +96,10 @@ const keepCode = ref(false)
 const draftStatus = ref('')
 const draftKey = 'xunlian:practice-draft:v1:' + encodeURIComponent(props.username) + ':' + encodeURIComponent(props.taskId)
 let draftReady = false
+const recovered = ref(false)
+function rawDraft(): string | null {
+  try { return localStorage.getItem(draftKey) } catch { return null }
+}
 function clearDraft() {
   try { localStorage.removeItem(draftKey) } catch { /* storage unavailable */ }
 }
@@ -162,8 +167,8 @@ function refresh() {
   return run(async () => {
     detail.value = await api<View>(base.value)
     if (!draftReady) {
-      if (detail.value.practice.finishedAt) clearDraft()
-      else loadDraft()
+      loadDraft()
+      if (detail.value.practice.finishedAt && (note.value || mistakeNote.value || confirmedCause.value)) recovered.value = true
       draftReady = true
     }
   })
@@ -236,12 +241,28 @@ function insertSuggestion() {
 }
 function finish() {
   return run(async () => {
-    detail.value = await api<View>(base.value + '/finish', 'POST', {
+    const sentDraft = rawDraft()
+    const submission = {
       result: accepted.value ? 'accepted' : result.value, externalHelp: externalHelp.value,
       minutes: minutes.value, note: note.value, mistakeNote: mistakeNote.value, confirmedCause: confirmedCause.value,
-    })
-    clearDraft()
-    emit('saved')
+    }
+    try {
+      detail.value = await api<View>(base.value + '/finish', 'POST', submission)
+      if (rawDraft() === sentDraft && note.value === submission.note && mistakeNote.value === submission.mistakeNote
+          && confirmedCause.value === submission.confirmedCause && minutes.value === submission.minutes
+          && externalHelp.value === submission.externalHelp) clearDraft()
+      else {
+        loadDraft()
+        recovered.value = true
+      }
+      emit('saved')
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        detail.value = await api<View>(base.value)
+        if (detail.value.practice.finishedAt) recovered.value = true
+      }
+      throw e
+    }
   })
 }
 watch(() => props.syncStatus, (status, previous) => {
@@ -267,6 +288,7 @@ onUnmounted(() => clearInterval(timer))
         <a class="button secondary" :href="detail.problem.url" target="_blank" rel="noopener noreferrer">去原站做题 ↗</a>
       </header>
 
+      <CounterexampleLab v-if="detail.problem.id === 'CF-706-B'" :task-id="taskId" @retest="emit('retest')" />
       <div class="practice-columns">
         <section v-if="!detail.practice.finishedAt || reports.length || detail.practice.hints.length" class="panel practice-card practice-coach">
           <template v-if="!detail.practice.finishedAt">
@@ -386,9 +408,18 @@ onUnmounted(() => clearInterval(timer))
 
           <section v-if="detail.practice.finishedAt" class="panel practice-card" role="status">
             <span class="section-kicker">03 · 复盘</span>
-            <h2>复盘已保存</h2>
-            <p>{{ detail.practice.verdict === 'accepted' ? '已通过' : detail.practice.verdict === 'not_passed' ? '未通过' : '结果待确认' }} · {{ detail.practice.source === 'codeforces' ? 'CF 提交' : detail.practice.source === 'self_report' ? '自报' : '来源未确认' }}</p>
-            <p>{{ detail.practice.assistance === 'used' ? '用过帮助' : detail.practice.assistance === 'none' ? '自报未用帮助' : '独立性未确认' }}</p>
+            <h2>{{ recovered ? '已有一份保存的复盘' : '复盘已保存' }}</h2>
+            <section v-if="recovered" class="coach-result recovery-note">
+              <h3>本机有未保存的修改</h3>
+              <p>这些内容没有写入复盘或教练记忆。可以复制，或者手动丢弃本机副本。</p>
+              <p v-if="note">复盘：{{ note }}</p>
+              <p v-if="mistakeNote">待核对：{{ mistakeNote }}</p>
+              <p v-if="confirmedCause">错因：{{ confirmedCause }}</p>
+              <p v-if="minutes">用时：{{ minutes }} 分钟</p>
+              <button class="text-button" type="button" @click="clearDraft(); recovered = false">丢弃本机副本</button>
+            </section>
+            <p>{{ detail.practice.verdict === 'accepted' ? '已通过' : detail.practice.verdict === 'not_passed' ? '未通过' : '结果待确认' }} · {{ detail.practice.source === 'codeforces' ? 'CF 提交' : detail.practice.source === 'ambiguous' ? 'CF 已通过，练习归属不确定' : detail.practice.source === 'self_report' ? '自报' : '来源未确认' }}</p>
+            <p>{{ detail.practice.assistance === 'used' ? '用过帮助' : detail.practice.source !== 'ambiguous' && detail.practice.assistance === 'none' ? '自报未用帮助' : '独立性未确认' }}</p>
             <div v-if="detail.savedReview?.mistakeNote || detail.savedReview?.nextCheck || detail.savedReview?.confirmedCause" class="coach-result">
               <template v-if="detail.savedReview?.mistakeNote">
                 <h3>{{ detail.savedReview.confirmedCause == null ? '本次记下的问题' : '待核对的问题' }}</h3><p>{{ detail.savedReview.mistakeNote }}</p>

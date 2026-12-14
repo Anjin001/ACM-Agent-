@@ -43,6 +43,7 @@ import TopicsPage from './components/TopicsPage.vue'
 import CfSyncPage from './components/CfSyncPage.vue'
 import TopicPicker from './components/TopicPicker.vue'
 import PracticeSession from './components/PracticeSession.vue'
+import TransferRetest from './components/TransferRetest.vue'
 import PlanTemplates from './components/PlanTemplates.vue'
 import { api, ApiError } from './api'
 import type {
@@ -63,6 +64,7 @@ type Page =
   | 'plan'
   | 'templates'
   | 'practice'
+  | 'retest'
   | 'topics'
   | 'library'
   | 'cf'
@@ -79,6 +81,7 @@ const navigation = [
   { id: 'cf' as Page, label: 'CF 已做题', icon: Link2 },
   { id: 'ability' as Page, label: '能力评估', icon: ChartNoAxesColumnIncreasing },
   { id: 'review' as Page, label: '训练复盘', icon: NotebookPen },
+  { id: 'retest' as Page, label: '跨题复测', icon: Target },
   { id: 'code' as Page, label: '教练工作台', icon: Code2 },
 ]
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -249,6 +252,7 @@ function readPage(): Page {
     'dashboard',
     'plan',
     'templates',
+    'retest',
     'topics',
     'library',
     'cf',
@@ -588,9 +592,18 @@ function openPractice(task: Task) {
     return
   }
   act('practice', async () => {
-    await api('/practice', 'POST', { taskId: task.id })
+    const opened = await api<{ practice: { taskId: string } }>('/practice', 'POST', { taskId: task.id })
     adopt(await api<AppState>('/state'), false)
-    enterPractice(task.id)
+    enterPractice(opened.practice.taskId)
+    if (opened.practice.taskId !== task.id) notify('这道题已有未完成的练习，已续练并保留原记录。')
+  })
+}
+function openCounterexampleLab() {
+  if (state.value?.demo) { modal.value = 'auth'; return }
+  act('practice', async () => {
+    const opened = await api<{ practice: { taskId: string } }>('/practice/lab', 'POST', {})
+    adopt(await api<AppState>('/state'), false)
+    enterPractice(opened.practice.taskId)
   })
 }
 function enterPractice(id: string) {
@@ -1048,13 +1061,9 @@ onUnmounted(() => {
                   <p>{{ nextTask.reason }}</p>
                   <div class="next-bottom">
                     <span><Clock3 :size="14" />约 {{ nextTask.minutes }} 分钟</span
-                    ><a
-                      :href="nextProblem.url"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="button primary"
-                      >开始练习<ArrowUpRight :size="15"
-                    /></a></div></template
+                    ><button class="button primary" :disabled="!!busy" @click="openPractice(nextTask)">
+                      {{ workspace?.practices?.[nextTask.id] ? '继续练习' : '开始练习' }}
+                    </button></div></template
                 ><template v-else
                   ><h2>{{ tasks.length ? '这一轮，完成了。' : '从第一份计划开始。' }}</h2>
                   <p>设置可用时间，安排适合自己的练习。</p>
@@ -1093,7 +1102,7 @@ onUnmounted(() => {
 
         <template v-if="page === 'plan'">
           <section v-if="detachedPractices.length" class="panel">
-            <h2>换计划前未完成的练习</h2>
+            <h2>不在当前计划的未完成练习</h2>
             <p v-for="[id, session] in detachedPractices" :key="id">
               <button class="text-button" @click="enterPractice(id)">继续 {{ session.title || session.problemId }}</button>
             </p>
@@ -1270,7 +1279,9 @@ onUnmounted(() => {
           @back="navigate('plan')"
           @sync="syncCf('incremental')"
           @saved="refreshPracticeState"
+          @retest="navigate('retest')"
         />
+        <TransferRetest v-if="page === 'retest'" :key="state.username" :demo="!!state.demo" @plan="navigate('plan')" @login="modal = 'auth'" @lab="openCounterexampleLab" @practice="enterPractice" />
         <TopicsPage
           v-if="page === 'topics'"
           :state="state"

@@ -34,7 +34,8 @@ public class PracticeController {
         public int plannedMinutes;
         public boolean analysisUsed;
         public long startedAt;
-        public Long finishedAt;
+        public Long finishedAt, reviewAdviceAt;
+        public String finishIntent;
         public List<Hint> hints = new ArrayList<>();
         public List<AnalysisReport> reports = new ArrayList<>();
         public List<Submission> submissions = new ArrayList<>();
@@ -69,6 +70,12 @@ public class PracticeController {
             throw error(HttpStatus.CONFLICT, "该任务已有旧版复盘，可直接查看，不会覆盖原记录");
         Task task = task(w, body.taskId());
         if (task == null || store.problem(task.problemId) == null) throw error(HttpStatus.NOT_FOUND, "找不到当前计划中的题目");
+        // A plan replacement changes task IDs, not the underlying open attempt.
+        Practice existing = w.practices.values().stream()
+                .filter(other -> other.finishedAt == null && task.problemId.equals(other.problemId))
+                .min(Comparator.comparingLong((Practice other) -> other.startedAt).thenComparing(other -> other.taskId))
+                .orElse(null);
+        if (existing != null) return view(user, w, existing);
         p = new Practice();
         p.taskId = task.id;
         p.problemId = task.problemId;
@@ -78,6 +85,32 @@ public class PracticeController {
         p.handle = w.profile.handle;
         p.startedAt = Instant.now().toEpochMilli();
         w.practices.put(task.id, p);
+        store.save(user, snap.revision(), w);
+        return view(user, w, p);
+    }
+
+    @PostMapping("/lab")
+    @Transactional
+    public View startLab(HttpSession session) {
+        long user = user(session);
+        Snapshot snap = store.snapshot(user);
+        Workspace w = snap.workspace();
+        Problem problem = store.problem(CounterexamplePack.SOURCE);
+        if (problem == null) throw error(HttpStatus.NOT_FOUND, "反例试验题不在当前题库");
+        Practice existing = w.practices.values().stream()
+                .filter(other -> other.finishedAt == null && problem.id.equals(other.problemId))
+                .min(Comparator.comparingLong((Practice other) -> other.startedAt).thenComparing(other -> other.taskId))
+                .orElse(null);
+        if (existing != null) return view(user, w, existing);
+        Practice p = new Practice();
+        p.taskId = UUID.randomUUID().toString();
+        p.problemId = problem.id;
+        p.title = problem.title;
+        p.reason = "反例实验题，不改变你的周计划。";
+        p.plannedMinutes = 15;
+        p.handle = w.profile.handle;
+        p.startedAt = Instant.now().toEpochMilli();
+        w.practices.put(p.taskId, p);
         store.save(user, snap.revision(), w);
         return view(user, w, p);
     }
@@ -298,9 +331,22 @@ public class PracticeController {
             String mistake = limitedReply(reply.path("mistakeNote").asText());
             String check = limitedReply(reply.path("nextCheck").asText());
             if (!mistake.isBlank() && !check.isBlank())
-                return new PracticeReviewDraft.Draft("model", evidence, mistake, check);
+                return deliverReviewAdvice(user, id, new PracticeReviewDraft.Draft("model", evidence, mistake, check));
         }
-        return PracticeReviewDraft.workingDraft(request.useModel() ? "fallback" : "rules", evidence, p);
+        return deliverReviewAdvice(user, id, PracticeReviewDraft.workingDraft(request.useModel() ? "fallback" : "rules", evidence, p));
+    }
+
+    private PracticeReviewDraft.Draft deliverReviewAdvice(long user, String id, PracticeReviewDraft.Draft draft) {
+        if (draft.nextCheck().isBlank()) return draft;
+        Snapshot latest = store.snapshot(user);
+        Practice practice = require(latest.workspace(), id);
+        if (practice.finishedAt != null) throw error(HttpStatus.CONFLICT, "练习已结束，未发出新的复盘建议");
+        if (practice.reviewAdviceAt == null && submissions(user, latest.workspace(), practice)
+                .stream().noneMatch(row -> "OK".equals(row.verdict()))) {
+            practice.reviewAdviceAt = Instant.now().toEpochMilli();
+            store.save(user, latest.revision(), latest.workspace());
+        }
+        return draft;
     }
 
     @PostMapping("/{id}/finish")
@@ -310,7 +356,6 @@ public class PracticeController {
         Snapshot snap = store.snapshot(user);
         Workspace w = snap.workspace();
         Practice p = require(w, id);
-        if (p.finishedAt != null) return view(user, w, p);
         if (body.minutes() == null || body.minutes() < 1 || body.minutes() > 600)
             throw error(HttpStatus.BAD_REQUEST, "请填写 1–600 分钟的实际训练用时");
         String result = Objects.toString(body.result(), "");
@@ -318,11 +363,23 @@ public class PracticeController {
         if (!Set.of("accepted","not_passed","unknown").contains(result) || !Set.of("none","used","unknown").contains(help))
             throw error(HttpStatus.BAD_REQUEST, "请选择训练结果和是否获得帮助");
         String note = limited(body.note(), 1500), mistake = limited(body.mistakeNote(), 400);
+        String cause = limited(body.confirmedCause(), 400);
+        String intent = finishIntent(result, help, String.valueOf(body.minutes()), note, mistake, cause);
+        if (p.finishedAt != null) {
+            if (intent.equals(p.finishIntent)) return view(user, w, p);
+            throw error(HttpStatus.CONFLICT, "这次练习已有复盘，刚才填写的修改没有保存");
+        }
         List<Submission> rows = submissions(user, w, p);
         boolean accepted = rows.stream().anyMatch(row -> "OK".equals(row.verdict()));
+        boolean ambiguous = accepted && rows.stream().filter(row -> "OK".equals(row.verdict()))
+                .allMatch(row -> overlapsAnotherPractice(w, p, row));
         p.verdict = accepted ? "accepted" : result;
-        p.source = accepted ? "codeforces" : result.equals("unknown") ? "unconfirmed" : "self_report";
-        p.assistance = p.analysisUsed || !p.hints.isEmpty() || help.equals("used") ? "used" : help;
+        p.source = ambiguous ? "ambiguous" : accepted ? "codeforces" : result.equals("unknown") ? "unconfirmed" : "self_report";
+        long firstAc = rows.stream().filter(row -> "OK".equals(row.verdict()))
+                .mapToLong(Submission::createdAt).min().orElse(Long.MAX_VALUE);
+        boolean coachingBeforePass = p.reviewAdviceAt != null && p.reviewAdviceAt / 1000 <= firstAc;
+        p.assistance = p.analysisUsed || !p.hints.isEmpty() || help.equals("used") || coachingBeforePass ? "used" : help;
+        p.finishIntent = intent;
         p.submissions = new ArrayList<>(rows);
         p.finishedAt = Instant.now().toEpochMilli();
 
@@ -331,12 +388,12 @@ public class PracticeController {
         f.taskId = id;
         f.problemId = p.problemId;
         f.outcome = p.verdict.equals("accepted")
-                ? (p.assistance.equals("used") ? "assisted" : p.assistance.equals("none") ? "independent" : "unverified")
+                ? (p.assistance.equals("used") ? "assisted" : !ambiguous && p.assistance.equals("none") ? "independent" : "unverified")
                 : "stuck";
         f.minutes = body.minutes();
         f.note = note;
         f.mistakeNote = mistake;
-        f.confirmedCause = limited(body.confirmedCause(), 400);
+        f.confirmedCause = cause;
         f.editorialNotes = "";
         f.createdAt = Instant.now().toString();
         p.feedbackId = f.id;
@@ -371,6 +428,14 @@ public class PracticeController {
         return store.submissionsBetween(user, p.handle, p.startedAt / 1000 + 1, Instant.now().getEpochSecond() + 1)
                 .stream().filter(row -> p.problemId.equals(row.problemId()))
                 .sorted(Comparator.comparingLong(Submission::createdAt).thenComparingLong(Submission::id)).toList();
+    }
+
+    static boolean overlapsAnotherPractice(Workspace w, Practice p, Submission row) {
+        return w.practices.values().stream().anyMatch(other ->
+                !Objects.equals(p.taskId, other.taskId) && Objects.equals(row.problemId(), other.problemId)
+                && other.handle != null && other.handle.equalsIgnoreCase(p.handle)
+                && row.createdAt() > other.startedAt / 1000
+                && (other.finishedAt == null || row.createdAt() <= other.finishedAt / 1000));
     }
 
     private static List<String> hints(String code, String kind) {
@@ -412,6 +477,15 @@ public class PracticeController {
         if (!(session.getAttribute("userId") instanceof Long id)) throw error(HttpStatus.UNAUTHORIZED, "请先登录");
         if (store.account(id).demo()) throw error(HttpStatus.FORBIDDEN, "请登录个人账号后再开始陪练");
         return id;
+    }
+
+    private static String finishIntent(String... fields) {
+        StringBuilder canonical = new StringBuilder();
+        for (String field : fields) canonical.append(field.length()).append(':').append(field);
+        try {
+            return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
     }
 
     private static String limited(String input, int max) {
