@@ -13,10 +13,18 @@ const askForm = document.getElementById('ask-form')
 const askInput = document.getElementById('ask-input')
 const askAnswer = document.getElementById('ask-answer')
 const petDock = document.querySelector('.pet-dock')
+const idePill = document.getElementById('ide-submit-pill')
+const idePillBadge = document.getElementById('ide-pill-badge')
+const idePillCode = document.getElementById('ide-pill-code')
+const idePillMeta = document.getElementById('ide-pill-meta')
+const ideSubmitBtn = document.getElementById('ide-submit-btn')
+const ideSubmitLabel = document.getElementById('ide-submit-label')
 
 let currentState = null
 let upsolving = []
 let profileModel = null
+let activeIdeContext = null
+let submittingNow = false
 let activeTab = 'today'
 let panelOpen = false
 let bubbleTimer = null
@@ -268,6 +276,174 @@ document.getElementById('dock-hide').addEventListener('click', () => {
 })
 document.getElementById('mp-close').addEventListener('click', () => togglePanel(false))
 document.getElementById('mp-open-main').addEventListener('click', () => bridge.openMain('dashboard'))
+document.getElementById('mp-login-cf').addEventListener('click', () => {
+  togglePanel(false)
+  void bridge.openOjLogin('CF')
+  showBubble('已打开 Codeforces 登录窗口，登录一次后会话会长期保留！', 4500)
+})
+document.getElementById('mp-login-lg').addEventListener('click', () => {
+  togglePanel(false)
+  void bridge.openOjLogin('LG')
+  showBubble('已打开洛谷登录窗口，登录一次后会话会长期保留！', 4500)
+})
+
+/* ==================== IDE Active Context & Pet Submit Pipeline ==================== */
+function platformName(platform) {
+  return String(platform || 'CF').toUpperCase() === 'LG' ? '洛谷' : 'Codeforces'
+}
+
+function renderIdePill(ctx) {
+  activeIdeContext = ctx || null
+  if (!activeIdeContext || (!activeIdeContext.problemId && !activeIdeContext.code)) {
+    idePill.classList.add('hidden')
+    return
+  }
+  const isLg = String(activeIdeContext.platform || 'CF').toUpperCase() === 'LG'
+  idePillBadge.textContent = isLg ? '洛谷' : 'CF'
+  idePillBadge.classList.toggle('lg', isLg)
+  idePillBadge.classList.toggle('cf', !isLg)
+  idePillCode.textContent = `${activeIdeContext.code || activeIdeContext.problemId}${activeIdeContext.dirty ? ' ●' : ''}`
+
+  const check = activeIdeContext.lastCheck
+  idePill.classList.remove('verdict-ac', 'verdict-fail')
+  if (check) {
+    if (check.passedLocal) {
+      idePill.classList.add('verdict-ac')
+      idePillMeta.textContent =
+        check.totalCount > 0
+          ? `样例 ${check.passedCount}/${check.totalCount} AC · 可交 OJ`
+          : '静态检查通过 · 可交 OJ'
+    } else {
+      idePill.classList.add('verdict-fail')
+      idePillMeta.textContent = `本地 ${check.localVerdict} · 点提交重测`
+    }
+  } else {
+    const sampleHint = activeIdeContext.sampleCount > 0 ? `${activeIdeContext.sampleCount}组样例` : 'C++20'
+    idePillMeta.textContent = `${activeIdeContext.fileName || 'main.cpp'} · ${sampleHint}`
+  }
+
+  idePill.classList.remove('hidden')
+}
+
+async function handleLaunchOjSubmit(silent = false) {
+  if (!activeIdeContext) return
+  const plat = platformName(activeIdeContext.platform)
+  setMood('thinking')
+  showBubble(
+    silent
+      ? `正在后台静默提交至 ${plat}…`
+      : `正在打开 ${plat} 提交窗口并自动填入 C++ 代码…`,
+    6500,
+  )
+  try {
+    const res = await bridge.launchOjSubmit({ silent })
+    if (!res?.ok) {
+      setMood('puffed', 4000)
+      showBubble(res?.error || '提交至 OJ 失败', 5000)
+    }
+  } catch (err) {
+    setMood('puffed', 4000)
+    showBubble(`提交至 OJ 失败：${err.message || err}`, 5000)
+  }
+}
+
+async function handleRecordLocalComplete() {
+  if (!activeIdeContext) return
+  try {
+    const res = await bridge.recordLocalComplete({ markCompleted: true })
+    if (res?.ok) {
+      celebrateAc(`已将 ${activeIdeContext.platform} ${activeIdeContext.code} 记为本地通过并同步到本周训练计划！`)
+      void refreshData()
+    } else {
+      showBubble(res?.error || '记录训练状态失败', 4500)
+    }
+  } catch (err) {
+    showBubble(`同步训练状态失败：${err.message || err}`, 4500)
+  }
+}
+
+async function triggerPetSubmit() {
+  if (submittingNow) return
+  if (!activeIdeContext) {
+    showBubble('先在 VS Code 侧边栏点开一道训练题（或在我面板里点「写」），写完再点我提交！', 5500)
+    return
+  }
+  submittingNow = true
+  ideSubmitBtn.disabled = true
+  ideSubmitLabel.textContent = '评测中…'
+  togglePanel(false)
+  setMood('thinking')
+  const plat = platformName(activeIdeContext.platform)
+  showBubble(`收到！毛怪正在用 g++ 编译 ${activeIdeContext.code} 并跑样例 + 防罚时审查…`, 0)
+
+  try {
+    const res = await bridge.runPetSubmit({ autoSubmitOj: true })
+    if (!res || !res.ok) {
+      setMood('puffed', 4500)
+      showBubble(res?.message || '本地评测未能启动，请检查代码文件和 g++ 工具链。', 6500)
+      return
+    }
+    if (res.context) renderIdePill(res.context)
+
+    if (!res.passedLocal) {
+      setMood('puffed', 6500)
+      bounceAndSpark('⚠', 2)
+      let msg = ''
+      if (res.localVerdict === 'CE') {
+        const firstErr = String(res.compilerError || '').split(/\r?\n/).find(Boolean) || '编译错误'
+        msg = `编译失败 (CE)：${firstErr.slice(0, 110)}`
+      } else if (res.firstFail) {
+        msg = `防罚时拦截！第 ${res.firstFail.index} 组样例 ${res.firstFail.verdict}（通过 ${res.passedCount}/${res.totalCount}）`
+        if (res.firstFail.verdict === 'WA') {
+          const exp = res.firstFail.expected.replace(/\s+/g, ' ').slice(0, 36)
+          const act = res.firstFail.actual.replace(/\s+/g, ' ').slice(0, 36)
+          msg += ` · 期望「${exp}」实际「${act}」`
+        }
+      } else {
+        msg = res.sampleMessage || '本地样例未全部通过，已拦截！'
+      }
+      if (res.topFindings && res.topFindings.length > 0) {
+        const top = res.topFindings[0]
+        msg += `\n代码提示 L${top.line}：${top.message}`
+      }
+      showBubble(msg, 12000, [
+        { label: '🔁 改完重测', accent: true, onClick: () => void triggerPetSubmit() },
+        { label: `强行交 ${plat}`, onClick: () => void handleLaunchOjSubmit(true) },
+      ])
+      return
+    }
+
+    // Local samples passed -> auto silent submit already launched!
+    setMood('thinking')
+    bounceAndSpark('⚡', 2)
+    idePillMeta.textContent = `本地全AC · 静默交${activeIdeContext.platform === 'LG' ? '洛谷' : 'CF'}…`
+    const sampleText =
+      res.totalCount > 0
+        ? `本地 ${res.passedCount}/${res.totalCount} 样例全 AC（${res.compileMs}ms）`
+        : '本地静态检查通过'
+    let warnText = ''
+    if (res.findingsCount > 0 && res.topFindings?.length) {
+      const top = res.topFindings[0]
+      warnText = `（提醒 L${top.line}：${top.message}）`
+    }
+    showBubble(`${sampleText}${warnText}！正在后台一键提交至 ${plat} 并盯判题结果…`, 0, [
+      { label: '👁 查看提交页', onClick: () => void bridge.showOjWindow() },
+      { label: '✅ 改为记本地完成', onClick: () => void handleRecordLocalComplete() },
+    ])
+  } catch (err) {
+    setMood('puffed', 4500)
+    showBubble(`评测过程出错：${err.message || err}`, 6000)
+  } finally {
+    submittingNow = false
+    ideSubmitBtn.disabled = false
+    ideSubmitLabel.textContent = '提交'
+  }
+}
+
+ideSubmitBtn.addEventListener('click', (e) => {
+  e.stopPropagation()
+  void triggerPetSubmit()
+})
 
 document.querySelectorAll('.mp-tab').forEach((btn) => {
   btn.addEventListener('click', () => switchTab(btn.dataset.tab))
@@ -297,13 +473,40 @@ function renderToday() {
     meta.textContent = `${p?.rating ? 'CF ' + p.rating + ' · ' : ''}估 ${task.minutes}m`
     main.append(title, meta)
 
+    const actions = document.createElement('div')
+    actions.className = 'mp-row-actions'
+
+    const ideBtn = document.createElement('button')
+    ideBtn.className = 'mp-btn accent'
+    ideBtn.textContent = 'IDE写'
+    ideBtn.title = '生成本地 C++ 模板并在 IDE 打开，同时锁定毛怪提交'
+    ideBtn.addEventListener('click', async () => {
+      togglePanel(false)
+      setMood('thinking', 3000)
+      showBubble(`正在为 ${p ? p.code : task.problemId} 准备本地 C++ 模板并拉起 IDE…`, 4500)
+      try {
+        const res = await bridge.openProblemInIde({
+          problemId: task.problemId,
+          taskId: task.id,
+          launchVsCode: true,
+        })
+        if (res?.ok) {
+          showBubble(`已打开 ${p ? p.code : task.problemId}！写完直接点我身上的「🚀 提交」就行～`, 5500)
+        }
+      } catch (err) {
+        showBubble(`打开 IDE 失败：${err.message || err}`, 4500)
+      }
+    })
+
     const btn = document.createElement('button')
     btn.className = 'mp-btn'
-    btn.textContent = '原题 ↗'
+    btn.textContent = '原题'
     btn.addEventListener('click', () => {
       if (p?.url) bridge.openExternal(p.url)
     })
-    row.append(main, btn)
+
+    actions.append(ideBtn, btn)
+    row.append(main, actions)
     todayListEl.appendChild(row)
   })
 }
@@ -450,8 +653,104 @@ bridge.onEdgeState((edge) => {
   }
 })
 
+bridge.onIdeContext((ctx) => {
+  const prevId = activeIdeContext?.problemId
+  renderIdePill(ctx)
+  if (ctx && ctx.problemId && ctx.problemId !== prevId) {
+    const plat = platformName(ctx.platform)
+    setMood('happy', 2600)
+    bounceAndSpark('⚡', 1)
+    showBubble(`已锁定 ${plat} ${ctx.code}（${ctx.fileName}），写完直接点「🚀 提交」找我！`, 4800)
+  }
+})
+
+bridge.onOjStatus((status) => {
+  if (!status) return
+  const plat = status.platform === 'LG' ? '洛谷' : 'CF'
+  if (status.phase === 'submitting') {
+    setMood('thinking')
+    idePillMeta.textContent = `正在静默提交 ${plat}…`
+  } else if (status.phase === 'judging') {
+    setMood('thinking')
+    idePillMeta.textContent =
+      typeof status.passedTestCount === 'number' && status.passedTestCount > 0
+        ? `${plat} 评测中 (过 ${status.passedTestCount} 组)…`
+        : `${plat} 评测中…`
+  } else if (status.phase === 'ready-to-submit' || status.phase === 'challenge' || status.phase === 'need-login') {
+    setMood('thinking')
+    idePillMeta.textContent = status.phase === 'need-login' ? `等待登录 ${plat}…` : '需窗口内确认校验'
+  } else if (status.phase === 'error' || status.phase === 'timeout') {
+    setMood('puffed', 5500)
+    idePillMeta.textContent = `${plat} 提交异常`
+  }
+  if (status.text) {
+    const acts = []
+    if (status.phase === 'judging' || status.phase === 'submitting') {
+      acts.push({ label: '👁 查看评测页', onClick: () => void bridge.showOjWindow() })
+      acts.push({ label: '✅ 记本地完成', onClick: () => void handleRecordLocalComplete() })
+    } else if (status.phase === 'error' || status.phase === 'timeout') {
+      acts.push({ label: '🔁 重试提交', accent: true, onClick: () => void handleLaunchOjSubmit(true) })
+      acts.push({ label: '✅ 记本地完成', onClick: () => void handleRecordLocalComplete() })
+    }
+    showBubble(status.text, status.phase === 'judging' || status.phase === 'submitting' ? 0 : 9500, acts)
+  }
+})
+
+bridge.onOjVerdict((verdict) => {
+  if (!verdict) return
+  const code = verdict.problem?.code || ''
+  if (verdict.accepted) {
+    idePill.classList.remove('verdict-fail')
+    idePill.classList.add('verdict-ac')
+    idePillMeta.textContent = `${verdict.platform} AC 🎉`
+    const stats = verdict.timeMs ? `（${verdict.timeMs}ms${verdict.memoryKb ? ` · ${verdict.memoryKb}KB` : ''}）` : ''
+    setMood('happy', 8500)
+    bounceAndSpark('🎈AC', 7)
+    showBubble(
+      `🎉 ${verdict.platform} ${code} Accepted！${stats}\n毛怪已自动同步到本周训练计划，放飞 AC 气球！`,
+      12000,
+      [
+        { label: '查看训练计划 ↗', accent: true, onClick: () => bridge.openMain('plan') },
+        ...(verdict.submissionUrl
+          ? [{ label: '查看评测记录', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
+          : []),
+      ],
+    )
+    void refreshData()
+  } else {
+    idePill.classList.remove('verdict-ac')
+    idePill.classList.add('verdict-fail')
+    idePillMeta.textContent = `${verdict.platform} ${verdict.verdict}`
+    setMood('puffed', 7000)
+    bounceAndSpark('💢', 2)
+    showBubble(
+      `${verdict.platform} ${code} 判题结果：${verdict.verdict}。别灰心，毛怪陪你一起找卡点！`,
+      12000,
+      [
+        {
+          label: '💬 问毛怪思路',
+          accent: true,
+          onClick: () => {
+            togglePanel(true)
+            switchTab('ask')
+            askInput.value = `${code} 提交出现 ${verdict.verdict}，可能漏了什么边界？`
+            void submitHintQuery(askInput.value)
+          },
+        },
+        ...(verdict.submissionUrl
+          ? [{ label: '看评测详情 ↗', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
+          : []),
+      ],
+    )
+  }
+})
+
 /* Initial boot greeting */
+void bridge.getIdeContext().then((ctx) => {
+  if (ctx) renderIdePill(ctx)
+}).catch(() => {})
+
 void refreshData().then(() => {
-  showBubble('毛怪上线啦！连戳有彩蛋，拖到屏幕边缘可贴边探头，按 Alt+Space 随时呼出全局指令岛～', 6000)
+  showBubble('毛怪上线啦！在 IDE 点开训练题写完代码，直接点我身上的「🚀 提交」就能测样例 + 一键交 CF/洛谷～', 6500)
 })
 setInterval(refreshData, 45000)

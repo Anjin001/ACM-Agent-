@@ -39,7 +39,11 @@
 
         <footer class="mp-foot">
           <span id="mp-status" class="mono">连击 0 天</span>
-          <button type="button" id="mp-open-main" class="mp-link">打开主工作台 ↗</button>
+          <div class="mp-foot-actions">
+            <button type="button" id="mp-login-cf" class="mp-mini-link" title="预先登录 Codeforces 保持助交会话">CF登录</button>
+            <button type="button" id="mp-login-lg" class="mp-mini-link" title="预先登录洛谷保持助交会话">洛谷登录</button>
+            <button type="button" id="mp-open-main" class="mp-link">主台 ↗</button>
+          </div>
         </footer>
       </section>
 
@@ -47,6 +51,21 @@
       <div id="speech-bubble" class="speech-bubble interactive hidden">
         <p id="speech-text"></p>
         <div id="speech-actions" class="speech-actions hidden"></div>
+      </div>
+
+      <!-- IDE Active Problem & One-Click Submit Capsule (Shown when coding in IDE) -->
+      <div id="ide-submit-pill" class="ide-pill interactive hidden" aria-label="当前 IDE 写题与一键提交">
+        <div class="ide-pill-info">
+          <span id="ide-pill-badge" class="ide-pill-badge cf mono">CF</span>
+          <div class="ide-pill-text">
+            <div id="ide-pill-code" class="ide-pill-code mono">474B</div>
+            <div id="ide-pill-meta" class="ide-pill-meta">main.cpp · 就绪</div>
+          </div>
+        </div>
+        <button type="button" id="ide-submit-btn" class="ide-submit-btn" title="本地测样例 + 防罚时检查 + 一键交 OJ">
+          <span class="ide-submit-icon">🚀</span>
+          <span id="ide-submit-label">提交</span>
+        </button>
       </div>
 
       <!-- Draggable Interactive MaoGuai + AC Balloon Sprite -->

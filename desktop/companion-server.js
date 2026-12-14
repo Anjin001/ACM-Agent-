@@ -43,11 +43,52 @@ function normalizeCapturedPayload(raw) {
   }
 }
 
-function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
+function readJsonBody(req, limitBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let rawBody = ''
+    let overflow = false
+    req.on('data', (chunk) => {
+      if (rawBody.length < limitBytes) {
+        rawBody += chunk.toString('utf8')
+      } else {
+        overflow = true
+      }
+    })
+    req.on('end', () => {
+      if (overflow) {
+        reject(new Error('请求体过大'))
+        return
+      }
+      if (!rawBody.trim()) {
+        resolve({})
+        return
+      }
+      try {
+        resolve(JSON.parse(rawBody))
+      } catch (err) {
+        reject(new Error(`JSON 解析失败: ${err.message}`))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'POST, GET, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  })
+  res.end(JSON.stringify(payload))
+}
+
+function createCompanionServer({ port = DEFAULT_PORT, onProblem, ideHandler } = {}) {
   let server = null
   let listening = false
   let errorMessage = ''
   const history = []
+  const sseClients = new Set()
 
   function recordProblem(raw) {
     const item = normalizeCapturedPayload(raw)
@@ -57,21 +98,95 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
     return item
   }
 
+  function broadcastIdeEvent(eventName, payload) {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload || {})}\n\n`
+    for (const res of Array.from(sseClients)) {
+      try {
+        res.write(frame)
+      } catch {
+        sseClients.delete(res)
+      }
+    }
+  }
+
+  function handleSse(req, res) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'Access-Control-Allow-Origin': '*',
+    })
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, time: Date.now() })}\n\n`)
+    sseClients.add(res)
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(': ping\n\n')
+      } catch {
+        clearInterval(heartbeat)
+        sseClients.delete(res)
+      }
+    }, 15000)
+
+    req.on('close', () => {
+      clearInterval(heartbeat)
+      sseClients.delete(res)
+    })
+  }
+
   function start() {
     if (server) return
-    server = http.createServer((req, res) => {
+    server = http.createServer(async (req, res) => {
+      const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`)
+      const pathname = parsedUrl.pathname
+
       if (req.method === 'OPTIONS') {
         res.writeHead(204, {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+          'Access-Control-Allow-Methods': 'POST, GET, DELETE, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type',
         })
         res.end()
         return
       }
+
+      if (pathname === '/ide/events' && req.method === 'GET') {
+        handleSse(req, res)
+        return
+      }
+
+      if (pathname.startsWith('/ide/')) {
+        if (typeof ideHandler !== 'function') {
+          sendJson(res, 503, { ok: false, error: 'IDE 桥接尚未就绪' })
+          return
+        }
+        try {
+          const body = req.method === 'POST' ? await readJsonBody(req) : null
+          const out = await ideHandler({
+            method: req.method,
+            pathname,
+            query: Object.fromEntries(parsedUrl.searchParams.entries()),
+            body,
+            sseClientCount: sseClients.size,
+          })
+          sendJson(res, out?.statusCode || 200, out?.data !== undefined ? out.data : out)
+        } catch (err) {
+          sendJson(res, err.statusCode || 500, {
+            ok: false,
+            error: err.message || 'IDE 桥接请求失败',
+          })
+        }
+        return
+      }
+
       if (req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: true, service: 'xunlian-companion', port, count: history.length }))
+        sendJson(res, 200, {
+          ok: true,
+          service: 'xunlian-companion',
+          port,
+          count: history.length,
+          ideClients: sseClients.size,
+        })
         return
       }
       if (req.method !== 'POST') {
@@ -80,21 +195,13 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
         return
       }
 
-      let rawBody = ''
-      req.on('data', (chunk) => {
-        if (rawBody.length < 512 * 1024) rawBody += chunk.toString('utf8')
-      })
-      req.on('end', () => {
-        try {
-          const parsed = JSON.parse(rawBody || '{}')
-          const captured = recordProblem(parsed)
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: true, code: captured.code, tests: captured.tests.length }))
-        } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-          res.end(JSON.stringify({ ok: false, error: err.message }))
-        }
-      })
+      try {
+        const parsed = await readJsonBody(req, 512 * 1024)
+        const captured = recordProblem(parsed)
+        sendJson(res, 200, { ok: true, code: captured.code, tests: captured.tests.length })
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message })
+      }
     })
 
     server.on('error', (err) => {
@@ -109,6 +216,14 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
   }
 
   function stop() {
+    for (const res of Array.from(sseClients)) {
+      try {
+        res.end()
+      } catch {
+        // ignore
+      }
+    }
+    sseClients.clear()
     if (!server) return
     try {
       server.close()
@@ -144,6 +259,7 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
       port,
       listening,
       error: errorMessage,
+      ideClients: sseClients.size,
       recent: history.slice(0, 8),
     }
   }
@@ -154,6 +270,8 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem } = {}) {
     getStatus,
     simulateDemoCapture,
     extractProblemCode,
+    broadcastIdeEvent,
+    getIdeClientCount: () => sseClients.size,
   }
 }
 

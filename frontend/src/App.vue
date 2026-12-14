@@ -1062,7 +1062,8 @@ onMounted(async () => {
       desktopCleanups.push(
         desk.onNavigateAction((action) => {
           if (action.problem) runnerProblem.value = action.problem
-          if (action.type === 'drawer' && action.drawer) openDrawer(action.drawer)
+          if (action.type === 'refresh-state') void load()
+          else if (action.type === 'drawer' && action.drawer) openDrawer(action.drawer)
           else if (action.type === 'view' && action.view) switchView(action.view)
         }),
       )

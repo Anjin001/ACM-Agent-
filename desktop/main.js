@@ -18,6 +18,13 @@ const http = require('http')
 const { spawn } = require('child_process')
 const { detectToolchains, runSamples, runStressTest } = require('./local-runner')
 const { createCompanionServer } = require('./companion-server')
+const {
+  DEFAULT_WORKSPACE_ROOT,
+  prepareProblemWorkspace,
+  parseMetaForFile,
+} = require('./ide-workspace')
+const { createOjSubmitter } = require('./oj-submitter')
+const { createTemplateStore } = require('./template-store')
 
 const PORT = Number(process.env.XUNLIAN_PORT || 18080)
 const BASE_URL = `http://127.0.0.1:${PORT}`
@@ -25,6 +32,9 @@ const ROOT_DIR = path.resolve(__dirname, '..')
 const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach-0.1.0.jar')
 const ICON_PATH = path.join(__dirname, 'assets', 'icon.png')
 const TRAY_PATH = path.join(__dirname, 'assets', 'tray.png')
+const templateStore = createTemplateStore({
+  filePath: path.join(ROOT_DIR, 'data', 'cpp-templates.json'),
+})
 
 let mainWin = null
 let petWin = null
@@ -40,6 +50,484 @@ let latestClipboardProblem = null
 let activeWatcher = null
 let watchedPath = ''
 let watchDebounce = null
+let ideWorkspaceWatcher = null
+let ideWorkspaceDebounce = null
+let ideWorkspaceRoot = DEFAULT_WORKSPACE_ROOT
+let activeIdeContext = null
+let lastSubmitOutcome = null
+const pendingSaveResolvers = new Map()
+
+async function backendApi(apiPath, method = 'GET', body = undefined) {
+  const url = `${BASE_URL}/api${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`
+  const opts = {
+    method: method || 'GET',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  }
+  if (body !== undefined && method !== 'GET') {
+    opts.body = JSON.stringify(body)
+  }
+  const resp = await session.defaultSession.fetch(url, opts)
+  const text = await resp.text()
+  const data = text ? JSON.parse(text) : null
+  if (!resp.ok) {
+    const err = new Error((data && data.message) || `HTTP ${resp.status}`)
+    err.statusCode = resp.status
+    throw err
+  }
+  return data
+}
+
+function sanitizeIdeContext(ctx) {
+  if (!ctx) return null
+  return {
+    problemId: ctx.problemId || '',
+    taskId: ctx.taskId || '',
+    platform: ctx.platform || 'CF',
+    code: ctx.code || '',
+    title: ctx.title || '',
+    url: ctx.url || '',
+    filePath: ctx.filePath || '',
+    fileName: ctx.fileName || (ctx.filePath ? path.basename(ctx.filePath) : 'main.cpp'),
+    timeLimitMs: ctx.timeLimitMs || 2000,
+    memoryLimitMb: ctx.memoryLimitMb || 256,
+    sampleCount: Array.isArray(ctx.samples) ? ctx.samples.length : 0,
+    dirty: !!ctx.dirty,
+    editor: ctx.editor || 'workspace',
+    updatedAt: ctx.updatedAt || new Date().toISOString(),
+    lastCheck: ctx.lastCheck || null,
+  }
+}
+
+function broadcastIdeContext() {
+  const safe = sanitizeIdeContext(activeIdeContext)
+  if (petWin && !petWin.isDestroyed()) {
+    petWin.webContents.send('pet:ide-context', safe)
+  }
+  companion.broadcastIdeEvent('active-context', safe || {})
+}
+
+async function hydrateIdeContext(incoming) {
+  if (!incoming) return null
+  const filePath = incoming.filePath || activeIdeContext?.filePath || ''
+  const parsed = filePath ? parseMetaForFile(filePath, incoming.content || null) : null
+  const merged = {
+    problemId: incoming.problemId || parsed?.problemId || activeIdeContext?.problemId || '',
+    taskId: incoming.taskId || parsed?.taskId || activeIdeContext?.taskId || '',
+    platform: (incoming.platform || parsed?.platform || 'CF').toUpperCase(),
+    code: (incoming.code || parsed?.code || '').toUpperCase(),
+    title: incoming.title || parsed?.title || incoming.code || '',
+    url: incoming.url || parsed?.url || '',
+    filePath,
+    fileName: incoming.fileName || parsed?.fileName || (filePath ? path.basename(filePath) : 'main.cpp'),
+    timeLimitMs: Number(incoming.timeLimitMs) || parsed?.timeLimitMs || 2000,
+    memoryLimitMb: Number(incoming.memoryLimitMb) || parsed?.memoryLimitMb || 256,
+    samples: Array.isArray(incoming.samples) && incoming.samples.length
+      ? incoming.samples
+      : (parsed?.samples || []),
+    dirty: !!incoming.dirty,
+    contentSnapshot: typeof incoming.content === 'string' ? incoming.content : null,
+    editor: incoming.editor || 'vscode',
+    updatedAt: new Date().toISOString(),
+    lastCheck:
+      activeIdeContext && activeIdeContext.problemId === (incoming.problemId || parsed?.problemId)
+        ? activeIdeContext.lastCheck
+        : null,
+  }
+  if (!merged.problemId && !merged.code) return null
+
+  // If samples/metadata missing, try enriching once from backend statement API
+  if ((!merged.samples.length || !merged.url) && (merged.problemId || merged.code)) {
+    try {
+      const key = merged.problemId || merged.code
+      const data = await backendApi(`/ide/problems/${encodeURIComponent(key)}/statement`, 'GET')
+      if (data?.problem) {
+        merged.problemId = data.problem.id || merged.problemId
+        merged.platform = (data.problem.platform || merged.platform).toUpperCase()
+        merged.code = (data.problem.code || merged.code).toUpperCase()
+        merged.title = data.problem.title || merged.title
+        merged.url = data.problem.url || merged.url
+      }
+      if (data?.statement) {
+        merged.timeLimitMs = Number(data.statement.timeLimitMs) || merged.timeLimitMs
+        merged.memoryLimitMb = Number(data.statement.memoryLimitMb) || merged.memoryLimitMb
+        if (Array.isArray(data.statement.samples) && data.statement.samples.length) {
+          merged.samples = data.statement.samples.map((s) => ({
+            input: String(s.input ?? ''),
+            expected: String(s.output ?? s.expected ?? ''),
+          }))
+        }
+      }
+    } catch {
+      // keep local metadata
+    }
+  }
+
+  activeIdeContext = merged
+  broadcastIdeContext()
+  return activeIdeContext
+}
+
+async function openProblemWorkspace({ problemId, taskId = '', launchVsCode = false, rootDir = '', overwrite = false, templateId = '' }) {
+  const data = await backendApi(`/ide/problems/${encodeURIComponent(problemId)}/statement`, 'GET')
+  const problem = data.problem
+  const statement = data.statement
+  const targetRoot = rootDir || ideWorkspaceRoot
+  const rendered = templateStore.renderStarterCode({ problem, taskId, templateId })
+  const prep = prepareProblemWorkspace({
+    problem,
+    statement,
+    taskId,
+    rootDir: targetRoot,
+    overwrite: !!overwrite,
+    starterCode: rendered.code,
+  })
+  await hydrateIdeContext({
+    problemId: problem.id,
+    taskId,
+    platform: problem.platform,
+    code: problem.code,
+    title: problem.title,
+    url: problem.url,
+    filePath: prep.codePath,
+    fileName: path.basename(prep.codePath),
+    timeLimitMs: prep.meta.timeLimitMs,
+    memoryLimitMb: prep.meta.memoryLimitMb,
+    samples: prep.meta.samples,
+    dirty: false,
+    editor: launchVsCode ? 'vscode' : 'workspace',
+  })
+
+  if (launchVsCode) {
+    try {
+      const child = spawn(process.platform === 'win32' ? 'code.cmd' : 'code', ['-r', prep.workspaceRoot, prep.codePath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      child.on('error', () => {
+        shell.openPath(prep.codePath)
+      })
+      child.unref()
+    } catch {
+      shell.openPath(prep.codePath)
+    }
+  }
+
+  return {
+    ok: true,
+    problem,
+    statement,
+    taskId,
+    ...prep,
+  }
+}
+
+function requestIdeSave(filePath) {
+  if (!filePath || companion.getIdeClientCount() === 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const requestId = `save-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const timer = setTimeout(() => {
+      pendingSaveResolvers.delete(requestId)
+      resolve(null)
+    }, 1100)
+    pendingSaveResolvers.set(requestId, (payload) => {
+      clearTimeout(timer)
+      pendingSaveResolvers.delete(requestId)
+      resolve(payload)
+    })
+    companion.broadcastIdeEvent('request-save', { requestId, filePath })
+  })
+}
+
+async function runPetSubmitCheck(options = {}) {
+  let ctx = activeIdeContext
+  if (!ctx && options?.problemId) {
+    await openProblemWorkspace({ problemId: options.problemId, taskId: options.taskId || '' })
+    ctx = activeIdeContext
+  }
+  if (!ctx) {
+    return {
+      ok: false,
+      stage: 'no-context',
+      message: '毛怪还没锁定你在写的题目！先在 VS Code 侧边栏点开一道训练题，或在本地工作区保存 .cpp 文件吧～',
+    }
+  }
+
+  // Ask connected VS Code extension to flush unsaved buffer before compiling
+  let latestCode = ''
+  if (ctx.filePath && (ctx.dirty || companion.getIdeClientCount() > 0)) {
+    const ack = await requestIdeSave(ctx.filePath)
+    if (ack && typeof ack.content === 'string') {
+      latestCode = ack.content
+      ctx.dirty = false
+      ctx.contentSnapshot = ack.content
+    }
+  }
+  if (!latestCode && ctx.filePath && fs.existsSync(ctx.filePath)) {
+    try {
+      latestCode = fs.readFileSync(ctx.filePath, 'utf8')
+    } catch {
+      // fallback to snapshot
+    }
+  }
+  if (!latestCode && typeof ctx.contentSnapshot === 'string') {
+    latestCode = ctx.contentSnapshot
+  }
+  if (!latestCode || !latestCode.trim()) {
+    return {
+      ok: false,
+      stage: 'empty-code',
+      message: '代码文件是空的，先敲几行 C++ 再点毛怪提交呀！',
+      context: sanitizeIdeContext(ctx),
+    }
+  }
+
+  // Ensure samples are populated
+  if (!ctx.samples || !ctx.samples.length) {
+    await hydrateIdeContext({ ...ctx, content: latestCode })
+    ctx = activeIdeContext
+  }
+
+  companion.broadcastIdeEvent('submit-progress', {
+    stage: 'checking',
+    problemId: ctx.problemId,
+    code: ctx.code,
+    platform: ctx.platform,
+    text: `毛怪正在为 ${ctx.platform} ${ctx.code} 编译并跑本地样例 + 防罚时代码检查…`,
+  })
+
+  // 1. Local C++ sample check
+  let sampleResult = {
+    ok: true,
+    stage: 'skipped',
+    allPassed: true,
+    passedCount: 0,
+    totalCount: 0,
+    compileMs: 0,
+    message: '暂无公开样例，已跳过样例对拍',
+    results: [],
+  }
+  if (ctx.samples && ctx.samples.length > 0) {
+    sampleResult = await runSamples({
+      language: 'cpp',
+      code: latestCode,
+      tests: ctx.samples,
+      timeLimitMs: ctx.timeLimitMs || 2000,
+    })
+  }
+
+  // 2. Static/AI anti-penalty review via backend
+  let reviewResult = null
+  try {
+    reviewResult = await backendApi('/code/review', 'POST', {
+      taskId: ctx.taskId || null,
+      problemId: ctx.problemId || null,
+      files: [{ name: ctx.fileName || 'main.cpp', content: latestCode }],
+    })
+  } catch {
+    reviewResult = null
+  }
+
+  const findings = Array.isArray(reviewResult?.findings) ? reviewResult.findings : []
+  const highFindings = findings.filter((f) => f.severity === 'high')
+  const firstFail = Array.isArray(sampleResult.results)
+    ? sampleResult.results.find((r) => r.verdict !== 'AC' && r.verdict !== 'DONE')
+    : null
+
+  const passedLocal = !!(sampleResult.ok && sampleResult.allPassed)
+  const localVerdict = !sampleResult.ok
+    ? (sampleResult.stage === 'compile' ? 'CE' : 'ERR')
+    : (sampleResult.allPassed ? (sampleResult.totalCount > 0 ? 'AC' : 'READY') : (firstFail?.verdict || 'WA'))
+
+  const summaryPayload = {
+    ok: true,
+    passedLocal,
+    localVerdict,
+    compileMs: sampleResult.compileMs || 0,
+    compilerError: sampleResult.compilerError || '',
+    sampleMessage: sampleResult.message || '',
+    passedCount: sampleResult.passedCount || 0,
+    totalCount: sampleResult.totalCount || 0,
+    firstFail: firstFail
+      ? {
+          index: firstFail.index,
+          verdict: firstFail.verdict,
+          expected: String(firstFail.expected || '').slice(0, 140),
+          actual: String(firstFail.actual || '').slice(0, 140),
+          elapsedMs: firstFail.elapsedMs,
+        }
+      : null,
+    findingsCount: findings.length,
+    highFindingsCount: highFindings.length,
+    topFindings: findings.slice(0, 3).map((f) => ({
+      line: f.line,
+      severity: f.severity,
+      kind: f.kind,
+      message: f.message,
+      suggestion: f.suggestion,
+    })),
+    reviewSummary: reviewResult?.summary || '',
+    context: sanitizeIdeContext(ctx),
+    codeLength: latestCode.length,
+    checkedAt: new Date().toISOString(),
+  }
+
+  ctx.lastCheck = summaryPayload
+  ctx.latestVerifiedCode = latestCode
+  lastSubmitOutcome = summaryPayload
+  broadcastIdeContext()
+  companion.broadcastIdeEvent('submit-progress', {
+    stage: passedLocal ? 'local-passed' : 'local-failed',
+    problemId: ctx.problemId,
+    code: ctx.code,
+    platform: ctx.platform,
+    localVerdict,
+    compileMs: summaryPayload.compileMs,
+    compilerError: summaryPayload.compilerError ? summaryPayload.compilerError.slice(0, 260) : '',
+    passedCount: summaryPayload.passedCount,
+    totalCount: summaryPayload.totalCount,
+    firstFail: summaryPayload.firstFail,
+    findingsCount: summaryPayload.findingsCount,
+    topFindings: summaryPayload.topFindings,
+  })
+
+  if (passedLocal && options?.autoSubmitOj !== false) {
+    summaryPayload.autoOjLaunched = true
+    void launchOjSubmitFromPet({ silent: true })
+  }
+
+  return summaryPayload
+}
+
+async function launchOjSubmitFromPet({ silent = true } = {}) {
+  const ctx = activeIdeContext
+  if (!ctx) {
+    return { ok: false, error: '当前没有锁定的题目' }
+  }
+  let code = ctx.latestVerifiedCode || ''
+  if (ctx.filePath && fs.existsSync(ctx.filePath)) {
+    try {
+      code = fs.readFileSync(ctx.filePath, 'utf8')
+    } catch {
+      // fallback
+    }
+  }
+  if (!code) {
+    return { ok: false, error: '读取代码失败，请先保存文件' }
+  }
+  let handle = ''
+  try {
+    const tasksData = await backendApi('/ide/tasks', 'GET')
+    handle = tasksData?.handle || ''
+  } catch {
+    // ignore
+  }
+  return ojSubmitter.openSubmit({
+    problem: {
+      id: ctx.problemId,
+      platform: ctx.platform,
+      code: ctx.code,
+      title: ctx.title,
+      url: ctx.url,
+    },
+    code,
+    handle,
+    taskId: ctx.taskId || '',
+    silent,
+  })
+}
+
+async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', ojVerdict = '', ojSubmissionUrl = '', note = '' } = {}) {
+  const ctx = activeIdeContext
+  if (!ctx) return { ok: false, error: '当前没有锁定的题目' }
+  const check = ctx.lastCheck || {}
+  const res = await backendApi('/ide/submit-record', 'POST', {
+    taskId: ctx.taskId || '',
+    problemId: ctx.problemId || ctx.code,
+    mode: ojVerdict ? 'local+oj' : 'local',
+    localVerdict: check.localVerdict || 'AC',
+    passedSamples: check.passedCount || 0,
+    totalSamples: check.totalCount || 0,
+    findingsCount: check.findingsCount || 0,
+    reviewSummary: check.reviewSummary || '',
+    ojPlatform,
+    ojVerdict,
+    ojSubmissionUrl,
+    minutes: null,
+    markCompleted: !!markCompleted,
+    note: note || '',
+  })
+  companion.broadcastIdeEvent('tasks-updated', {
+    problemId: ctx.problemId,
+    taskId: ctx.taskId,
+    taskUpdated: !!res.taskUpdated,
+    ojVerdict,
+  })
+  if (mainWin && !mainWin.isDestroyed()) {
+    mainWin.webContents.send('desktop:navigate-action', { type: 'refresh-state' })
+  }
+  return res
+}
+
+function startIdeWorkspaceWatcher() {
+  if (ideWorkspaceWatcher) {
+    try {
+      ideWorkspaceWatcher.close()
+    } catch {
+      // ignore
+    }
+    ideWorkspaceWatcher = null
+  }
+  try {
+    fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+    ideWorkspaceWatcher = fs.watch(ideWorkspaceRoot, { recursive: true }, (_eventType, filename) => {
+      if (!filename || !/\.(cpp|cc|cxx)$/i.test(filename)) return
+      const fullPath = path.join(ideWorkspaceRoot, filename)
+      clearTimeout(ideWorkspaceDebounce)
+      ideWorkspaceDebounce = setTimeout(() => {
+        if (!fs.existsSync(fullPath)) return
+        // If VS Code plugin is actively managing this same file, let plugin updates win; still refresh disk content
+        void hydrateIdeContext({
+          filePath: fullPath,
+          dirty: false,
+          editor: companion.getIdeClientCount() > 0 ? 'vscode' : 'workspace',
+        })
+      }, 260)
+    })
+  } catch {
+    // ignore watch error on platforms lacking recursive watch
+  }
+}
+
+const ojSubmitter = createOjSubmitter({
+  iconPath: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+  backendApi,
+  onStatus(status) {
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.showInactive()
+      petWin.webContents.send('pet:oj-status', status)
+    }
+    companion.broadcastIdeEvent('oj-status', status)
+  },
+  async onVerdict(verdict) {
+    try {
+      await recordSubmitToBackend({
+        markCompleted: !!verdict.accepted,
+        ojPlatform: verdict.platform,
+        ojVerdict: verdict.verdict,
+        ojSubmissionUrl: verdict.submissionUrl || '',
+      })
+    } catch {
+      // ignore record error, still notify pet
+    }
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.showInactive()
+      petWin.webContents.send('pet:oj-verdict', verdict)
+    }
+    companion.broadcastIdeEvent('oj-verdict', verdict)
+  },
+})
 
 const companion = createCompanionServer({
   onProblem(problem) {
@@ -53,6 +541,121 @@ const companion = createCompanionServer({
         problem,
       })
     }
+  },
+  async ideHandler({ method, pathname, body, sseClientCount }) {
+    if (pathname === '/ide/health' && method === 'GET') {
+      return {
+        ok: true,
+        service: 'xunlian-ide-bridge',
+        workspaceRoot: ideWorkspaceRoot,
+        ideClients: sseClientCount,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+        lastSubmitOutcome,
+      }
+    }
+    if (pathname === '/ide/tasks' && method === 'GET') {
+      const data = await backendApi('/ide/tasks', 'GET')
+      return {
+        ...data,
+        workspaceRoot: ideWorkspaceRoot,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+      }
+    }
+    const stmtMatch = pathname.match(/^\/ide\/problem\/([^/]+)\/statement$/)
+    if (stmtMatch && method === 'GET') {
+      const key = decodeURIComponent(stmtMatch[1])
+      return await backendApi(`/ide/problems/${encodeURIComponent(key)}/statement`, 'GET')
+    }
+    if (pathname === '/ide/open' && method === 'POST') {
+      if (!body?.problemId) {
+        const err = new Error('缺少 problemId')
+        err.statusCode = 400
+        throw err
+      }
+      if (body.workspaceRoot && typeof body.workspaceRoot === 'string') {
+        ideWorkspaceRoot = body.workspaceRoot
+        startIdeWorkspaceWatcher()
+      }
+      return await openProblemWorkspace({
+        problemId: body.problemId,
+        taskId: body.taskId || '',
+        launchVsCode: false,
+        rootDir: body.workspaceRoot || ideWorkspaceRoot,
+        overwrite: !!body.overwrite,
+        templateId: body.templateId || '',
+      })
+    }
+    if (pathname === '/ide/templates' && method === 'GET') {
+      return { ok: true, ...templateStore.list() }
+    }
+    if (pathname === '/ide/templates' && method === 'POST') {
+      const res = templateStore.saveTemplate(body || {})
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    const delTplMatch = pathname.match(/^\/ide\/templates\/([^/]+)$/)
+    if (delTplMatch && method === 'DELETE') {
+      const id = decodeURIComponent(delTplMatch[1])
+      const res = templateStore.deleteTemplate(id)
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/default-starter' && method === 'POST') {
+      const res = templateStore.setDefaultStarter(body || {})
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/reset' && method === 'POST') {
+      const res = templateStore.resetOfficialTemplate(body?.id || '')
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/render-starter' && method === 'POST') {
+      const problem = body?.problem || (activeIdeContext ? {
+        id: activeIdeContext.problemId,
+        platform: activeIdeContext.platform,
+        code: activeIdeContext.code,
+        title: activeIdeContext.title,
+        url: activeIdeContext.url,
+      } : { id: 'CF-474-B', platform: 'CF', code: '474B', title: 'Worms', url: 'https://codeforces.com/problemset/problem/474/B' })
+      const rendered = templateStore.renderStarterCode({
+        problem,
+        taskId: body?.taskId || activeIdeContext?.taskId || '',
+        templateId: body?.templateId || '',
+      })
+      return { ok: true, ...rendered }
+    }
+    if (pathname === '/ide/active' && method === 'POST') {
+      if (body?.clear) {
+        activeIdeContext = null
+        broadcastIdeContext()
+        return { ok: true, activeContext: null }
+      }
+      const hydrated = await hydrateIdeContext({ ...body, editor: body?.editor || 'vscode' })
+      return { ok: true, activeContext: sanitizeIdeContext(hydrated) }
+    }
+    if (pathname === '/ide/active' && method === 'GET') {
+      return {
+        ok: true,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+        lastSubmitOutcome,
+      }
+    }
+    if (pathname === '/ide/save-ack' && method === 'POST') {
+      const resolver = pendingSaveResolvers.get(body?.requestId)
+      if (resolver) resolver(body)
+      return { ok: true }
+    }
+    if (pathname === '/ide/workspace-root' && method === 'POST') {
+      if (body?.rootDir && typeof body.rootDir === 'string') {
+        ideWorkspaceRoot = body.rootDir
+        startIdeWorkspaceWatcher()
+      }
+      return { ok: true, workspaceRoot: ideWorkspaceRoot }
+    }
+    const err = new Error(`未知 IDE 桥接路径: ${pathname}`)
+    err.statusCode = 404
+    throw err
   },
 })
 
@@ -282,8 +885,8 @@ function toggleSpotlightWindow(forceShow) {
 
 function defaultPetBounds() {
   const work = screen.getPrimaryDisplay().workArea
-  const width = 344
-  const height = 456
+  const width = 376
+  const height = 548
   return {
     width,
     height,
@@ -426,6 +1029,16 @@ function createTray() {
       { label: '打开循练主窗口', click: () => showMainWindow() },
       { label: `全局指令岛 (${spotlightShortcut})`, click: () => toggleSpotlightWindow(true) },
       { label: '打开本地 g++ 对拍台', click: () => dispatchMainAction({ type: 'drawer', drawer: 'runner' }) },
+      { type: 'separator' },
+      { label: '预先登录 Codeforces (保持助交登录态)', click: () => ojSubmitter.openLoginPage('CF') },
+      { label: '预先登录洛谷 (保持助交登录态)', click: () => ojSubmitter.openLoginPage('LG') },
+      {
+        label: '打开本地 IDE 训练工作区文件夹',
+        click: () => {
+          fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+          shell.openPath(ideWorkspaceRoot)
+        },
+      },
       { type: 'separator' },
       { label: '显示 / 隐藏毛怪桌宠', click: () => togglePetWindow() },
       { label: '毛怪回到桌面右下角', click: () => resetPetPosition() },
@@ -635,27 +1248,55 @@ ipcMain.on('pet:open-external', (_event, url) => {
 })
 
 ipcMain.handle('pet:api', async (_event, { path: apiPath, method, body }) => {
-  const url = `${BASE_URL}/api${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`
-  const opts = {
-    method: method || 'GET',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-  }
-  if (body !== undefined && method !== 'GET') {
-    opts.body = JSON.stringify(body)
-  }
-  const resp = await session.defaultSession.fetch(url, opts)
-  const text = await resp.text()
-  const data = text ? JSON.parse(text) : null
-  if (!resp.ok) {
-    throw new Error((data && data.message) || `HTTP ${resp.status}`)
-  }
-  return data
+  return await backendApi(apiPath, method || 'GET', body)
+})
+
+ipcMain.handle('pet:ide-context', () => sanitizeIdeContext(activeIdeContext))
+
+ipcMain.handle('pet:open-in-ide', async (_event, payload) => {
+  if (!payload?.problemId) return { ok: false, error: '缺少 problemId' }
+  return await openProblemWorkspace({
+    problemId: payload.problemId,
+    taskId: payload.taskId || '',
+    launchVsCode: payload.launchVsCode !== false,
+  })
+})
+
+ipcMain.handle('pet:submit-check', async (_event, payload) => {
+  return await runPetSubmitCheck(payload || {})
+})
+
+ipcMain.handle('pet:launch-oj', async (_event, opts) => {
+  return await launchOjSubmitFromPet(opts || {})
+})
+
+ipcMain.handle('pet:show-oj-window', () => {
+  return ojSubmitter.showWindow()
+})
+
+ipcMain.handle('pet:record-complete', async (_event, payload) => {
+  return await recordSubmitToBackend({
+    markCompleted: payload?.markCompleted !== false,
+    ojPlatform: payload?.ojPlatform || '',
+    ojVerdict: payload?.ojVerdict || '',
+    ojSubmissionUrl: payload?.ojSubmissionUrl || '',
+    note: payload?.note || '',
+  })
+})
+
+ipcMain.handle('pet:oj-login', (_event, platform) => {
+  return ojSubmitter.openLoginPage(platform || 'CF')
+})
+
+ipcMain.on('pet:open-workspace-dir', () => {
+  fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+  shell.openPath(ideWorkspaceRoot)
 })
 
 app.whenReady().then(async () => {
   await ensureBackend()
   companion.start()
+  startIdeWorkspaceWatcher()
   registerHotkeys()
   startClipboardWatcher()
   createTray()
@@ -668,6 +1309,15 @@ app.on('will-quit', () => {
   globalShortcut.unregisterAll()
   clearInterval(clipboardTimer)
   stopFileWatcher()
+  if (ideWorkspaceWatcher) {
+    try {
+      ideWorkspaceWatcher.close()
+    } catch {
+      // ignore
+    }
+    ideWorkspaceWatcher = null
+  }
+  ojSubmitter.close()
   companion.stop()
 })
 
