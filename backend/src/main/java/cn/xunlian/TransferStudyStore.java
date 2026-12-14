@@ -16,6 +16,8 @@ class TransferStudyStore {
     static final class Study {
         public LinkedHashMap<String, TransferStudyController.Entry> entries = new LinkedHashMap<>();
         public TransferStudyController.Retest retest;
+        public java.util.Set<TransferStudyController.Target> seen = new java.util.HashSet<>();
+        public java.util.List<TransferStudyController.Retest> finished = new java.util.ArrayList<>();
     }
     record Read(long revision, Study study) {}
 

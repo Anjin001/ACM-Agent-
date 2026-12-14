@@ -2891,3 +2891,7 @@ form label:first-child {
 .evidence-panel .coach-result { display: grid; gap: 9px; }
 .evidence-choice { display: flex; align-items: flex-start; gap: 8px; }
 .retest-panel { max-width: 760px; }
+
+.evidence-io { grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); align-items: start; }
+.evidence-io label { display: grid; gap: 6px; }
+.evidence-io textarea { width: 100%; min-width: 0; font-family: ui-monospace, Consolas, monospace; }

@@ -1281,7 +1281,7 @@ onUnmounted(() => {
           @saved="refreshPracticeState"
           @retest="navigate('retest')"
         />
-        <TransferRetest v-if="page === 'retest'" :key="state.username" :demo="!!state.demo" @plan="navigate('plan')" @login="modal = 'auth'" @lab="openCounterexampleLab" @practice="enterPractice" />
+        <TransferRetest v-if="page === 'retest'" :key="state.username" :demo="!!state.demo" :username="state.username" @plan="navigate('plan')" @login="modal = 'auth'" @lab="openCounterexampleLab" @practice="enterPractice" />
         <TopicsPage
           v-if="page === 'topics'"
           :state="state"

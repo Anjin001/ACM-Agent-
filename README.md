@@ -235,4 +235,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start.ps1
 
 ## 反例实验与跨题复测
 
-在个人账号下进入「跨题复测 → 打开反例实验题」，展开陪练页的「反例实验室」。输入你自己的运行输出，系统用固定的参考规则找差异；你确认错因后，才会进入记忆或安排手算复测。详见 [十轮迭代与验收记录](docs/evidence-iteration.md)。
+在个人账号下进入「跨题复测 → 打开反例实验题」，展开陪练页的「反例实验室」。输入你自己的运行输出，系统用固定的参考规则找差异；你确认错因后，才会进入记忆或安排手算复测。详见 [快速上手](docs/evidence-quickstart.md) 和 [十轮迭代与验收记录](docs/evidence-iteration.md)。

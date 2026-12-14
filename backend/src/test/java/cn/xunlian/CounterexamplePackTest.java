@@ -79,6 +79,22 @@ class CounterexamplePackTest {
                 .isEqualTo("inconclusive");
     }
 
+    @Test void batchedInputCanBeRunOnceAndPreservesAllNamedDistinctions() {
+        var probes = ordered(VERSION, null);
+        assertThat(batchInput(probes)).isEqualTo("5\n2 4 4 5 9\n6\n1\n6\n2\n4\n5\n9\n");
+        assertThat(parseOutput("+0\r\n4 0\t1 3 4\n",6)).containsExactly(0,4,0,1,3,4);
+        var result = check(probes, parseOutput("0 4 0 1 3 4",6));
+        assertThat(result.candidate()).isEqualTo(Cause.STRICT_LIMIT);
+        assertThat(result.expected()).containsExactly(0,4,1,3,4,5);
+        assertThat(result.contrastNumbers()).hasSize(2);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> parseOutput("0 4 WA 1 3 4",6));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> parseOutput("0 4 0 1 3",6));
+        assertThat(check(probes, parseOutput("0 4 -1 1 3 4",6)).status()).isEqualTo("unattributed");
+        var p = TransferStudyController.prompt(TransferStudyController.Target.WATER);
+        assertThat(TransferStudyController.bestHeight(p,false)).isEqualTo(4);
+        assertThat(TransferStudyController.bestHeight(p,true)).isEqualTo(3);
+    }
+
     @Test void aFinishedCompetitorStillMakesAnOldOverlapAmbiguous() {
         var w = new Workspace();
         var a = new PracticeController.Practice();
