@@ -1,0 +1,35 @@
+// Reviewed, local demo only. The candidate is deliberately wrong at equality.
+export const drinkDemo = {
+  generator: [
+    '#include <bits/stdc++.h>',
+    'using namespace std;',
+    'int main(){',
+    '  unsigned seed; int n; if(!(cin>>seed>>n)) return 1;',
+    '  mt19937 rng(seed); int q=min(2000,max(1,n));',
+    '  cout<<n<<"\\n"; vector<int> a(n);',
+    '  for(int i=0;i<n;i++){ a[i]=1+rng()%9900; cout<<a[i]<<(i+1==n?"\\n":" "); }',
+    '  cout<<q<<"\\n";',
+    '  for(int i=0;i<q;i++) cout<<(i%3==0?a[rng()%n]:1+(int)(rng()%10000))<<"\\n";',
+    '}',
+  ].join('\n'),
+  reference: [
+    '#include <bits/stdc++.h>',
+    'using namespace std;',
+    'int main(){',
+    '  ios::sync_with_stdio(false); cin.tie(nullptr);',
+    '  int n,q,b; if(!(cin>>n)) return 1; vector<int>a(n);',
+    '  for(int&v:a) cin>>v; cin>>q;',
+    '  while(q-- && cin>>b){int ans=0; for(int v:a) ans+=v<=b; cout<<ans<<"\\n";}',
+    '}',
+  ].join('\n'),
+  candidate: [
+    '#include <bits/stdc++.h>',
+    'using namespace std;',
+    'int main(){',
+    '  ios::sync_with_stdio(false); cin.tie(nullptr);',
+    '  int n,q,b; if(!(cin>>n)) return 1; vector<int>a(n);',
+    '  for(int&v:a) cin>>v; sort(a.begin(),a.end()); cin>>q;',
+    '  while(q-- && cin>>b) cout<<lower_bound(a.begin(),a.end(),b)-a.begin()<<"\\n";',
+    '}',
+  ].join('\n'),
+}

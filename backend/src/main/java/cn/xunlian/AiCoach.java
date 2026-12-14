@@ -247,6 +247,8 @@ public class AiCoach {
                 "confirmedCause", feedback.confirmedCause);
     }
 
+    boolean hasWorkspaceModel(Account account) { return credentials(account) != null; }
+
     JsonNode workspaceReply(Account account, String system, Object context) {
         try {
             LocalAiSettings.Credentials config = credentials(account);
