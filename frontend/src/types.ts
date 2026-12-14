@@ -79,6 +79,7 @@ export interface PlanTemplate {
   plan: Plan
   taskCount: number
   mine: boolean
+  problemTitles?: Record<string, string>
 }
 /** 演示空间点击保存/采用后暂存的意图，登录后继续执行。 */
 export type TemplateIntent =
@@ -294,6 +295,41 @@ export interface UtilitySummary {
   receipt: string
 }
 
+export interface RatingBucket {
+  rating: number
+  accepted: number
+  attempted: number
+}
+
+export interface DifficultyCell {
+  band: string
+  minRating: number
+  solved: number
+  attempted: number
+}
+
+export interface AreaDifficultyRow {
+  area: string
+  cells: DifficultyCell[]
+  totalSolved: number
+}
+
+export interface ActivityDay {
+  date: string
+  cfSubmissions: number
+  cfAccepted: number
+  reviews: number
+}
+
+export interface UpsolvingItem {
+  problem: Problem | null
+  problemId: string
+  attempts: number
+  lastVerdict: string
+  lastSubmittedAt: number
+  inPlan: boolean
+}
+
 export interface ProfileModel {
   abilityAreas: AbilityArea[]
   skillGroups: { name: string; skills: { name: string; recent: number; recentIndependent: number; previous: number; previousIndependent: number; accepted: number; source: string }[] }[]
@@ -312,6 +348,11 @@ export interface ProfileModel {
   engine: string
   basis: string[]
   utility?: UtilitySummary | null
+  cfRatingBuckets?: RatingBucket[]
+  activityHeatmap?: ActivityDay[]
+  areaDifficultyMatrix?: AreaDifficultyRow[]
+  currentStreak?: number
+  activeDays90?: number
 }
 
 export interface ReviewedFile {

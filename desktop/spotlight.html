@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>循练 · 全局指令岛</title>
+    <link rel="stylesheet" href="./spotlight.css" />
+  </head>
+  <body>
+    <main class="spot-shell" role="dialog" aria-label="循练全局指令岛">
+      <header class="spot-input-row">
+        <span class="spot-bolt" aria-hidden="true">⚡</span>
+        <input
+          id="spot-input"
+          type="text"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="输入题号搜题、直接问毛怪思路（如 1324D TLE），或执行快捷指令…"
+        />
+        <span id="spot-hotkey" class="spot-kbd mono">Alt+Space</span>
+      </header>
+
+      <!-- Clipboard OJ Banner (Shown automatically when user copied a CF/Luogu URL) -->
+      <div id="clip-banner" class="clip-banner hidden">
+        <div class="clip-info">
+          <span class="clip-badge">剪贴板题链</span>
+          <strong id="clip-code" class="mono"></strong>
+          <span id="clip-url" class="clip-url"></span>
+        </div>
+        <div class="clip-actions">
+          <button type="button" id="clip-ask" class="mini-btn primary">问思路</button>
+          <button type="button" id="clip-runner" class="mini-btn">拉入对拍</button>
+        </div>
+      </div>
+
+      <!-- MaoGuai Inline Hint Reply Card -->
+      <section id="hint-box" class="hint-box hidden">
+        <div class="hint-head">
+          <span>🎈 毛怪不剧透思路</span>
+          <button type="button" id="hint-clear" class="mini-ghost">清除</button>
+        </div>
+        <p id="hint-reply"></p>
+        <small id="hint-check" class="hidden"></small>
+      </section>
+
+      <!-- Quick Actions + Live Problem Matches -->
+      <section class="spot-body">
+        <div class="spot-section-label">快捷指令</div>
+        <div id="action-list" class="spot-list"></div>
+
+        <div id="match-label" class="spot-section-label hidden">题库 / 计划匹配</div>
+        <div id="match-list" class="spot-list"></div>
+      </section>
+
+      <footer class="spot-foot">
+        <span id="spot-status" class="mono">就绪 · 无需切换窗口即可操作</span>
+        <span class="spot-keys mono">↑↓ 选择 · Enter 执行 · Esc 关闭</span>
+      </footer>
+    </main>
+
+    <script src="./spotlight.js"></script>
+  </body>
+</html>

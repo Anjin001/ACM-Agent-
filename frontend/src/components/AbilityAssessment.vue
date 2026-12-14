@@ -1,128 +1,436 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import CapabilityProfile from './CapabilityProfile.vue'
+import { computed, ref, watch } from 'vue'
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, RefreshCw, TrendingDown, TrendingUp } from 'lucide-vue-next'
+import AbilityRadarChart from './charts/AbilityRadarChart.vue'
+import RatingDistributionChart from './charts/RatingDistributionChart.vue'
+import UtilityTrendChart from './charts/UtilityTrendChart.vue'
+import AreaDifficultyMatrix from './charts/AreaDifficultyMatrix.vue'
 import type { ProfileModel } from '../types'
+import { cfRank } from '../utils/cf'
 
-const props = defineProps<{ model: ProfileModel | null; loading: boolean; error: string; demo: boolean }>()
-defineEmits<{ refresh: []; openPlan: [] }>()
+const props = defineProps<{
+  model: ProfileModel | null
+  loading: boolean
+  error: string
+  demo: boolean
+  initialTab?: 'diagnosis' | 'timed'
+}>()
+const emit = defineEmits<{
+  refresh: []
+  openPlan: []
+  'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; label: string }]
+}>()
+
+const activeTab = ref<'diagnosis' | 'timed'>(props.initialTab || 'diagnosis')
+watch(
+  () => props.initialTab,
+  (val) => {
+    if (val) activeTab.value = val
+  },
+)
+
+const openGroup = ref<string>('')
+const openEvidence = ref<string>('')
+const showFormula = ref(false)
+
 const areas = computed(() => props.model?.abilityAreas ?? [])
-const rated = computed(() => areas.value.filter(area => area.level !== null || area.cfReferenceLevel !== null).length)
+const rated = computed(() => areas.value.filter((area) => area.level !== null || area.cfReferenceLevel !== null).length)
+const ratingBuckets = computed(() => props.model?.cfRatingBuckets ?? [])
+const matrixRows = computed(() => props.model?.areaDifficultyMatrix ?? [])
+const totalCfAc = computed(() => ratingBuckets.value.reduce((sum, b) => sum + b.accepted, 0))
+
+const areaPrimaryTopic: Record<string, string> = {
+  基础实现: '模拟',
+  查找与决策: '二分',
+  搜索与图论: '图论',
+  动态规划: '动态规划',
+  数据结构: '数据结构',
+  数学: '数学',
+  字符串: '字符串',
+  计算几何: '计算几何',
+}
+
+function handleMatrixDrill(payload: { area: string; minRating: number; maxRating: number }) {
+  const topic = areaPrimaryTopic[payload.area] || 'all'
+  const bandLabel = payload.maxRating > 0 ? `${payload.minRating}–${payload.maxRating}` : `${payload.minRating}+`
+  emit('drill-problems', {
+    topic,
+    minRating: payload.minRating,
+    maxRating: payload.maxRating,
+    label: `${payload.area} · CF ${bandLabel}`,
+  })
+}
+
+function handleRatingSelect(rating: number) {
+  const max = rating >= 2400 ? 0 : rating
+  emit('drill-problems', {
+    topic: 'all',
+    minRating: rating,
+    maxRating: max,
+    label: rating >= 2400 ? 'CF 2400+ 高难段位' : `CF ${rating} 分段位`,
+  })
+}
+
+function handleAreaSelect(areaName: string) {
+  const topic = areaPrimaryTopic[areaName] || 'all'
+  emit('drill-problems', {
+    topic,
+    minRating: 0,
+    maxRating: 0,
+    label: `${areaName}（专题：${topic}）`,
+  })
+}
+
+function toggleGroup(name: string) { openGroup.value = openGroup.value === name ? '' : name }
+function toggleEvidence(name: string) { openEvidence.value = openEvidence.value === name ? '' : name }
+function pct(value: number) { return `${Math.round(value * 100)}%` }
+function fmt(value: number) { return `${value >= 0 ? '+' : ''}${value.toFixed(2)}` }
+function outcomeLabel(outcome: string) {
+  return outcome === 'independent' ? '独立完成' : outcome === 'editorial' ? '参考题解' : '仍在探索'
+}
+function biasText(bias: number) {
+  if (bias >= 8) return `慢 ${bias}m`
+  if (bias <= -8) return `快 ${-bias}m`
+  return '符合预估'
+}
 </script>
 
 <template>
   <div class="page-heading">
-    <div><h1>看清长板，也看清缺口。</h1><p>按算法大类统计独立完成率、样本量与近期变化，CF 提交和短测结果作为旁证。</p></div>
-    <button class="button outline" type="button" :disabled="loading" @click="$emit('refresh')">
-      {{ loading ? '正在更新' : '刷新评估' }}
-    </button>
-  </div>
-  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-  <p v-if="loading && !model" class="notice" role="status">正在读取训练记录…</p>
-
-  <template v-if="model">
-    <p v-if="demo" class="notice">当前展示演示空间的数据。</p>
-    <section class="panel ability-panel" aria-labelledby="ability-heading">
-      <div class="ability-heading">
-        <h2 id="ability-heading">算法大类</h2>
-        <span>{{ rated }} / {{ areas.length }} 类已有等级</span>
+    <div>
+      <h1>能力画像</h1>
+      <p>融合 Codeforces 提交、站内复盘与限时短测的算法能力剖面，所有图表支持点击直接下钻刷题。</p>
+    </div>
+    <div class="heading-actions">
+      <div class="subtab-bar" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'diagnosis'"
+          :class="{ active: activeTab === 'diagnosis' }"
+          @click="activeTab = 'diagnosis'"
+        >
+          诊断报告
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === 'timed'"
+          :class="{ active: activeTab === 'timed' }"
+          @click="activeTab = 'timed'"
+        >
+          限时短测 (60m)
+        </button>
       </div>
-      <p class="ability-hint">满分 5 级。每类至少需要 3 道不同题的站内复盘；复盘不足时，若 CF 已通过 3 道以上同类题，则给出「CF 参考」等级。多标签题可计入多个大类，同一类内只计一次。</p>
-      <ul class="ability-list">
-        <li v-for="area in areas" :key="area.name" class="ability-row">
-          <div>
-            <strong>{{ area.name }}</strong>
-            <p class="ability-hint">{{ area.topics.join('、') }}</p>
-          </div>
-          <div class="ability-score">
-            <div v-if="area.level !== null" class="ability-bar" role="meter" :aria-label="area.name"
-              aria-valuemin="0" aria-valuemax="5" :aria-valuenow="area.level">
-              <span :style="{ width: area.level * 20 + '%' }" />
-            </div>
-            <div v-else-if="area.cfReferenceLevel !== null" class="ability-bar ability-bar-cf" role="meter" :aria-label="area.name"
-              aria-valuemin="0" aria-valuemax="5" :aria-valuenow="area.cfReferenceLevel">
-              <span :style="{ width: area.cfReferenceLevel * 20 + '%' }" />
-            </div>
-            <div v-else class="ability-unrated" aria-hidden="true" />
-            <span v-if="area.level !== null">{{ area.level }} / 5</span>
-            <span v-else-if="area.cfReferenceLevel !== null" class="cf-ref">CF 参考 {{ area.cfReferenceLevel }} / 5</span>
-            <span v-else>待评估</span>
-          </div>
-          <div class="ability-counts">
-            <span>独立完成 {{ area.independent }} / {{ area.samples }} 道复盘题</span>
-            <span v-if="area.codeforcesAttempted">CF 通过 {{ area.codeforcesAccepted }} / {{ area.codeforcesAttempted }} 道已尝试题</span>
-            <span v-else>暂无可匹配的 CF 记录</span>
-          </div>
-        </li>
-      </ul>
-      <p v-if="model.codeforcesCoverageTruncated" class="ability-hint">CF 同步范围有限，较早提交可能未计入。</p>
-      <details class="ability-method">
-        <summary>等级怎么算？</summary>
-        <p>每道题采用最新一次站内复盘。独立完成比例占 70%，独立完成题的 CF 难度贡献占 30%。难度贡献随 CF 题目难度递增，无难度数据的题仍计入独立完成比例。CF 公开提交与短测判题作为可核对的旁证；站内复盘不足 3 道时，CF 通过 3 道以上同类题会给出「CF 参考」等级（按通过题难度估算，仅供定位强弱项）。</p>
-      </details>
-      <button v-if="rated < areas.length" class="button outline" type="button" @click="$emit('openPlan')">去周计划训练</button>
-    </section>
+      <button class="button outline" type="button" :disabled="loading" @click="$emit('refresh')">
+        <RefreshCw :size="14" :class="{ spinning: loading }" />刷新
+      </button>
+    </div>
+  </div>
 
+  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+  <p v-if="loading && !model" class="notice" role="status">正在计算能力画像…</p>
+
+  <template v-if="activeTab === 'timed'">
     <slot />
+  </template>
 
-    <section class="panel ability-panel">
-      <h2>算法细项与变化</h2>
-      <p class="ability-hint">对比近 30 天与再往前 30 天的独立完成情况。每道题在各时期采用该时期最新的复盘；样本不足时保留原始题数。</p>
-      <details v-for="group in model.skillGroups" :key="group.name">
-        <summary>{{ group.name }} · {{ group.skills.length }} 项</summary>
-        <ul class="ability-list">
-          <li v-for="skill in group.skills" :key="skill.name" class="skill-row">
-            <strong>{{ skill.name }}</strong>
-            <span>前期 {{ skill.previousIndependent }}/{{ skill.previous }} → 近期 {{ skill.recentIndependent }}/{{ skill.recent }}</span>
-            <span v-if="skill.recent >= 3 && skill.previous >= 3">
-              {{ Math.round(100 * (skill.recentIndependent / skill.recent - skill.previousIndependent / skill.previous)) }} 个百分点
+  <template v-else-if="model">
+    <section class="hairline-strip">
+      <div class="hairline-cell">
+        <span class="hairline-label">已定级领域</span>
+        <strong class="mono">{{ rated }}<em> / {{ areas.length }}</em></strong>
+        <small>复盘 ≥3 题或 CF AC ≥3 题</small>
+      </div>
+      <div class="hairline-cell">
+        <span class="hairline-label">独立解决率</span>
+        <strong class="mono">{{ model.samples ? pct(model.independentRate) : '—' }}</strong>
+        <small>{{ model.samples }} 条复盘 · {{ model.trainedMinutes }}m</small>
+      </div>
+      <div class="hairline-cell">
+        <span class="hairline-label">CF 匹配通过</span>
+        <strong class="mono">{{ totalCfAc }}<em> 题</em></strong>
+        <small>{{ ratingBuckets.length ? `覆盖 ${ratingBuckets.length} 个分值段` : '连接 CF 自动统计' }}</small>
+      </div>
+      <div class="hairline-cell">
+        <span class="hairline-label">平均单题效用</span>
+        <div class="hairline-val-row">
+          <strong class="mono">{{ model.utility?.samples ? fmt(model.utility.avgUtility) : '—' }}</strong>
+          <span v-if="model.utility && model.utility.samples >= 2" class="slope-pill" :class="'slope-' + model.utility.slope">
+            <TrendingUp v-if="model.utility.slope > 0" :size="12" />
+            <TrendingDown v-else-if="model.utility.slope < 0" :size="12" />
+            {{ model.utility.slope > 0 ? '上升' : model.utility.slope < 0 ? '回落' : '持平' }}
+          </span>
+        </div>
+        <small>掌握增益 + ZPD 命中 − 超时成本</small>
+      </div>
+    </section>
+
+    <div class="section-gap">
+      <AreaDifficultyMatrix :rows="matrixRows" @drill-down="handleMatrixDrill" />
+    </div>
+
+    <section class="diag-charts-grid">
+      <div class="panel chart-box">
+        <AbilityRadarChart :areas="areas" @select-area="handleAreaSelect" />
+      </div>
+      <div class="panel chart-box">
+        <RatingDistributionChart :buckets="ratingBuckets" @select-rating="handleRatingSelect" />
+      </div>
+    </section>
+
+    <section class="panel diag-section">
+      <div class="diag-sec-head">
+        <div>
+          <h2>八大算法领域定级</h2>
+          <p>优先以站内独立复盘定级（Lv.1–5），样本不足时回退至 CF 同类通过题参考；点击卡片可去刷该领域题目。</p>
+        </div>
+        <div class="diag-sec-actions">
+          <button type="button" class="text-button" @click="showFormula = !showFormula">
+            {{ showFormula ? '收起说明' : '定级规则' }}
+          </button>
+          <button v-if="rated < areas.length" class="button outline" type="button" @click="$emit('openPlan')">
+            回主场补样本
+          </button>
+        </div>
+      </div>
+
+      <p v-if="showFormula" class="formula-box">
+        每题取最新复盘：独立完成比例占 70%，独立完成题的 CF 难度贡献占 30%。复盘不足 3 题但 CF 同类 AC ≥ 3 题时，给出「CF 参考」等级。
+      </p>
+
+      <div class="area-hairline-grid">
+        <button
+          v-for="area in areas"
+          :key="area.name"
+          type="button"
+          class="area-cell"
+          @click="handleAreaSelect(area.name)"
+        >
+          <div class="area-top">
+            <div>
+              <strong>{{ area.name }}</strong>
+              <span class="area-tags">{{ area.topics.join(' / ') }}</span>
+            </div>
+            <span v-if="area.level !== null" class="lv-badge solid mono">Lv.{{ area.level }}</span>
+            <span v-else-if="area.cfReferenceLevel !== null" class="lv-badge cf mono">CF Lv.{{ area.cfReferenceLevel }}</span>
+            <span v-else class="lv-badge empty">—</span>
+          </div>
+          <div class="area-bar-track">
+            <div
+              class="area-bar-fill"
+              :class="{ cf: area.level === null && area.cfReferenceLevel !== null }"
+              :style="{ width: ((area.level ?? area.cfReferenceLevel ?? 0) * 20) + '%' }"
+            />
+          </div>
+          <div class="area-foot mono">
+            <span>复盘 {{ area.independent }}/{{ area.samples }}</span>
+            <span>CF {{ area.codeforcesAccepted }}/{{ area.codeforcesAttempted }}</span>
+          </div>
+        </button>
+      </div>
+    </section>
+
+    <section class="diag-split-grid">
+      <div class="panel diag-section">
+        <div class="diag-sec-head">
+          <div>
+            <h2>训练效用走势</h2>
+            <p>{{ model.utility?.receipt || model.summary }}</p>
+          </div>
+        </div>
+        <UtilityTrendChart v-if="model.utility?.trend?.length" :trend="model.utility.trend" />
+        <div v-else class="empty-inline">跨两周以上复盘后绘制走势曲线。</div>
+        <div v-if="model.utility?.topics?.length" class="utility-chips">
+          <span v-for="t in model.utility.topics.slice(0, 6)" :key="t.name" class="utility-chip">
+            {{ t.name }}
+            <strong class="mono">{{ fmt(t.avgUtility) }}</strong>
+          </span>
+        </div>
+      </div>
+
+      <div class="panel diag-section">
+        <div class="diag-sec-head">
+          <div>
+            <h2>高频易错点</h2>
+            <p>按近 30 条复盘聚合，定位反复失误类型。</p>
+          </div>
+        </div>
+        <div v-if="!model.recurringMistakes.length" class="empty-inline">
+          <CheckCircle2 :size="15" />暂无高频失误记录。
+        </div>
+        <div v-else class="mistake-list">
+          <article v-for="item in model.recurringMistakes" :key="item.name" class="mistake-card">
+            <div class="mistake-top">
+              <span class="mistake-name"><AlertTriangle :size="14" />{{ item.name }}</span>
+              <span class="mono mistake-count">{{ item.count }} 次</span>
+            </div>
+            <div class="mistake-bar">
+              <i :style="{ width: Math.round((item.count / (model.recurringMistakes[0]?.count || 1)) * 100) + '%' }" />
+            </div>
+            <p class="mistake-note">{{ item.lastProblem }} — {{ item.lastNote }}</p>
+            <p class="mistake-tip">自检：{{ item.reminder }}</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel diag-section">
+      <div class="diag-sec-head">
+        <div>
+          <h2>专题复盘证据链</h2>
+          <p>按专题核对用时偏差、平均难度与逐题记录。</p>
+        </div>
+        <span class="mono muted small-text">{{ model.topics.length }} 专题</span>
+      </div>
+      <div v-if="!model.topics.length" class="empty-inline">完成练习并保存复盘后展示。</div>
+      <div v-else class="topic-evidence-list">
+        <div v-for="t in model.topics" :key="t.name" class="te-row">
+          <button type="button" class="te-summary" @click="toggleEvidence(t.name)">
+            <div class="te-name">
+              <ChevronDown v-if="openEvidence === t.name" :size="15" />
+              <ChevronRight v-else :size="15" />
+              <strong>{{ t.name }}</strong>
+              <span class="muted small-text mono">{{ t.samples ? `${t.samples} 题 · 独立 ${pct(t.independentRate)}` : '待积累' }}</span>
+            </div>
+            <div class="te-metrics mono">
+              <span
+                v-if="t.avgRating"
+                class="rating-pill"
+                :style="{
+                  color: cfRank(t.avgRating).color,
+                  background: cfRank(t.avgRating).bg,
+                  borderColor: cfRank(t.avgRating).border,
+                }"
+              >
+                {{ t.avgRating }}
+              </span>
+              <span v-if="t.samples" class="muted">{{ biasText(t.bias) }}</span>
+              <span class="te-dots">
+                <i v-for="n in 5" :key="n" :class="{ on: t.level !== null && n <= t.level }" />
+              </span>
+            </div>
+          </button>
+          <div v-if="openEvidence === t.name && t.evidence.length" class="te-detail">
+            <div v-for="ev in t.evidence" :key="ev.problemId + ev.date" class="te-ev-row">
+              <span class="mono muted">{{ ev.code }}</span>
+              <strong class="te-ev-title">{{ ev.title }}</strong>
+              <span class="status-label" :class="ev.outcome">{{ outcomeLabel(ev.outcome) }}</span>
+              <span class="mono muted small-text">{{ ev.minutes }}m / 估 {{ ev.estimate }}m</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="model.skillGroups.length" class="panel diag-section">
+      <div class="diag-sec-head">
+        <div>
+          <h2>细分算法 30 天变化</h2>
+          <p>对比近 30 天与前 30 天各细分算法独立率与 CF AC 数。</p>
+        </div>
+      </div>
+      <div class="accordion-list">
+        <div v-for="group in model.skillGroups" :key="group.name" class="acc-item">
+          <button type="button" class="acc-trigger" @click="toggleGroup(group.name)">
+            <span>
+              <strong>{{ group.name }}</strong>
+              <small class="muted mono">{{ group.skills.length }} 项</small>
             </span>
-            <span v-else>待积累</span>
-            <small>CF 通过 {{ skill.accepted }} 题<template v-if="skill.source"> · {{ skill.source }}</template></small>
-          </li>
-        </ul>
-      </details>
+            <ChevronDown v-if="openGroup === group.name" :size="16" />
+            <ChevronRight v-else :size="16" />
+          </button>
+          <div v-if="openGroup === group.name" class="acc-body">
+            <div v-for="skill in group.skills" :key="skill.name" class="skill-grid-row">
+              <strong>{{ skill.name }}</strong>
+              <span class="mono small-text">{{ skill.previousIndependent }}/{{ skill.previous }} → {{ skill.recentIndependent }}/{{ skill.recent }}</span>
+              <span class="mono small-text muted">CF AC {{ skill.accepted }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
     </section>
-    <section class="panel ability-panel">
-      <h2>高频易错点</h2>
-      <p class="ability-hint">按最近 30 条复盘统计。同一次复盘中的同类问题只计一次。</p>
-      <p v-if="!model.recurringMistakes.length">暂无明确的失误记录。可以在训练复盘中填写「本次实际失误」。</p>
-      <ul v-else class="ability-list">
-        <li v-for="item in model.recurringMistakes" :key="item.name" class="mistake-row">
-          <div><strong>{{ item.name }}</strong> · {{ item.count }} 次</div>
-          <meter :aria-label="item.name" :value="item.count" min="0" :max="model.recurringMistakes[0]?.count || 1" />
-          <p>最近一题 {{ item.lastProblem }} · {{ item.lastNote }}</p>
-          <p>下次开题前：{{ item.reminder }}</p>
-        </li>
-      </ul>
-    </section>
-    <CapabilityProfile :model="model" />
   </template>
 </template>
 
 <style scoped>
-.ability-panel { padding: clamp(16px, 3vw, 26px); margin-bottom: 20px; display: grid; gap: 12px; }
-.ability-heading { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; }
-.ability-heading h2 { font-size: 17px; }
-.ability-heading span, .ability-hint { color: #566681; font-size: 12px; line-height: 1.6; }
-.ability-list { list-style: none; margin: 0; padding: 0; }
-.ability-row { display: grid; grid-template-columns: minmax(110px, .8fr) minmax(150px, 1.3fr) minmax(140px, 1fr); gap: 12px; align-items: center; border-bottom: 1px solid #e7edf5; padding: 12px 0; }
-.ability-score { display: grid; grid-template-columns: minmax(0, 1fr) 56px; align-items: center; gap: 10px; font-size: 12px; color: #405779; }
-.ability-bar, .ability-unrated { height: 9px; border-radius: 5px; background: #e8edf6; overflow: hidden; }
-.ability-bar span { display: block; height: 100%; border-radius: inherit; background: #3159d9; }
-.ability-bar-cf span { background: #7a8bb5; }
-.ability-unrated { border: 1px dashed #a6b3ca; background: transparent; }
-.cf-ref { color: #7a8bb5; white-space: nowrap; }
-.ability-counts { display: grid; gap: 3px; font-size: 12px; color: #566681; }
-.ability-method { color: #405779; font-size: 12px; line-height: 1.7; }
-.ability-method summary { cursor: pointer; }
-.ability-method p { margin-top: 5px; }
-.skill-row { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0; border-bottom: 1px solid #e7edf5; font-size: 12px; }
-.skill-row strong { min-width: 110px; }
-.mistake-row { display: grid; gap: 4px; padding: 10px 0; border-bottom: 1px solid #e7edf5; overflow-wrap: anywhere; }
-.mistake-row meter { width: min(100%, 280px); }
-.mistake-row p { font-size: 12px; color: #566681; }
-.ability-panel > button { justify-self: start; }
-@media (max-width: 760px) {
-  .ability-row { grid-template-columns: 1fr; gap: 6px; }
+.section-gap { margin-bottom: 18px; }
+.hairline-val-row { display: flex; align-items: center; gap: 9px; }
+.slope-pill { display: inline-flex; align-items: center; gap: 3px; padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 650; }
+.slope-1 { background: #ecfdf5; color: #15803d; }
+.slope--1 { background: #fef2f2; color: #dc2626; }
+.slope-0 { background: #f3f4f6; color: #4b5563; }
+
+.diag-charts-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 18px; margin-bottom: 18px; }
+.chart-box { padding: 20px 24px; }
+.diag-section { padding: 20px 24px; margin-bottom: 18px; display: grid; gap: 16px; }
+.diag-sec-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; flex-wrap: wrap; }
+.diag-sec-head h2 { font-size: 17px; font-weight: 650; color: var(--ink); }
+.diag-sec-head p { margin-top: 4px; font-size: 13.5px; color: var(--muted); }
+.diag-sec-actions { display: flex; align-items: center; gap: 10px; }
+.formula-box { padding: 12px 14px; border-radius: 8px; background: #f9fafb; border: 1px solid var(--border); font-size: 13.5px; color: var(--ink-soft); }
+.area-hairline-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--border); gap: 1px; }
+.area-cell { background: #ffffff; padding: 16px 18px; display: grid; gap: 10px; text-align: left; }
+.area-cell:hover { background: #f9fafb; }
+.area-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.area-top strong { display: block; font-size: 15px; color: var(--ink); }
+.area-tags { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+.lv-badge { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 5px; white-space: nowrap; }
+.lv-badge.solid { background: #111827; color: #ffffff; }
+.lv-badge.cf { background: #f3f4f6; color: #374151; border: 1px solid #d1d5db; }
+.lv-badge.empty { color: #9ca3af; }
+.area-bar-track { height: 6px; border-radius: 99px; background: #f3f4f6; overflow: hidden; }
+.area-bar-fill { height: 100%; background: #16a34a; border-radius: 99px; }
+.area-bar-fill.cf { background: #6b7280; }
+.area-foot { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); }
+
+.diag-split-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.diag-split-grid .diag-section { margin-bottom: 18px; align-content: start; }
+.empty-inline { display: flex; align-items: center; gap: 8px; padding: 14px; border-radius: 8px; background: #f9fafb; border: 1px dashed var(--border-strong); font-size: 13.5px; color: var(--muted); }
+.utility-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.utility-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 4px 10px; border-radius: 6px; background: #f9fafb; border: 1px solid var(--border); color: var(--ink-soft); }
+.utility-chip strong { color: var(--ink); }
+.mistake-list { display: grid; gap: 10px; }
+.mistake-card { padding: 13px 15px; border-radius: 9px; border: 1px solid var(--border); background: #f9fafb; display: grid; gap: 6px; }
+.mistake-top { display: flex; justify-content: space-between; align-items: center; }
+.mistake-name { display: inline-flex; align-items: center; gap: 7px; font-size: 14.5px; font-weight: 650; color: var(--ink); }
+.mistake-name svg { color: #d97706; }
+.mistake-count { font-size: 13px; font-weight: 700; color: #b45309; }
+.mistake-bar { height: 5px; border-radius: 99px; background: #e5e7eb; overflow: hidden; }
+.mistake-bar i { display: block; height: 100%; background: #111827; border-radius: 99px; }
+.mistake-note { font-size: 13px; color: var(--muted); }
+.mistake-tip { font-size: 13.5px; color: var(--ink-soft); }
+
+.topic-evidence-list { display: grid; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.te-row + .te-row { border-top: 1px solid var(--border); }
+.te-summary { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; background: #ffffff; text-align: left; }
+.te-summary:hover { background: #f9fafb; }
+.te-name { display: inline-flex; align-items: center; gap: 9px; }
+.te-name strong { font-size: 15px; color: var(--ink); }
+.te-metrics { display: inline-flex; align-items: center; gap: 12px; font-size: 13px; }
+.te-dots { display: inline-flex; gap: 4px; }
+.te-dots i { width: 8px; height: 8px; border-radius: 2px; background: #e5e7eb; }
+.te-dots i.on { background: #16a34a; }
+.te-detail { border-top: 1px solid var(--border); background: #f9fafb; padding: 10px 16px; display: grid; gap: 8px; }
+.te-ev-row { display: grid; grid-template-columns: 82px minmax(0, 1fr) auto auto; gap: 12px; align-items: center; font-size: 13.5px; }
+.te-ev-title { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.accordion-list { display: grid; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.acc-item + .acc-item { border-top: 1px solid var(--border); }
+.acc-trigger { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 13px 16px; background: #ffffff; }
+.acc-trigger:hover { background: #f9fafb; }
+.acc-trigger span { display: inline-flex; align-items: center; gap: 10px; }
+.acc-trigger strong { font-size: 15px; color: var(--ink); }
+.acc-body { border-top: 1px solid var(--border); background: #f9fafb; padding: 10px 16px; display: grid; gap: 6px; }
+.skill-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto auto; gap: 14px; align-items: center; font-size: 13.5px; padding: 5px 0; border-bottom: 1px solid #e5e7eb; }
+.skill-grid-row:last-child { border-bottom: 0; }
+
+@media (max-width: 1000px) {
+  .area-hairline-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diag-charts-grid, .diag-split-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .area-hairline-grid { grid-template-columns: 1fr; }
+  .te-ev-row { grid-template-columns: 1fr auto; }
 }
 </style>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api'
 import { drinkDemo } from '../stressFixtures'
 
-const props=defineProps<{ taskId:string; username:string; problemCode:string; aiConfigured:boolean }>()
+const props=defineProps<{ taskId:string; username:string; problemCode:string; aiConfigured:boolean; initialOpen?:boolean }>()
 type Parts={ generator:string; reference:string; candidate:string }
 type Sample={ input:string; expected:string }
 type Draft={ files:Parts; design:string; comparisonNote:string; exactOutput:boolean }
@@ -61,8 +61,8 @@ async function poll(id:string) {
   catch { error.value='暂时无法获取进度；可以刷新进度，运行不会因此重启。' }
 }
 onUnmounted(()=>{disposed=true;if(timer) clearTimeout(timer)})
-function checkedOpen(event:Event) {
-  if(initialized || !(event.currentTarget as HTMLDetailsElement).open) return
+function checkedOpen(event?:Event) {
+  if(initialized || (event && !(event.currentTarget as HTMLDetailsElement).open)) return
   initialized=true
   try {
     const saved=JSON.parse(localStorage.getItem(key) ?? '[]')
@@ -74,6 +74,7 @@ function checkedOpen(event:Event) {
     showResult(latest)
   })
 }
+onMounted(()=>{ if(props.initialOpen) checkedOpen() })
 function probe() {
   return run('检查环境',async()=>{ status.value=await api(root+'/readiness') })
 }
@@ -158,7 +159,7 @@ async function copy(text:string) {
 }
 </script>
 <template>
-  <details class="panel evidence-panel stress-panel" @toggle="checkedOpen">
+  <details class="panel evidence-panel stress-panel" :open="initialOpen" @toggle="checkedOpen">
     <summary><strong>自动对拍与压测</strong><small>先看程序，再点运行</small></summary>
     <div class="evidence-body">
       <p>生成器提供输入，参考程序和待测程序各自运行并比较输出。AI 可起草这几份程序，但不负责判对错，也不会自动开跑。</p>

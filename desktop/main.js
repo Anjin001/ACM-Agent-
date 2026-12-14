@@ -1,0 +1,1364 @@
+const {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  ipcMain,
+  screen,
+  shell,
+  session,
+  nativeImage,
+  globalShortcut,
+  clipboard,
+  dialog,
+} = require('electron')
+const path = require('path')
+const fs = require('fs')
+const http = require('http')
+const { spawn } = require('child_process')
+const { detectToolchains, runSamples, runStressTest } = require('./local-runner')
+const { createCompanionServer } = require('./companion-server')
+const {
+  DEFAULT_WORKSPACE_ROOT,
+  prepareProblemWorkspace,
+  parseMetaForFile,
+} = require('./ide-workspace')
+const { createOjSubmitter } = require('./oj-submitter')
+const { createTemplateStore } = require('./template-store')
+
+const PORT = Number(process.env.XUNLIAN_PORT || 18082)
+if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw new Error('Invalid XUNLIAN_PORT')
+const SMOKE_HIDDEN = process.env.XUNLIAN_DESKTOP_SMOKE === '1'
+const BASE_URL = `http://127.0.0.1:${PORT}`
+const ROOT_DIR = path.resolve(__dirname, '..')
+const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach-0.1.0.jar')
+const desktopProfile = path.resolve(process.env.XUNLIAN_DESKTOP_PROFILE || path.join(ROOT_DIR, 'data', 'desktop-profile'))
+fs.mkdirSync(desktopProfile, { recursive: true })
+app.setPath('userData', desktopProfile)
+const ICON_PATH = path.join(__dirname, 'assets', 'icon.png')
+const TRAY_PATH = path.join(__dirname, 'assets', 'tray.png')
+const templateStore = createTemplateStore({
+  filePath: path.join(ROOT_DIR, 'data', 'cpp-templates.json'),
+})
+
+let mainWin = null
+let petWin = null
+let spotlightWin = null
+let tray = null
+let backendProc = null
+let quitting = false
+let dragAnchor = null
+let spotlightShortcut = 'Alt+Space'
+let clipboardTimer = null
+let lastClipboardText = ''
+let latestClipboardProblem = null
+let activeWatcher = null
+let watchedPath = ''
+let watchDebounce = null
+let ideWorkspaceWatcher = null
+let ideWorkspaceDebounce = null
+let ideWorkspaceRoot = process.env.XUNLIAN_IDE_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT
+let activeIdeContext = null
+let lastSubmitOutcome = null
+const pendingSaveResolvers = new Map()
+
+async function backendApi(apiPath, method = 'GET', body = undefined) {
+  const url = `${BASE_URL}/api${apiPath.startsWith('/') ? apiPath : '/' + apiPath}`
+  const opts = {
+    method: method || 'GET',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  }
+  if (body !== undefined && method !== 'GET') {
+    opts.body = JSON.stringify(body)
+  }
+  const resp = await session.defaultSession.fetch(url, opts)
+  const text = await resp.text()
+  const data = text ? JSON.parse(text) : null
+  if (!resp.ok) {
+    const err = new Error((data && data.message) || `HTTP ${resp.status}`)
+    err.statusCode = resp.status
+    throw err
+  }
+  return data
+}
+
+function sanitizeIdeContext(ctx) {
+  if (!ctx) return null
+  return {
+    problemId: ctx.problemId || '',
+    taskId: ctx.taskId || '',
+    platform: ctx.platform || 'CF',
+    code: ctx.code || '',
+    title: ctx.title || '',
+    url: ctx.url || '',
+    filePath: ctx.filePath || '',
+    fileName: ctx.fileName || (ctx.filePath ? path.basename(ctx.filePath) : 'main.cpp'),
+    timeLimitMs: ctx.timeLimitMs || 2000,
+    memoryLimitMb: ctx.memoryLimitMb || 256,
+    sampleCount: Array.isArray(ctx.samples) ? ctx.samples.length : 0,
+    dirty: !!ctx.dirty,
+    editor: ctx.editor || 'workspace',
+    updatedAt: ctx.updatedAt || new Date().toISOString(),
+    lastCheck: ctx.lastCheck || null,
+  }
+}
+
+function broadcastIdeContext() {
+  const safe = sanitizeIdeContext(activeIdeContext)
+  if (petWin && !petWin.isDestroyed()) {
+    petWin.webContents.send('pet:ide-context', safe)
+  }
+  companion.broadcastIdeEvent('active-context', safe || {})
+}
+
+async function hydrateIdeContext(incoming) {
+  if (!incoming) return null
+  const filePath = incoming.filePath || activeIdeContext?.filePath || ''
+  const parsed = filePath ? parseMetaForFile(filePath, incoming.content || null) : null
+  const merged = {
+    problemId: incoming.problemId || parsed?.problemId || activeIdeContext?.problemId || '',
+    taskId: incoming.taskId || parsed?.taskId || activeIdeContext?.taskId || '',
+    platform: (incoming.platform || parsed?.platform || 'CF').toUpperCase(),
+    code: (incoming.code || parsed?.code || '').toUpperCase(),
+    title: incoming.title || parsed?.title || incoming.code || '',
+    url: incoming.url || parsed?.url || '',
+    filePath,
+    fileName: incoming.fileName || parsed?.fileName || (filePath ? path.basename(filePath) : 'main.cpp'),
+    timeLimitMs: Number(incoming.timeLimitMs) || parsed?.timeLimitMs || 2000,
+    memoryLimitMb: Number(incoming.memoryLimitMb) || parsed?.memoryLimitMb || 256,
+    samples: Array.isArray(incoming.samples) && incoming.samples.length
+      ? incoming.samples
+      : (parsed?.samples || []),
+    dirty: !!incoming.dirty,
+    contentSnapshot: typeof incoming.content === 'string' ? incoming.content : null,
+    editor: incoming.editor || 'vscode',
+    updatedAt: new Date().toISOString(),
+    lastCheck:
+      activeIdeContext && activeIdeContext.problemId === (incoming.problemId || parsed?.problemId)
+        ? activeIdeContext.lastCheck
+        : null,
+  }
+  if (!merged.problemId && !merged.code) return null
+
+  // If samples/metadata missing, try enriching once from backend statement API
+  if ((!merged.samples.length || !merged.url) && (merged.problemId || merged.code)) {
+    try {
+      const key = merged.problemId || merged.code
+      const data = await backendApi(`/ide/problems/${encodeURIComponent(key)}/statement`, 'GET')
+      if (data?.problem) {
+        merged.problemId = data.problem.id || merged.problemId
+        merged.platform = (data.problem.platform || merged.platform).toUpperCase()
+        merged.code = (data.problem.code || merged.code).toUpperCase()
+        merged.title = data.problem.title || merged.title
+        merged.url = data.problem.url || merged.url
+      }
+      if (data?.statement) {
+        merged.timeLimitMs = Number(data.statement.timeLimitMs) || merged.timeLimitMs
+        merged.memoryLimitMb = Number(data.statement.memoryLimitMb) || merged.memoryLimitMb
+        if (Array.isArray(data.statement.samples) && data.statement.samples.length) {
+          merged.samples = data.statement.samples.map((s) => ({
+            input: String(s.input ?? ''),
+            expected: String(s.output ?? s.expected ?? ''),
+          }))
+        }
+      }
+    } catch {
+      // keep local metadata
+    }
+  }
+
+  activeIdeContext = merged
+  broadcastIdeContext()
+  return activeIdeContext
+}
+
+async function openProblemWorkspace({ problemId, taskId = '', launchVsCode = false, rootDir = '', overwrite = false, templateId = '' }) {
+  const data = await backendApi(`/ide/problems/${encodeURIComponent(problemId)}/statement`, 'GET')
+  const problem = data.problem
+  const statement = data.statement
+  const targetRoot = rootDir || ideWorkspaceRoot
+  const rendered = templateStore.renderStarterCode({ problem, taskId, templateId })
+  const prep = prepareProblemWorkspace({
+    problem,
+    statement,
+    taskId,
+    rootDir: targetRoot,
+    overwrite: !!overwrite,
+    starterCode: rendered.code,
+  })
+  await hydrateIdeContext({
+    problemId: problem.id,
+    taskId,
+    platform: problem.platform,
+    code: problem.code,
+    title: problem.title,
+    url: problem.url,
+    filePath: prep.codePath,
+    fileName: path.basename(prep.codePath),
+    timeLimitMs: prep.meta.timeLimitMs,
+    memoryLimitMb: prep.meta.memoryLimitMb,
+    samples: prep.meta.samples,
+    dirty: false,
+    editor: launchVsCode ? 'vscode' : 'workspace',
+  })
+
+  if (launchVsCode) {
+    try {
+      const child = spawn(process.platform === 'win32' ? 'code.cmd' : 'code', ['-r', prep.workspaceRoot, prep.codePath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+      child.on('error', () => {
+        shell.openPath(prep.codePath)
+      })
+      child.unref()
+    } catch {
+      shell.openPath(prep.codePath)
+    }
+  }
+
+  return {
+    ok: true,
+    problem,
+    statement,
+    taskId,
+    ...prep,
+  }
+}
+
+function requestIdeSave(filePath) {
+  if (!filePath || companion.getIdeClientCount() === 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const requestId = `save-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const timer = setTimeout(() => {
+      pendingSaveResolvers.delete(requestId)
+      resolve(null)
+    }, 1100)
+    pendingSaveResolvers.set(requestId, (payload) => {
+      clearTimeout(timer)
+      pendingSaveResolvers.delete(requestId)
+      resolve(payload)
+    })
+    companion.broadcastIdeEvent('request-save', { requestId, filePath })
+  })
+}
+
+async function runPetSubmitCheck(options = {}) {
+  let ctx = activeIdeContext
+  if (!ctx && options?.problemId) {
+    await openProblemWorkspace({ problemId: options.problemId, taskId: options.taskId || '' })
+    ctx = activeIdeContext
+  }
+  if (!ctx) {
+    return {
+      ok: false,
+      stage: 'no-context',
+      message: '毛怪还没锁定你在写的题目！先在 VS Code 侧边栏点开一道训练题，或在本地工作区保存 .cpp 文件吧～',
+    }
+  }
+
+  // Ask connected VS Code extension to flush unsaved buffer before compiling
+  let latestCode = ''
+  if (ctx.filePath && (ctx.dirty || companion.getIdeClientCount() > 0)) {
+    const ack = await requestIdeSave(ctx.filePath)
+    if (ack && typeof ack.content === 'string') {
+      latestCode = ack.content
+      ctx.dirty = false
+      ctx.contentSnapshot = ack.content
+    }
+  }
+  if (!latestCode && ctx.filePath && fs.existsSync(ctx.filePath)) {
+    try {
+      latestCode = fs.readFileSync(ctx.filePath, 'utf8')
+    } catch {
+      // fallback to snapshot
+    }
+  }
+  if (!latestCode && typeof ctx.contentSnapshot === 'string') {
+    latestCode = ctx.contentSnapshot
+  }
+  if (!latestCode || !latestCode.trim()) {
+    return {
+      ok: false,
+      stage: 'empty-code',
+      message: '代码文件是空的，先敲几行 C++ 再点毛怪提交呀！',
+      context: sanitizeIdeContext(ctx),
+    }
+  }
+
+  // Ensure samples are populated
+  if (!ctx.samples || !ctx.samples.length) {
+    await hydrateIdeContext({ ...ctx, content: latestCode })
+    ctx = activeIdeContext
+  }
+
+  companion.broadcastIdeEvent('submit-progress', {
+    stage: 'checking',
+    problemId: ctx.problemId,
+    code: ctx.code,
+    platform: ctx.platform,
+    text: `毛怪正在为 ${ctx.platform} ${ctx.code} 编译并跑本地样例 + 防罚时代码检查…`,
+  })
+
+  // 1. Local C++ sample check
+  let sampleResult = {
+    ok: true,
+    stage: 'skipped',
+    allPassed: true,
+    passedCount: 0,
+    totalCount: 0,
+    compileMs: 0,
+    message: '暂无公开样例，已跳过样例对拍',
+    results: [],
+  }
+  if (ctx.samples && ctx.samples.length > 0) {
+    sampleResult = await runSamples({
+      language: 'cpp',
+      code: latestCode,
+      tests: ctx.samples,
+      timeLimitMs: ctx.timeLimitMs || 2000,
+    })
+  }
+
+  // 2. Static/AI anti-penalty review via backend
+  let reviewResult = null
+  try {
+    reviewResult = await backendApi('/code/review', 'POST', {
+      taskId: ctx.taskId || null,
+      problemId: ctx.problemId || null,
+      files: [{ name: ctx.fileName || 'main.cpp', content: latestCode }],
+    })
+  } catch {
+    reviewResult = null
+  }
+
+  const findings = Array.isArray(reviewResult?.findings) ? reviewResult.findings : []
+  const highFindings = findings.filter((f) => f.severity === 'high')
+  const firstFail = Array.isArray(sampleResult.results)
+    ? sampleResult.results.find((r) => r.verdict !== 'AC' && r.verdict !== 'DONE')
+    : null
+
+  const passedLocal = !!(sampleResult.ok && sampleResult.allPassed)
+  const localVerdict = !sampleResult.ok
+    ? (sampleResult.stage === 'compile' ? 'CE' : 'ERR')
+    : (sampleResult.allPassed ? (sampleResult.totalCount > 0 ? 'AC' : 'READY') : (firstFail?.verdict || 'WA'))
+
+  const summaryPayload = {
+    ok: true,
+    passedLocal,
+    localVerdict,
+    compileMs: sampleResult.compileMs || 0,
+    compilerError: sampleResult.compilerError || '',
+    sampleMessage: sampleResult.message || '',
+    passedCount: sampleResult.passedCount || 0,
+    totalCount: sampleResult.totalCount || 0,
+    firstFail: firstFail
+      ? {
+          index: firstFail.index,
+          verdict: firstFail.verdict,
+          expected: String(firstFail.expected || '').slice(0, 140),
+          actual: String(firstFail.actual || '').slice(0, 140),
+          elapsedMs: firstFail.elapsedMs,
+        }
+      : null,
+    findingsCount: findings.length,
+    highFindingsCount: highFindings.length,
+    topFindings: findings.slice(0, 3).map((f) => ({
+      line: f.line,
+      severity: f.severity,
+      kind: f.kind,
+      message: f.message,
+      suggestion: f.suggestion,
+    })),
+    reviewSummary: reviewResult?.summary || '',
+    context: sanitizeIdeContext(ctx),
+    codeLength: latestCode.length,
+    checkedAt: new Date().toISOString(),
+  }
+
+  ctx.lastCheck = summaryPayload
+  ctx.latestVerifiedCode = latestCode
+  lastSubmitOutcome = summaryPayload
+  broadcastIdeContext()
+  companion.broadcastIdeEvent('submit-progress', {
+    stage: passedLocal ? 'local-passed' : 'local-failed',
+    problemId: ctx.problemId,
+    code: ctx.code,
+    platform: ctx.platform,
+    localVerdict,
+    compileMs: summaryPayload.compileMs,
+    compilerError: summaryPayload.compilerError ? summaryPayload.compilerError.slice(0, 260) : '',
+    passedCount: summaryPayload.passedCount,
+    totalCount: summaryPayload.totalCount,
+    firstFail: summaryPayload.firstFail,
+    findingsCount: summaryPayload.findingsCount,
+    topFindings: summaryPayload.topFindings,
+  })
+
+  if (passedLocal && options?.autoSubmitOj !== false) {
+    summaryPayload.autoOjLaunched = true
+    void launchOjSubmitFromPet({ silent: true })
+  }
+
+  return summaryPayload
+}
+
+async function launchOjSubmitFromPet({ silent = true } = {}) {
+  const ctx = activeIdeContext
+  if (!ctx) {
+    return { ok: false, error: '当前没有锁定的题目' }
+  }
+  let code = ctx.latestVerifiedCode || ''
+  if (ctx.filePath && fs.existsSync(ctx.filePath)) {
+    try {
+      code = fs.readFileSync(ctx.filePath, 'utf8')
+    } catch {
+      // fallback
+    }
+  }
+  if (!code) {
+    return { ok: false, error: '读取代码失败，请先保存文件' }
+  }
+  let handle = ''
+  try {
+    const tasksData = await backendApi('/ide/tasks', 'GET')
+    handle = tasksData?.handle || ''
+  } catch {
+    // ignore
+  }
+  return ojSubmitter.openSubmit({
+    problem: {
+      id: ctx.problemId,
+      platform: ctx.platform,
+      code: ctx.code,
+      title: ctx.title,
+      url: ctx.url,
+    },
+    code,
+    handle,
+    taskId: ctx.taskId || '',
+    silent,
+  })
+}
+
+async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', ojVerdict = '', ojSubmissionUrl = '', note = '' } = {}) {
+  const ctx = activeIdeContext
+  if (!ctx) return { ok: false, error: '当前没有锁定的题目' }
+  const check = ctx.lastCheck || {}
+  const res = await backendApi('/ide/submit-record', 'POST', {
+    taskId: ctx.taskId || '',
+    problemId: ctx.problemId || ctx.code,
+    mode: ojVerdict ? 'local+oj' : 'local',
+    localVerdict: check.localVerdict || 'AC',
+    passedSamples: check.passedCount || 0,
+    totalSamples: check.totalCount || 0,
+    findingsCount: check.findingsCount || 0,
+    reviewSummary: check.reviewSummary || '',
+    ojPlatform,
+    ojVerdict,
+    ojSubmissionUrl,
+    minutes: null,
+    markCompleted: !!markCompleted,
+    note: note || '',
+  })
+  companion.broadcastIdeEvent('tasks-updated', {
+    problemId: ctx.problemId,
+    taskId: ctx.taskId,
+    taskUpdated: !!res.taskUpdated,
+    ojVerdict,
+  })
+  if (mainWin && !mainWin.isDestroyed()) {
+    mainWin.webContents.send('desktop:navigate-action', { type: 'refresh-state' })
+  }
+  return res
+}
+
+function startIdeWorkspaceWatcher() {
+  if (ideWorkspaceWatcher) {
+    try {
+      ideWorkspaceWatcher.close()
+    } catch {
+      // ignore
+    }
+    ideWorkspaceWatcher = null
+  }
+  try {
+    fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+    ideWorkspaceWatcher = fs.watch(ideWorkspaceRoot, { recursive: true }, (_eventType, filename) => {
+      if (!filename || !/\.(cpp|cc|cxx)$/i.test(filename)) return
+      const fullPath = path.join(ideWorkspaceRoot, filename)
+      clearTimeout(ideWorkspaceDebounce)
+      ideWorkspaceDebounce = setTimeout(() => {
+        if (!fs.existsSync(fullPath)) return
+        // If VS Code plugin is actively managing this same file, let plugin updates win; still refresh disk content
+        void hydrateIdeContext({
+          filePath: fullPath,
+          dirty: false,
+          editor: companion.getIdeClientCount() > 0 ? 'vscode' : 'workspace',
+        })
+      }, 260)
+    })
+  } catch {
+    // ignore watch error on platforms lacking recursive watch
+  }
+}
+
+const ojSubmitter = createOjSubmitter({
+  iconPath: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+  backendApi,
+  onStatus(status) {
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.showInactive()
+      petWin.webContents.send('pet:oj-status', status)
+    }
+    companion.broadcastIdeEvent('oj-status', status)
+  },
+  async onVerdict(verdict) {
+    try {
+      await recordSubmitToBackend({
+        markCompleted: !!verdict.accepted,
+        ojPlatform: verdict.platform,
+        ojVerdict: verdict.verdict,
+        ojSubmissionUrl: verdict.submissionUrl || '',
+      })
+    } catch {
+      // ignore record error, still notify pet
+    }
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.showInactive()
+      petWin.webContents.send('pet:oj-verdict', verdict)
+    }
+    companion.broadcastIdeEvent('oj-verdict', verdict)
+  },
+})
+
+const companion = createCompanionServer({
+  onProblem(problem) {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('companion:problem', problem)
+    }
+    if (petWin && !petWin.isDestroyed()) {
+      petWin.showInactive()
+      petWin.webContents.send('pet:coach-event', {
+        type: 'companion-captured',
+        problem,
+      })
+    }
+  },
+  async ideHandler({ method, pathname, body, sseClientCount }) {
+    if (pathname === '/ide/health' && method === 'GET') {
+      return {
+        ok: true,
+        service: 'xunlian-ide-bridge',
+        workspaceRoot: ideWorkspaceRoot,
+        ideClients: sseClientCount,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+        lastSubmitOutcome,
+      }
+    }
+    if (pathname === '/ide/tasks' && method === 'GET') {
+      const data = await backendApi('/ide/tasks', 'GET')
+      return {
+        ...data,
+        workspaceRoot: ideWorkspaceRoot,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+      }
+    }
+    const stmtMatch = pathname.match(/^\/ide\/problem\/([^/]+)\/statement$/)
+    if (stmtMatch && method === 'GET') {
+      const key = decodeURIComponent(stmtMatch[1])
+      return await backendApi(`/ide/problems/${encodeURIComponent(key)}/statement`, 'GET')
+    }
+    if (pathname === '/ide/open' && method === 'POST') {
+      if (!body?.problemId) {
+        const err = new Error('缺少 problemId')
+        err.statusCode = 400
+        throw err
+      }
+      if (body.workspaceRoot && typeof body.workspaceRoot === 'string') {
+        ideWorkspaceRoot = body.workspaceRoot
+        startIdeWorkspaceWatcher()
+      }
+      return await openProblemWorkspace({
+        problemId: body.problemId,
+        taskId: body.taskId || '',
+        launchVsCode: false,
+        rootDir: body.workspaceRoot || ideWorkspaceRoot,
+        overwrite: !!body.overwrite,
+        templateId: body.templateId || '',
+      })
+    }
+    if (pathname === '/ide/templates' && method === 'GET') {
+      return { ok: true, ...templateStore.list() }
+    }
+    if (pathname === '/ide/templates' && method === 'POST') {
+      const res = templateStore.saveTemplate(body || {})
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    const delTplMatch = pathname.match(/^\/ide\/templates\/([^/]+)$/)
+    if (delTplMatch && method === 'DELETE') {
+      const id = decodeURIComponent(delTplMatch[1])
+      const res = templateStore.deleteTemplate(id)
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/default-starter' && method === 'POST') {
+      const res = templateStore.setDefaultStarter(body || {})
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/reset' && method === 'POST') {
+      const res = templateStore.resetOfficialTemplate(body?.id || '')
+      companion.broadcastIdeEvent('templates-updated', { activeStarterId: res.data.activeStarterId })
+      return res
+    }
+    if (pathname === '/ide/templates/render-starter' && method === 'POST') {
+      const problem = body?.problem || (activeIdeContext ? {
+        id: activeIdeContext.problemId,
+        platform: activeIdeContext.platform,
+        code: activeIdeContext.code,
+        title: activeIdeContext.title,
+        url: activeIdeContext.url,
+      } : { id: 'CF-474-B', platform: 'CF', code: '474B', title: 'Worms', url: 'https://codeforces.com/problemset/problem/474/B' })
+      const rendered = templateStore.renderStarterCode({
+        problem,
+        taskId: body?.taskId || activeIdeContext?.taskId || '',
+        templateId: body?.templateId || '',
+      })
+      return { ok: true, ...rendered }
+    }
+    if (pathname === '/ide/active' && method === 'POST') {
+      if (body?.clear) {
+        activeIdeContext = null
+        broadcastIdeContext()
+        return { ok: true, activeContext: null }
+      }
+      const hydrated = await hydrateIdeContext({ ...body, editor: body?.editor || 'vscode' })
+      return { ok: true, activeContext: sanitizeIdeContext(hydrated) }
+    }
+    if (pathname === '/ide/active' && method === 'GET') {
+      return {
+        ok: true,
+        activeContext: sanitizeIdeContext(activeIdeContext),
+        lastSubmitOutcome,
+      }
+    }
+    if (pathname === '/ide/save-ack' && method === 'POST') {
+      const resolver = pendingSaveResolvers.get(body?.requestId)
+      if (resolver) resolver(body)
+      return { ok: true }
+    }
+    if (pathname === '/ide/workspace-root' && method === 'POST') {
+      if (body?.rootDir && typeof body.rootDir === 'string') {
+        ideWorkspaceRoot = body.rootDir
+        startIdeWorkspaceWatcher()
+      }
+      return { ok: true, workspaceRoot: ideWorkspaceRoot }
+    }
+    const err = new Error(`未知 IDE 桥接路径: ${pathname}`)
+    err.statusCode = 404
+    throw err
+  },
+})
+
+const singleInstance = app.requestSingleInstanceLock()
+if (!singleInstance) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    showMainWindow()
+  })
+}
+
+function probeBackend() {
+  return new Promise((resolve) => {
+    const req = http.get(BASE_URL + '/api/ide/runtime', { timeout: 1200 }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        resolve('occupied')
+        return
+      }
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', part => {
+        if (body.length < 2048) body += part.slice(0, 2048 - body.length)
+      })
+      res.on('error', () => resolve('occupied'))
+      res.on('end', () => {
+        try {
+          const state = JSON.parse(body)
+          resolve(state.desktopProtocol === 'client-evidence-v1' && state.stressWorkbench === true ? 'ready' : 'occupied')
+        } catch {
+          resolve('occupied')
+        }
+      })
+    })
+    req.on('error', err => resolve(err.code === 'ECONNREFUSED' ? 'free' : 'occupied'))
+    req.on('timeout', () => { req.destroy(); resolve('occupied') })
+  })
+}
+
+async function ensureBackend() {
+  const initial = await probeBackend()
+  if (initial === 'ready') return true
+  if (initial === 'occupied') return false
+  if (!fs.existsSync(JAR_PATH)) {
+    console.error('Backend JAR not found:', JAR_PATH)
+    return false
+  }
+  const javaExe = process.env.XUNLIAN_JAVA_EXE || 'java'
+  backendProc = spawn(javaExe, ['-jar', JAR_PATH, '--server.port=' + PORT, '--server.address=127.0.0.1'], {
+    cwd: ROOT_DIR,
+    stdio: SMOKE_HIDDEN ? 'inherit' : 'ignore',
+    windowsHide: true,
+  })
+  backendProc.on('exit', () => { backendProc = null })
+  backendProc.on('error', err => { console.error('Backend launch:', err.message); backendProc = null })
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 500))
+    if (!backendProc) return false
+    if (await probeBackend() === 'ready') return true
+  }
+  return false
+}
+function parseOjClipboard(raw) {
+  const text = String(raw || '').trim()
+  if (!text || text.length > 360) return null
+  const cf = text.match(/https?:\/\/(?:www\.)?codeforces\.com\/(?:problemset\/problem|contest)\/(\d+)\/(?:problem\/)?([A-Za-z]\d?)/i)
+  if (cf) {
+    return {
+      source: 'Codeforces',
+      code: `${cf[1]}${cf[2].toUpperCase()}`,
+      url: cf[0],
+      name: `CF ${cf[1]}${cf[2].toUpperCase()}`,
+    }
+  }
+  const lg = text.match(/https?:\/\/(?:www\.)?luogu\.com\.cn\/problem\/([A-Za-z0-9_]+)/i)
+  if (lg) {
+    return {
+      source: '洛谷',
+      code: lg[1].toUpperCase(),
+      url: lg[0],
+      name: `洛谷 ${lg[1].toUpperCase()}`,
+    }
+  }
+  const atc = text.match(/https?:\/\/atcoder\.jp\/contests\/([^/\s]+)\/tasks\/([^/?#\s]+)/i)
+  if (atc) {
+    return {
+      source: 'AtCoder',
+      code: atc[2].toUpperCase(),
+      url: atc[0],
+      name: `AtCoder ${atc[2].toUpperCase()}`,
+    }
+  }
+  return null
+}
+
+function startClipboardWatcher() {
+  try {
+    lastClipboardText = clipboard.readText() || ''
+  } catch {
+    lastClipboardText = ''
+  }
+  clipboardTimer = setInterval(() => {
+    let text = ''
+    try {
+      text = clipboard.readText() || ''
+    } catch {
+      return
+    }
+    if (!text || text === lastClipboardText) return
+    lastClipboardText = text
+    const detected = parseOjClipboard(text)
+    if (!detected) return
+    latestClipboardProblem = { ...detected, detectedAt: new Date().toISOString() }
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('clipboard:problem', latestClipboardProblem)
+    }
+    if (petWin && !petWin.isDestroyed() && petWin.isVisible()) {
+      petWin.webContents.send('pet:coach-event', {
+        type: 'oj-detected',
+        problem: latestClipboardProblem,
+      })
+    }
+  }, 1200)
+}
+
+function createMainWindow() {
+  mainWin = new BrowserWindow({
+    width: 1380,
+    height: 890,
+    show: !SMOKE_HIDDEN,
+    minWidth: 1020,
+    minHeight: 680,
+    frame: false,
+    title: '循练 · ACM 竞赛训练客户端',
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    autoHideMenuBar: true,
+    backgroundColor: '#eef2f7',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-main.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  mainWin.loadURL(BASE_URL)
+
+  mainWin.on('maximize', () => {
+    if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('window:maximized-changed', true)
+  })
+  mainWin.on('unmaximize', () => {
+    if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('window:maximized-changed', false)
+  })
+
+  mainWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      shell.openExternal(url)
+    }
+    return { action: 'deny' }
+  })
+
+  mainWin.on('close', (event) => {
+    if (!quitting) {
+      event.preventDefault()
+      mainWin.hide()
+      if (petWin && !petWin.isDestroyed()) {
+        petWin.showInactive()
+        petWin.webContents.send('pet:coach-event', {
+          type: 'notice',
+          text: `主窗已收到托盘，按 ${spotlightShortcut} 可随时呼出全局指令岛～`,
+        })
+      }
+    }
+  })
+
+  mainWin.on('closed', () => {
+    mainWin = null
+  })
+}
+
+function createSpotlightWindow() {
+  spotlightWin = new BrowserWindow({
+    width: 660,
+    height: 458,
+    show: false,
+    frame: false,
+    transparent: true,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-spotlight.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  spotlightWin.setAlwaysOnTop(true, 'floating')
+  spotlightWin.loadFile(path.join(__dirname, 'spotlight.html'))
+
+  spotlightWin.on('blur', () => {
+    if (spotlightWin && !spotlightWin.isDestroyed() && spotlightWin.isVisible()) {
+      spotlightWin.hide()
+    }
+  })
+
+  spotlightWin.on('closed', () => {
+    spotlightWin = null
+  })
+}
+
+function toggleSpotlightWindow(forceShow) {
+  if (!spotlightWin || spotlightWin.isDestroyed()) {
+    createSpotlightWindow()
+  }
+  const shouldShow = typeof forceShow === 'boolean' ? forceShow : !spotlightWin.isVisible()
+  if (!shouldShow) {
+    spotlightWin.hide()
+    return
+  }
+  const cursor = screen.getCursorScreenPoint()
+  const display = screen.getDisplayNearestPoint(cursor)
+  const work = display.workArea
+  const [w] = spotlightWin.getSize()
+  const x = Math.round(work.x + (work.width - w) / 2)
+  const y = Math.round(work.y + Math.min(110, work.height * 0.14))
+  spotlightWin.setPosition(x, y)
+  spotlightWin.show()
+  spotlightWin.focus()
+  spotlightWin.webContents.send('spotlight:shown', {
+    shortcut: spotlightShortcut,
+    clipboardProblem: latestClipboardProblem,
+  })
+}
+
+function defaultPetBounds() {
+  const work = screen.getPrimaryDisplay().workArea
+  const width = 376
+  const height = 548
+  return {
+    width,
+    height,
+    x: Math.round(work.x + work.width - width - 16),
+    y: Math.round(work.y + work.height - height - 8),
+  }
+}
+
+function notifyPetVisibility() {
+  const visible = !!(petWin && !petWin.isDestroyed() && petWin.isVisible())
+  if (mainWin && !mainWin.isDestroyed()) {
+    mainWin.webContents.send('desktop:pet-visibility', visible)
+  }
+}
+
+function createPetWindow() {
+  const bounds = defaultPetBounds()
+  petWin = new BrowserWindow({
+    ...bounds,
+    show: !SMOKE_HIDDEN,
+    transparent: true,
+    frame: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-pet.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  petWin.setAlwaysOnTop(true, 'screen-saver')
+  petWin.setIgnoreMouseEvents(true, { forward: true })
+  petWin.loadFile(path.join(__dirname, 'pet.html'))
+  petWin.on('show', notifyPetVisibility)
+  petWin.on('hide', notifyPetVisibility)
+  petWin.on('closed', () => {
+    petWin = null
+    notifyPetVisibility()
+  })
+}
+
+function showMainWindow(hash = '') {
+  if (!mainWin || mainWin.isDestroyed()) {
+    createMainWindow()
+  }
+  if (hash) {
+    mainWin.loadURL(`${BASE_URL}/#${hash.replace(/^#/, '')}`)
+  }
+  if (mainWin.isMinimized()) mainWin.restore()
+  mainWin.show()
+  mainWin.focus()
+}
+
+function dispatchMainAction(payload) {
+  showMainWindow()
+  const sendNow = () => {
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWin.webContents.send('desktop:navigate-action', payload)
+    }
+  }
+  if (mainWin.webContents.isLoading()) {
+    mainWin.webContents.once('did-finish-load', sendNow)
+  } else {
+    sendNow()
+  }
+}
+
+function togglePetWindow() {
+  if (!petWin || petWin.isDestroyed()) {
+    createPetWindow()
+    return
+  }
+  if (petWin.isVisible()) {
+    petWin.hide()
+  } else {
+    petWin.showInactive()
+  }
+}
+
+function resetPetPosition() {
+  if (!petWin || petWin.isDestroyed()) {
+    createPetWindow()
+    return
+  }
+  const b = defaultPetBounds()
+  petWin.setPosition(b.x, b.y)
+  petWin.webContents.send('pet:edge-state', 'none')
+  petWin.showInactive()
+}
+
+function registerHotkeys() {
+  const candidates = ['Alt+Space', 'CommandOrControl+Shift+Space']
+  for (const acc of candidates) {
+    try {
+      if (globalShortcut.register(acc, () => toggleSpotlightWindow())) {
+        spotlightShortcut = acc
+        break
+      }
+    } catch {
+      // try next shortcut
+    }
+  }
+  try {
+    globalShortcut.register('CommandOrControl+Shift+M', () => togglePetWindow())
+  } catch {
+    // ignore optional pet hotkey collision
+  }
+}
+
+function stopFileWatcher() {
+  if (activeWatcher) {
+    try {
+      activeWatcher.close()
+    } catch {
+      // ignore
+    }
+    activeWatcher = null
+  }
+  clearTimeout(watchDebounce)
+  watchedPath = ''
+}
+
+function createTray() {
+  const icon = fs.existsSync(TRAY_PATH)
+    ? nativeImage.createFromPath(TRAY_PATH)
+    : fs.existsSync(ICON_PATH)
+      ? nativeImage.createFromPath(ICON_PATH).resize({ width: 20, height: 20 })
+      : nativeImage.createEmpty()
+  tray = new Tray(icon)
+  tray.setToolTip('循练 · ACM 桌面客户端与毛怪伴侣')
+
+  const buildMenu = () =>
+    Menu.buildFromTemplate([
+      { label: '打开循练主窗口', click: () => showMainWindow() },
+      { label: `全局指令岛 (${spotlightShortcut})`, click: () => toggleSpotlightWindow(true) },
+      { label: '打开本地 g++ 对拍台', click: () => dispatchMainAction({ type: 'drawer', drawer: 'runner' }) },
+      { type: 'separator' },
+      { label: '预先登录 Codeforces (保持助交登录态)', click: () => ojSubmitter.openLoginPage('CF') },
+      { label: '预先登录洛谷 (保持助交登录态)', click: () => ojSubmitter.openLoginPage('LG') },
+      {
+        label: '打开本地 IDE 训练工作区文件夹',
+        click: () => {
+          fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+          shell.openPath(ideWorkspaceRoot)
+        },
+      },
+      { type: 'separator' },
+      { label: '显示 / 隐藏毛怪桌宠', click: () => togglePetWindow() },
+      { label: '毛怪回到桌面右下角', click: () => resetPetPosition() },
+      {
+        label: '让毛怪举气球打招呼',
+        click: () => {
+          if (petWin && !petWin.isDestroyed()) {
+            petWin.showInactive()
+            petWin.webContents.send('pet:coach-event', {
+              type: 'celebrate',
+              text: '毛怪报到！举着 AC 气球随时待命～',
+            })
+          }
+        },
+      },
+      { type: 'separator' },
+      {
+        label: '退出循练',
+        click: () => {
+          quitting = true
+          app.quit()
+        },
+      },
+    ])
+
+  tray.setContextMenu(buildMenu())
+  tray.on('click', () => showMainWindow())
+}
+
+/* ==================== IPC Handlers ==================== */
+ipcMain.on('window:minimize', () => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.minimize()
+})
+ipcMain.on('window:toggle-maximize', () => {
+  if (!mainWin || mainWin.isDestroyed()) return
+  if (mainWin.isMaximized()) mainWin.unmaximize()
+  else mainWin.maximize()
+})
+ipcMain.on('window:close', () => {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.close()
+})
+ipcMain.handle('window:is-maximized', () => !!(mainWin && !mainWin.isDestroyed() && mainWin.isMaximized()))
+
+ipcMain.on('desktop:toggle-pet', () => togglePetWindow())
+ipcMain.handle('desktop:pet-visible', () => !!(petWin && !petWin.isDestroyed() && petWin.isVisible()))
+ipcMain.on('desktop:open-spotlight', () => toggleSpotlightWindow(true))
+ipcMain.handle('desktop:spotlight-shortcut', () => spotlightShortcut)
+
+ipcMain.on('desktop:notify-event', (_event, payload) => {
+  if (petWin && !petWin.isDestroyed()) {
+    petWin.webContents.send('pet:coach-event', payload || { type: 'celebrate' })
+  }
+})
+
+ipcMain.on('spotlight:hide', () => {
+  if (spotlightWin && !spotlightWin.isDestroyed()) spotlightWin.hide()
+})
+ipcMain.handle('spotlight:context', () => ({
+  shortcut: spotlightShortcut,
+  clipboardProblem: latestClipboardProblem,
+}))
+ipcMain.on('spotlight:action', (_event, payload) => {
+  if (spotlightWin && !spotlightWin.isDestroyed()) spotlightWin.hide()
+  dispatchMainAction(payload)
+})
+
+/* ==================== Local Runner & Companion IPC ==================== */
+ipcMain.handle('runner:toolchains', () => detectToolchains())
+ipcMain.handle('runner:run', async (_event, req) => {
+  const res = await runSamples(req || {})
+  if (res.ok && res.allPassed && petWin && !petWin.isDestroyed()) {
+    petWin.webContents.send('pet:coach-event', {
+      type: 'celebrate',
+      text: `本地对拍全部 ${res.totalCount} 组样例 AC！快去提交拿绿气球！`,
+    })
+  }
+  return res
+})
+
+ipcMain.handle('runner:stress', async (_event, req) => {
+  const res = await runStressTest(req || {})
+  if (petWin && !petWin.isDestroyed()) {
+    if (res.ok && res.allPassed) {
+      petWin.webContents.send('pet:coach-event', {
+        type: 'celebrate',
+        text: `暴力随机对拍 ${res.totalRounds} 组零反例全通过！可以放心交题啦！`,
+      })
+    } else if (res.ok && res.hackCase) {
+      petWin.webContents.send('pet:coach-event', {
+        type: 'notice',
+        text: `第 ${res.hackCase.round} 组抓到 Hack 反例 (${res.hackCase.verdict})！省下一发罚时！`,
+      })
+    }
+  }
+  return res
+})
+
+ipcMain.handle('runner:pick-file', async () => {
+  const result = await dialog.showOpenDialog(mainWin || undefined, {
+    title: '选择本地代码文件进行实时对拍',
+    properties: ['openFile'],
+    filters: [
+      { name: 'ACM 源码', extensions: ['cpp', 'cc', 'cxx', 'c', 'py', 'java'] },
+      { name: '所有文件', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || !result.filePaths.length) return null
+  const filePath = result.filePaths[0]
+  const content = fs.readFileSync(filePath, 'utf8')
+  const ext = path.extname(filePath).toLowerCase()
+  const language = ext === '.py' ? 'python' : ext === '.java' ? 'java' : 'cpp'
+  return { path: filePath, name: path.basename(filePath), content, language }
+})
+
+ipcMain.handle('runner:read-file', (_event, filePath) => {
+  if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) return null
+  return { path: filePath, content: fs.readFileSync(filePath, 'utf8') }
+})
+
+ipcMain.handle('runner:watch-file', (_event, filePath) => {
+  stopFileWatcher()
+  if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) {
+    return { watching: false, path: '' }
+  }
+  watchedPath = filePath
+  try {
+    activeWatcher = fs.watch(filePath, () => {
+      clearTimeout(watchDebounce)
+      watchDebounce = setTimeout(() => {
+        try {
+          if (!fs.existsSync(watchedPath)) return
+          const content = fs.readFileSync(watchedPath, 'utf8')
+          if (mainWin && !mainWin.isDestroyed()) {
+            mainWin.webContents.send('runner:file-changed', {
+              path: watchedPath,
+              name: path.basename(watchedPath),
+              content,
+              updatedAt: new Date().toISOString(),
+            })
+          }
+        } catch {
+          // ignore transient editor save lock
+        }
+      }, 180)
+    })
+    return { watching: true, path: watchedPath }
+  } catch (err) {
+    return { watching: false, path: '', error: err.message }
+  }
+})
+
+ipcMain.handle('runner:unwatch-file', () => {
+  stopFileWatcher()
+  return { watching: false }
+})
+
+ipcMain.handle('companion:status', () => companion.getStatus())
+ipcMain.handle('companion:simulate', () => companion.simulateDemoCapture())
+
+/* ==================== Pet IPC ==================== */
+ipcMain.on('pet:set-ignore-mouse', (_event, ignore) => {
+  if (petWin && !petWin.isDestroyed()) {
+    petWin.setIgnoreMouseEvents(!!ignore, { forward: true })
+  }
+})
+
+ipcMain.on('pet:drag-start', () => {
+  if (!petWin || petWin.isDestroyed()) return
+  const cursor = screen.getCursorScreenPoint()
+  const [winX, winY] = petWin.getPosition()
+  dragAnchor = { dx: cursor.x - winX, dy: cursor.y - winY }
+})
+
+ipcMain.on('pet:drag-move', () => {
+  if (!petWin || petWin.isDestroyed() || !dragAnchor) return
+  const cursor = screen.getCursorScreenPoint()
+  petWin.setPosition(Math.round(cursor.x - dragAnchor.dx), Math.round(cursor.y - dragAnchor.dy))
+})
+
+ipcMain.on('pet:drag-end', () => {
+  dragAnchor = null
+  if (!petWin || petWin.isDestroyed()) return
+  const [x, y] = petWin.getPosition()
+  const [w, h] = petWin.getSize()
+  const display = screen.getDisplayNearestPoint({ x: x + w / 2, y: y + h / 2 })
+  const work = display.workArea
+  let edge = 'none'
+  if (x + w >= work.x + work.width - 24) {
+    edge = 'right'
+    petWin.setPosition(work.x + work.width - w + 10, Math.min(Math.max(y, work.y), work.y + work.height - h))
+  } else if (x <= work.x + 24) {
+    edge = 'left'
+    petWin.setPosition(work.x - 10, Math.min(Math.max(y, work.y), work.y + work.height - h))
+  }
+  petWin.webContents.send('pet:edge-state', edge)
+})
+
+ipcMain.on('pet:open-main', (_event, hash) => showMainWindow(hash))
+ipcMain.on('pet:action', (_event, payload) => dispatchMainAction(payload))
+ipcMain.on('pet:hide', () => {
+  if (petWin && !petWin.isDestroyed()) petWin.hide()
+})
+ipcMain.on('pet:open-external', (_event, url) => {
+  if (typeof url === 'string' && (url.startsWith('http://') || url.startsWith('https://'))) {
+    shell.openExternal(url)
+  }
+})
+
+ipcMain.handle('pet:api', async (_event, { path: apiPath, method, body }) => {
+  return await backendApi(apiPath, method || 'GET', body)
+})
+
+ipcMain.handle('pet:ide-context', () => sanitizeIdeContext(activeIdeContext))
+
+ipcMain.handle('pet:open-in-ide', async (_event, payload) => {
+  if (!payload?.problemId) return { ok: false, error: '缺少 problemId' }
+  return await openProblemWorkspace({
+    problemId: payload.problemId,
+    taskId: payload.taskId || '',
+    launchVsCode: payload.launchVsCode !== false,
+  })
+})
+
+ipcMain.handle('pet:submit-check', async (_event, payload) => {
+  return await runPetSubmitCheck(payload || {})
+})
+
+ipcMain.handle('pet:launch-oj', async (_event, opts) => {
+  return await launchOjSubmitFromPet(opts || {})
+})
+
+ipcMain.handle('pet:show-oj-window', () => {
+  return ojSubmitter.showWindow()
+})
+
+ipcMain.handle('pet:record-complete', async (_event, payload) => {
+  return await recordSubmitToBackend({
+    markCompleted: payload?.markCompleted !== false,
+    ojPlatform: payload?.ojPlatform || '',
+    ojVerdict: payload?.ojVerdict || '',
+    ojSubmissionUrl: payload?.ojSubmissionUrl || '',
+    note: payload?.note || '',
+  })
+})
+
+ipcMain.handle('pet:oj-login', (_event, platform) => {
+  return ojSubmitter.openLoginPage(platform || 'CF')
+})
+
+ipcMain.on('pet:open-workspace-dir', () => {
+  fs.mkdirSync(ideWorkspaceRoot, { recursive: true })
+  shell.openPath(ideWorkspaceRoot)
+})
+
+app.whenReady().then(async () => {
+  if (!(await ensureBackend())) {
+    const message = '无法启动本地客户端后端，或端口已被其他版本占用。请检查 Java 和端口 ' + PORT + '。'
+    if (SMOKE_HIDDEN) console.error(message)
+    else dialog.showErrorBox('循练启动失败', message)
+    app.quit()
+    return
+  }
+  companion.start()
+  if (!SMOKE_HIDDEN) {
+    startIdeWorkspaceWatcher()
+    registerHotkeys()
+    startClipboardWatcher()
+    createTray()
+  }
+  createMainWindow()
+  createPetWindow()
+  createSpotlightWindow()
+})
+
+app.on('will-quit', () => {
+  globalShortcut.unregisterAll()
+  clearInterval(clipboardTimer)
+  stopFileWatcher()
+  if (ideWorkspaceWatcher) {
+    try {
+      ideWorkspaceWatcher.close()
+    } catch {
+      // ignore
+    }
+    ideWorkspaceWatcher = null
+  }
+  ojSubmitter.close()
+  companion.stop()
+})
+
+app.on('before-quit', () => {
+  quitting = true
+  if (backendProc && !backendProc.killed) {
+    try {
+      backendProc.kill()
+    } catch {
+      // ignore
+    }
+  }
+})
+
+app.on('window-all-closed', () => {
+  if (quitting) app.quit()
+})

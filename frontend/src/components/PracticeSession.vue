@@ -5,7 +5,7 @@ import CounterexampleLab from './CounterexampleLab.vue'
 import StressWorkbench from './StressWorkbench.vue'
 import type { Problem, SyncJob } from '../types'
 
-const props = defineProps<{ taskId: string; username: string; syncStatus: SyncJob['status']; aiConfigured: boolean }>()
+const props = defineProps<{ taskId: string; username: string; syncStatus: SyncJob['status']; aiConfigured: boolean; openStress?: boolean }>()
 const emit = defineEmits<{ back: []; sync: []; saved: []; practice: [taskId: string] }>()
 interface Attempt { id: number; verdict: string; createdAt: number }
 interface View {
@@ -290,7 +290,7 @@ onUnmounted(() => clearInterval(timer))
       </header>
 
       <CounterexampleLab v-if="detail.problem.id === 'CF-706-B'" :task-id="taskId" :username="username" :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'" @practice="emit('practice', $event)" />
-      <StressWorkbench :task-id="taskId" :username="username" :problem-code="detail.problem.code" :ai-configured="aiConfigured" />
+      <StressWorkbench :task-id="taskId" :username="username" :problem-code="detail.problem.code" :ai-configured="aiConfigured" :initial-open="openStress" />
       <div class="practice-columns">
         <section v-if="!detail.practice.finishedAt || reports.length || detail.practice.hints.length" class="panel practice-card practice-coach">
           <template v-if="!detail.practice.finishedAt">

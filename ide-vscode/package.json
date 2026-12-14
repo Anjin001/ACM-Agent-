@@ -1,0 +1,167 @@
+{
+  "name": "xunlian-acm-ide",
+  "displayName": "循练 ACM · 训练题与毛怪桌宠联动",
+  "description": "在 VS Code 中直接浏览循练本周训练计划与题面，支持自定义 C++ 初始化模板与官方算法模板库，实时同步桌面端毛怪桌宠一键本地评测与提交 Codeforces / 洛谷。",
+  "version": "0.1.0",
+  "publisher": "xunlian",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "xunlian-sidebar",
+          "title": "循练 ACM",
+          "icon": "media/xunlian-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "xunlian-sidebar": [
+        {
+          "id": "xunlian.planTasks",
+          "name": "本周训练计划"
+        },
+        {
+          "id": "xunlian.templates",
+          "name": "C++ 模板库"
+        },
+        {
+          "id": "xunlian.upsolving",
+          "name": "待补题队列 (Upsolving)"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "xunlian.refreshTasks",
+        "title": "刷新训练计划",
+        "category": "循练",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "xunlian.openProblem",
+        "title": "打开题目与 C++ 模板",
+        "category": "循练"
+      },
+      {
+        "command": "xunlian.openWorkspaceFolder",
+        "title": "在当前窗口打开训练工作区",
+        "category": "循练",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "xunlian.reconnect",
+        "title": "重新连接循练桌面端与毛怪",
+        "category": "循练",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "xunlian.openTemplateEditor",
+        "title": "打开 C++ 模板管理器 / 编辑初始化模板",
+        "category": "循练",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "xunlian.createTemplate",
+        "title": "新建自定义 C++ 模板",
+        "category": "循练",
+        "icon": "$(add)"
+      },
+      {
+        "command": "xunlian.insertTemplate",
+        "title": "插入模板到当前光标处",
+        "category": "循练",
+        "icon": "$(insert)"
+      },
+      {
+        "command": "xunlian.setDefaultStarter",
+        "title": "设为开始作答初始化模板",
+        "category": "循练",
+        "icon": "$(star-full)"
+      },
+      {
+        "command": "xunlian.applyStarterToCurrentFile",
+        "title": "用当前初始化模板重置本题代码",
+        "category": "循练",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "xunlian.refreshTemplates",
+        "title": "刷新模板库",
+        "category": "循练",
+        "icon": "$(refresh)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "xunlian.refreshTasks",
+          "when": "view == xunlian.planTasks || view == xunlian.upsolving",
+          "group": "navigation"
+        },
+        {
+          "command": "xunlian.openWorkspaceFolder",
+          "when": "view == xunlian.planTasks",
+          "group": "navigation"
+        },
+        {
+          "command": "xunlian.createTemplate",
+          "when": "view == xunlian.templates",
+          "group": "navigation"
+        },
+        {
+          "command": "xunlian.openTemplateEditor",
+          "when": "view == xunlian.templates",
+          "group": "navigation"
+        },
+        {
+          "command": "xunlian.refreshTemplates",
+          "when": "view == xunlian.templates",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "xunlian.insertTemplate",
+          "when": "view == xunlian.templates && viewItem == xunlianSnippet",
+          "group": "inline"
+        },
+        {
+          "command": "xunlian.setDefaultStarter",
+          "when": "view == xunlian.templates && viewItem == xunlianStarter",
+          "group": "inline"
+        },
+        {
+          "command": "xunlian.applyStarterToCurrentFile",
+          "when": "view == xunlian.templates && (viewItem == xunlianStarter || viewItem == xunlianStarterDefault)",
+          "group": "inline"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "循练 ACM",
+      "properties": {
+        "xunlian.bridgeUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:10043",
+          "description": "循练桌面客户端本地 IDE 桥接地址"
+        },
+        "xunlian.workspaceRoot": {
+          "type": "string",
+          "default": "",
+          "description": "自定义本地算法训练工作区目录（留空则使用桌面端默认目录 ~/xunlian-ide-workspace）"
+        }
+      }
+    }
+  }
+}

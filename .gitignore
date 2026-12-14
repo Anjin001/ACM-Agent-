@@ -18,3 +18,4 @@ output/
 *.db-shm
 Thumbs.db
 .DS_Store
+desktop/.runtime/

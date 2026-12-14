@@ -49,6 +49,23 @@ public class CoachStore {
             seedDemoCodeWorkspace(demo.id());
             seedDemoMemory(demo.id());
         }
+        Account demo = accountByName("demo");
+        if (demo != null) {
+            seedCuratedTemplates(demo.id());
+            Integer demoSubs = db.queryForObject(
+                    "SELECT COUNT(*) FROM cf_submissions WHERE user_id=?", Integer.class, demo.id());
+            if (demoSubs == null || demoSubs == 0) {
+                Snapshot snap = snapshot(demo.id());
+                save(demo.id(), snap.revision(), demoWorkspace());
+                seedDemoCfSubmissions(demo.id());
+                Integer cwCount = db.queryForObject(
+                        "SELECT COUNT(*) FROM code_workspaces WHERE user_id=?", Integer.class, demo.id());
+                if (cwCount == null || cwCount == 0) seedDemoCodeWorkspace(demo.id());
+                Integer obsCount = db.queryForObject(
+                        "SELECT COUNT(*) FROM observations WHERE user_id=?", Integer.class, demo.id());
+                if (obsCount == null || obsCount == 0) seedDemoMemory(demo.id());
+            }
+        }
     }
 
     public Account accountByName(String username) {
@@ -199,6 +216,80 @@ public class CoachStore {
 
     public Set<String> solved(long userId, String handle) {
         return new HashSet<>(db.queryForList("SELECT DISTINCT problem_id FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?) AND verdict='OK'", String.class, userId, handle));
+    }
+
+    /** 补题清单：在 CF 上有提交记录但从未 AC 的题目，按最近提交时间倒序，便于赛后补题。 */
+    public List<UpsolvingItem> upsolving(long userId, String handle, Workspace workspace) {
+        if (handle == null || handle.isBlank() || workspace.sync.syncedAt == null || !handle.equalsIgnoreCase(workspace.sync.handle)) {
+            return List.of();
+        }
+        Set<String> accepted = solved(userId, handle);
+        Set<String> inPlan = new HashSet<>();
+        if (workspace.plan != null) {
+            workspace.plan.tasks.forEach(task -> inPlan.add(task.problemId));
+        }
+        List<Submission> all = db.query("""
+                SELECT submission_id,problem_id,verdict,submitted_at FROM cf_submissions
+                WHERE user_id=? AND LOWER(handle)=LOWER(?)
+                ORDER BY submitted_at DESC, submission_id DESC
+                """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
+                userId, handle);
+        Map<String, List<Submission>> grouped = new LinkedHashMap<>();
+        for (Submission s : all) {
+            if (accepted.contains(s.problemId())) continue;
+            grouped.computeIfAbsent(s.problemId(), key -> new ArrayList<>()).add(s);
+        }
+        List<UpsolvingItem> items = new ArrayList<>();
+        for (Map.Entry<String, List<Submission>> entry : grouped.entrySet()) {
+            List<Submission> rows = entry.getValue();
+            Submission latest = rows.get(0);
+            items.add(new UpsolvingItem(
+                    catalogById.get(entry.getKey()),
+                    entry.getKey(),
+                    rows.size(),
+                    latest.verdict(),
+                    latest.createdAt(),
+                    inPlan.contains(entry.getKey())));
+        }
+        return items;
+    }
+
+    /** 生成最近 N 天（默认 91 天 = 13 周）的每日活跃热力图数据，合并 CF 提交与站内复盘。 */
+    public List<ActivityDay> activityHeatmap(long userId, String handle, Workspace workspace, int days) {
+        ZoneId zone = ZoneId.of("Asia/Shanghai");
+        LocalDate today = LocalDate.now(zone);
+        LocalDate startDate = today.minusDays(days - 1L);
+        long startEpoch = startDate.atStartOfDay(zone).toEpochSecond();
+        Map<String, int[]> counts = new LinkedHashMap<>();
+        for (int i = 0; i < days; i++) {
+            counts.put(startDate.plusDays(i).toString(), new int[3]); // [cfSub, cfAc, review]
+        }
+        if (handle != null && !handle.isBlank() && workspace.sync.syncedAt != null && handle.equalsIgnoreCase(workspace.sync.handle)) {
+            db.query("""
+                    SELECT verdict, submitted_at FROM cf_submissions
+                    WHERE user_id=? AND LOWER(handle)=LOWER(?) AND submitted_at>=?
+                    """, rs -> {
+                String date = Instant.ofEpochSecond(rs.getLong("submitted_at")).atZone(zone).toLocalDate().toString();
+                int[] bucket = counts.get(date);
+                if (bucket != null) {
+                    bucket[0]++;
+                    if ("OK".equals(rs.getString("verdict"))) bucket[1]++;
+                }
+            }, userId, handle, startEpoch);
+        }
+        for (Feedback fb : workspace.feedback) {
+            if (fb.createdAt == null || fb.createdAt.isBlank()) continue;
+            try {
+                String date = Instant.parse(fb.createdAt).atZone(zone).toLocalDate().toString();
+                int[] bucket = counts.get(date);
+                if (bucket != null) bucket[2]++;
+            } catch (Exception ignored) {
+                // ignore malformed legacy timestamps
+            }
+        }
+        List<ActivityDay> result = new ArrayList<>(days);
+        counts.forEach((date, arr) -> result.add(new ActivityDay(date, arr[0], arr[1], arr[2])));
+        return result;
     }
 
     public synchronized void saveSync(long userId, String handle, List<Submission> submissions, SyncInfo info) {
@@ -382,30 +473,68 @@ public class CoachStore {
         return assessment;
     }
 
-    /** 为演示学员写入一批 CF 公开提交，覆盖复盘涉及的题目，让「CF 已做题」与旁证可展示。 */
+    /** 为演示学员写入一批横跨近半年的 CF 公开提交，覆盖 8 大领域、多段位难度与赛后补题样本。 */
     private void seedDemoCfSubmissions(long demoId) {
         // 每行：题目ID、提交次数、是否最终通过（1 通过 / 0 未通过）、提交间隔天数（相对今天往前）。
         String[][] rows = {
-                {"CF-706-B", "2", "1", "28"},
-                {"CF-1016-B", "1", "1", "27"},
-                {"CF-1100-B", "1", "1", "26"},
-                {"CF-1003-C", "1", "1", "25"},
-                {"CF-1029-A", "2", "1", "24"},
-                {"CF-227-A", "3", "1", "23"},
-                {"CF-1065-B", "2", "1", "22"},
-                {"CF-1037-C", "1", "1", "21"},
-                {"CF-1234-B2", "2", "1", "20"},
-                {"CF-1037-A", "4", "1", "19"},
-                {"CF-1096-B", "3", "1", "18"},
-                {"CF-1271-C", "1", "1", "17"},
-                {"CF-1176-C", "1", "1", "16"},
-                {"CF-1178-B", "2", "1", "15"},
-                {"CF-1249-B2", "5", "1", "14"},
-                {"CF-1307-B", "2", "1", "13"},
-                {"CF-1182-B", "3", "1", "12"},
-                {"CF-1007-A", "1", "1", "11"},
+                {"CF-1850-E", "1", "1", "0"},
+                {"CF-1985-F", "2", "1", "0"},
+                {"CF-1742-E", "2", "1", "1"},
+                {"CF-1324-D", "2", "0", "1"},
+                {"CF-455-A", "4", "0", "2"},
+                {"CF-1926-C", "1", "1", "2"},
+                {"CF-1352-C", "1", "1", "3"},
+                {"CF-279-B", "3", "0", "4"},
+                {"CF-1915-E", "2", "1", "4"},
+                {"CF-1873-E", "1", "1", "5"},
+                {"CF-520-B", "2", "0", "6"},
+                {"CF-20-C", "3", "0", "8"},
+                {"CF-1950-E", "2", "1", "9"},
                 {"CF-474-B", "1", "1", "10"},
-                {"CF-279-B", "1", "0", "9"},
+                {"CF-1007-A", "1", "1", "11"},
+                {"CF-1182-B", "3", "1", "12"},
+                {"CF-1307-B", "2", "1", "13"},
+                {"CF-1249-B2", "5", "1", "14"},
+                {"CF-1178-B", "2", "1", "15"},
+                {"CF-1176-C", "1", "1", "16"},
+                {"CF-1271-C", "1", "1", "17"},
+                {"CF-1096-B", "3", "1", "18"},
+                {"CF-1037-A", "4", "1", "19"},
+                {"CF-1234-B2", "2", "1", "20"},
+                {"CF-1037-C", "1", "1", "21"},
+                {"CF-1065-B", "2", "1", "22"},
+                {"CF-227-A", "3", "1", "23"},
+                {"CF-1029-A", "2", "1", "24"},
+                {"CF-1003-C", "1", "1", "25"},
+                {"CF-1100-B", "1", "1", "26"},
+                {"CF-1016-B", "1", "1", "27"},
+                {"CF-706-B", "2", "1", "28"},
+                {"CF-1353-D", "3", "1", "33"},
+                {"CF-580-C", "2", "1", "35"},
+                {"CF-489-C", "2", "1", "38"},
+                {"CF-1850-F", "1", "1", "41"},
+                {"CF-1363-B", "2", "1", "44"},
+                {"CF-1829-E", "1", "1", "47"},
+                {"CF-466-C", "3", "1", "51"},
+                {"CF-1800-D", "2", "1", "54"},
+                {"CF-1475-C", "2", "1", "58"},
+                {"CF-1791-E", "1", "1", "62"},
+                {"CF-1703-F", "2", "1", "67"},
+                {"CF-1692-E", "2", "1", "72"},
+                {"CF-1365-D", "4", "1", "76"},
+                {"CF-1669-F", "1", "1", "81"},
+                {"CF-1538-C", "2", "1", "86"},
+                {"CF-1520-D", "1", "1", "93"},
+                {"CF-1360-D", "2", "1", "98"},
+                {"CF-1343-C", "1", "1", "105"},
+                {"CF-1374-C", "1", "1", "112"},
+                {"CF-489-B", "2", "1", "119"},
+                {"CF-492-B", "1", "1", "126"},
+                {"CF-230-B", "2", "1", "134"},
+                {"CF-4-C", "1", "1", "141"},
+                {"CF-189-A", "2", "1", "148"},
+                {"CF-368-B", "1", "1", "156"},
+                {"CF-580-A", "1", "1", "163"},
         };
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
         long base = today.atTime(20, 0).atZone(ZoneId.of("Asia/Shanghai")).toEpochSecond();
@@ -417,7 +546,9 @@ public class CoachStore {
             int daysAgo = Integer.parseInt(row[3]);
             for (int attempt = 0; attempt < attempts; attempt++) {
                 boolean last = attempt == attempts - 1;
-                String verdict = accepted && last ? "OK" : (attempt == 0 ? "WRONG_ANSWER" : "TIME_LIMIT_EXCEEDED");
+                String failVerdict = (daysAgo % 3 == 0) ? "TIME_LIMIT_EXCEEDED"
+                        : (daysAgo % 3 == 2 && last) ? "RUNTIME_ERROR" : "WRONG_ANSWER";
+                String verdict = accepted && last ? "OK" : (attempt == 0 ? "WRONG_ANSWER" : failVerdict);
                 long submittedAt = base - daysAgo * 86400L - (attempts - attempt) * 180L;
                 db.update("INSERT INTO cf_submissions(user_id,handle,submission_id,problem_id,verdict,submitted_at) VALUES(?,?,?,?,?,?)",
                         demoId, "DemoLearner", seq++, problemId, verdict, submittedAt);
@@ -494,6 +625,98 @@ public class CoachStore {
                     UUID.randomUUID().toString(), demoId, row[0], row[1], null,
                     Instant.ofEpochSecond(now - eventSeq * 3600).toString());
             eventSeq++;
+        }
+    }
+
+    /** 预置 4 套面向 ACM 选手的经典阶梯训练方案（幂等写入），避免本机启动方案库空荡荡。 */
+    private void seedCuratedTemplates(long demoId) {
+        String createdAt = "2026-11-01T08:00:00Z";
+        record Spec(String id, String title, String description, List<String> topics, int level, int uses,
+                    String[][] tasks) {}
+        List<Spec> specs = List.of(
+                new Spec(
+                        "curated-cf-binary-twopointers",
+                        "CF 1100–1400 二分与双指针稳步周训",
+                        "聚焦单调性判定、二分答案与滑动窗口双指针，适合刚突破 1200 分、想稳定 AC Div.2 B/C 的选手。",
+                        List.of("二分", "双指针", "模拟"),
+                        1200,
+                        18,
+                        new String[][]{
+                                {"CF-706-B", "0", "30", "基础有序数组 upper_bound 判定，热身边界写法。"},
+                                {"LG-P2249", "1", "35", "手写二分查找首个出现位置，杜绝死循环。"},
+                                {"CF-474-B", "2", "35", "前缀和 + 二分定位区间，经典入门组合。"},
+                                {"CF-1742-E", "3", "40", "前缀最大值维护单调性后二分回答询问。"},
+                                {"CF-279-B", "4", "45", "双指针维护合法连续子段长度，体会 O(n) 优化。"},
+                                {"CF-1324-D", "5", "50", "不等式移项转化 + 排序二分/双指针计数。"},
+                        }),
+                new Spec(
+                        "curated-dp-foundation",
+                        "动态规划入门与状态设计六题",
+                        "从线性递推、01 背包过渡到值域 DP 与构造贪心，重点训练状态定义与转移方程推导。",
+                        List.of("动态规划", "贪心", "背包DP"),
+                        1300,
+                        24,
+                        new String[][]{
+                                {"CF-580-A", "0", "25", "最长非降连续子段，熟悉最简线性状态。"},
+                                {"LG-P1048", "1", "35", "标准 01 背包模型与一维滚动数组压缩。"},
+                                {"CF-368-B", "2", "35", "后缀递推维护不同元素计数，反向扫描思维。"},
+                                {"CF-189-A", "3", "40", "完全背包/可行性 DP，注意非法状态初始化为 -INF。"},
+                                {"CF-455-A", "4", "50", "值域转换后的打家劫舍 DP，经典必刷题。"},
+                                {"CF-489-C", "5", "50", "按位贪心与可行性剪枝结合，处理边界极值。"},
+                        }),
+                new Spec(
+                        "curated-graph-search",
+                        "搜索、树上遍历与最短路核心冲刺",
+                        "涵盖网格 BFS/DFS、回溯剪枝、树上状态传递及堆优化 Dijkstra，对应蓝桥省赛与 ICPC 签到到铜牌题。",
+                        List.of("搜索", "图论", "最短路", "树上遍历"),
+                        1500,
+                        15,
+                        new String[][]{
+                                {"LG-P1162", "0", "35", "网格外围 Flood Fill 标记边界连通块。"},
+                                {"LG-P1025", "1", "40", "整数划分回溯搜索，体会上下界可行性剪枝。"},
+                                {"CF-520-B", "2", "40", "状态图 BFS 求最少操作步数，兼顾逆向贪心。"},
+                                {"CF-580-C", "3", "45", "树上 DFS 传递连续状态，注意叶子节点特判。"},
+                                {"LG-P4779", "4", "50", "堆优化 Dijkstra 标准板子，检查 long long 与重边。"},
+                                {"CF-20-C", "5", "60", "Dijkstra 最短路并还原完整路径，检验代码实现力。"},
+                        }),
+                new Spec(
+                        "curated-ds-string",
+                        "数据结构与字符串高频套题",
+                        "涵盖并查集、括号栈、哈希转化、前缀后缀与线段树/KMP 模板，适合赛前巩固常用数据结构手感。",
+                        List.of("数据结构", "字符串", "并查集", "线段树", "KMP"),
+                        1400,
+                        12,
+                        new String[][]{
+                                {"LG-P3367", "0", "30", "路径压缩并查集标准实现与连通性查询。"},
+                                {"CF-1374-C", "1", "30", "括号序列贪心平衡度分析，O(n) 一次扫描。"},
+                                {"CF-1520-D", "2", "35", "移项构造 a[i]-i 哈希计数，注意答案爆 int。"},
+                                {"CF-1363-B", "3", "40", "枚举分割点 + 前后缀 0/1 计数最小修改次数。"},
+                                {"LG-P3372", "4", "55", "带懒标记的区间加线段树，核对 pushdown 顺序。"},
+                                {"LG-P3375", "5", "55", "KMP 前缀函数与失配指针，手推 border 数组。"},
+                        }));
+        for (Spec spec : specs) {
+            Integer exists = db.queryForObject("SELECT COUNT(*) FROM plan_templates WHERE id=?", Integer.class, spec.id());
+            if (exists != null && exists > 0) continue;
+            Plan plan = new Plan();
+            plan.weekStart = LocalDate.now(ZoneId.of("Asia/Shanghai")).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString();
+            plan.createdAt = createdAt;
+            plan.dailyMinutes = new ArrayList<>(List.of(45, 60, 45, 60, 60, 90, 0));
+            plan.explanation = spec.description();
+            for (String[] row : spec.tasks()) {
+                if (!catalogById.containsKey(row[0])) continue;
+                Task task = new Task();
+                task.id = UUID.randomUUID().toString();
+                task.problemId = row[0];
+                task.day = Integer.parseInt(row[1]);
+                task.minutes = Integer.parseInt(row[2]);
+                task.status = "todo";
+                task.reason = row[3];
+                plan.tasks.add(task);
+            }
+            if (plan.tasks.isEmpty()) continue;
+            db.update("INSERT INTO plan_templates(id,author_id,author,title,description,topics,level,plan,use_count,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    spec.id(), demoId, "循练精选", spec.title(), spec.description(),
+                    encode(spec.topics()), spec.level(), encode(plan), spec.uses(), createdAt);
         }
     }
 }

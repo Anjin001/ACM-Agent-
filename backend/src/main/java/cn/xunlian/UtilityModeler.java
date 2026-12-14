@@ -131,19 +131,26 @@ public class UtilityModeler {
                         problem == null ? item.minutes : problem.minutes);
                 if ("independent".equals(item.outcome)) independent++;
             }
-            result.add(new UtilityBucket(entry.getKey(), rows.size(), utility,
+            double avg = rows.isEmpty() ? 0 : utility / rows.size();
+            result.add(new UtilityBucket(entry.getKey(), rows.size(), avg,
                     rows.isEmpty() ? 0 : (double) independent / rows.size()));
         }
         return result;
     }
 
-    /** 用最近两段趋势比较判断上升/下降/持平；样本太少时按 0 处理。 */
+    /** 用最近半段与前半段周均效用比较判断上升/下降/持平；2 周时直接比较最新周与前一周。 */
     private int slope(List<UtilityBucket> trend) {
         if (trend.size() < 2) return 0;
         int n = trend.size();
-        double recent = trend.get(n - 1).utility() + (n >= 2 ? trend.get(n - 2).utility() : 0);
-        double earlier = trend.get(0).utility() + (n >= 2 ? trend.get(1).utility() : 0);
-        double delta = recent - earlier;
+        double delta;
+        if (n == 2) {
+            delta = trend.get(1).utility() - trend.get(0).utility();
+        } else {
+            int split = n / 2;
+            double earlier = trend.subList(0, split).stream().mapToDouble(UtilityBucket::utility).average().orElse(0);
+            double recent = trend.subList(n - split, n).stream().mapToDouble(UtilityBucket::utility).average().orElse(0);
+            delta = recent - earlier;
+        }
         if (delta > 0.05) return 1;
         if (delta < -0.05) return -1;
         return 0;

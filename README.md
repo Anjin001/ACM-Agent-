@@ -238,3 +238,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start.ps1
 在个人账号下进入「周训练计划 → 试用反例检查（CF706B）」，或者打开计划里的 CF706B 单题陪练，使用「检查程序输出」。系统核对你在自己的环境里运行程序后贴回的输出，不执行源码，也不让模型猜正确答案。详见 [快速上手](docs/evidence-quickstart.md)。
 
 同一个单题陪练页也可打开 [自动对拍与压测](docs/stress-workbench.md)：导入或生成 C++ 程序、审查后隔离运行，查看首个反例和本地资源测量。
+
+## 桌面客户端和自动对拍
+
+双击「启动桌面客户端.bat」启动桌面窗口和毛怪，默认使用本机 18082。见 [合并版启动说明](docs/desktop-integration.md)。
