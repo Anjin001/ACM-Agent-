@@ -8,7 +8,6 @@ final class CounterexamplePack {
     static final String LEGACY_VERSION = "cf706b-budget-v1";
     static final String VERSION = "cf706b-batch-v2";
     static final String SOURCE = "CF-706-B";
-    static final String TARGET = "CF-279-B";
 
     enum Cause {
         STRICT_LIMIT("把刚好等于预算当作超预算"),

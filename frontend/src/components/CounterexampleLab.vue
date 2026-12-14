@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 
 const props = defineProps<{ taskId: string; username: string; lab?: boolean }>()
-const emit = defineEmits<{ retest: [] }>()
+const emit = defineEmits<{ practice: [taskId: string] }>()
 interface Check {
   status: 'match' | 'unattributed' | 'compatible'
   expected: number[]; actual: number[]; witnessNumbers: number[]; contrastNumbers: number[]
@@ -11,10 +11,15 @@ interface Check {
 interface Card {
   version: string; inputs: { number: number; input: string }[]; ordering: 'history' | 'fixed'
   batchInput?: string; queryBudgets: number[]
-  check?: Check; hypothesis?: string; confirmedAt?: number; canQueue: boolean
+  check?: Check; hypothesis?: string; confirmedAt?: number
   repair?: { actual: number[]; differences: number[]; checkedAt: number }
 }
-const path = '/transfer/probes/' + encodeURIComponent(props.taskId)
+const path = '/counterexamples/probes/' + encodeURIComponent(props.taskId)
+const history = ref<{ taskId: string; cause?: string; state: string; createdAt: number }[]>()
+function loadHistory(event: Event) {
+  if (!(event.currentTarget as HTMLDetailsElement).open || history.value) return
+  void run(async () => { history.value = await api<typeof history.value>('/counterexamples/history') })
+}
 const localKey = 'xunlian:probe-output:' + encodeURIComponent(props.username) + ':' + encodeURIComponent(props.taskId)
 const card = ref<Card>()
 const ready = ref(false)
@@ -107,18 +112,13 @@ function confirm(confirmed: boolean) {
     card.value = await api<Card>(path + '/confirm', 'POST', { confirmed })
   })
 }
-function queue() {
-  return run(async () => {
-    await api('/transfer/retest/queue/' + encodeURIComponent(props.taskId), 'POST', {})
-    emit('retest')
-  })
-}
 </script>
 
 <template>
   <details class="panel evidence-panel" :open="opened" @toggle="opened = ($event.currentTarget as HTMLDetailsElement).open">
-    <summary><strong>反例实验室</strong><small>一次运行，定位输出差异</small></summary>
+    <summary><strong>检查程序输出</strong><small>用本题的反例排查 WA</small></summary>
     <div class="evidence-body">
+      <p class="fineprint">在你自己的环境里跑 C++，把输出贴回来。这里用内置参考答案核对，不运行你的代码。</p>
       <p v-if="error" role="alert" class="practice-alert">{{ error }}</p>
       <p v-if="message" role="status" class="fineprint">{{ message }}</p>
       <p v-if="!ready && busy" role="status">正在准备测试……</p>
@@ -159,7 +159,6 @@ function queue() {
           <p v-if="card.repair">{{ card.repair.differences.length ? '修改后仍有 ' + card.repair.differences.length + ' 项不一致。' : '修改后这份输入的输出全部一致。' }} 原始反例仍保留。</p>
           <div v-if="first && !repairing" class="practice-actions">
             <button class="button secondary" type="button" :disabled="busy" @click="startRepair">修好后再核对</button>
-            <button v-if="card.canQueue" class="button primary" type="button" :disabled="busy" @click="queue">安排换题复测</button>
           </div>
           <template v-if="card.hypothesis && !card.confirmedAt">
             <button class="text-button" type="button" :disabled="busy" @click="confirm(true)">我已核对代码，确认并记住</button>
@@ -178,6 +177,17 @@ function queue() {
           </details>
         </section>
       </template>
+      <details @toggle="loadHistory">
+        <summary>以前的反例记录</summary>
+        <p v-if="history && !history.some(row => row.taskId !== taskId)" class="fineprint">暂无其他记录。</p>
+        <ul v-else-if="history">
+          <li v-for="row in history.filter(item => item.taskId !== taskId)" :key="row.taskId">
+            <button class="text-button" type="button" @click="emit('practice', row.taskId)">
+              {{ new Date(row.createdAt).toLocaleDateString() }} · {{ row.cause || (row.state === 'match' ? '未发现输出差异' : '错因未确认') }}
+            </button>
+          </li>
+        </ul>
+      </details>
     </div>
   </details>
 </template>

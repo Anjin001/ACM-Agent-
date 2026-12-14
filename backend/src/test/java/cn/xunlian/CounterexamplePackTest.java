@@ -68,17 +68,6 @@ class CounterexamplePackTest {
         }
     }
 
-    @Test void targetCaseActuallyDiscriminatesAndAcceptsAnyTiedOptimalWindow() {
-        var p = TransferStudyController.prompt();
-        assertThat(TransferStudyController.best(p, false)).containsExactly(3,2,4);
-        assertThat(TransferStudyController.best(p, true)[0]).isEqualTo(2);
-        var tie = new TransferStudyController.Prompt("tie", List.of(4,4,4), 8);
-        assertThat(TransferStudyController.grade(tie, new TransferStudyController.Answer(2,2,3,true),true,0).outcome())
-                .isEqualTo("target_pass");
-        assertThat(TransferStudyController.grade(p, new TransferStudyController.Answer(3,2,4,false),false,0).outcome())
-                .isEqualTo("inconclusive");
-    }
-
     @Test void batchedInputCanBeRunOnceAndPreservesAllNamedDistinctions() {
         var probes = ordered(VERSION, null);
         assertThat(batchInput(probes)).isEqualTo("5\n2 4 4 5 9\n6\n1\n6\n2\n4\n5\n9\n");
@@ -90,9 +79,6 @@ class CounterexamplePackTest {
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> parseOutput("0 4 WA 1 3 4",6));
         org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> parseOutput("0 4 0 1 3",6));
         assertThat(check(probes, parseOutput("0 4 -1 1 3 4",6)).status()).isEqualTo("unattributed");
-        var p = TransferStudyController.prompt(TransferStudyController.Target.WATER);
-        assertThat(TransferStudyController.bestHeight(p,false)).isEqualTo(4);
-        assertThat(TransferStudyController.bestHeight(p,true)).isEqualTo(3);
     }
 
     @Test void aFinishedCompetitorStillMakesAnOldOverlapAmbiguous() {

@@ -5,7 +5,7 @@ import CounterexampleLab from './CounterexampleLab.vue'
 import type { Problem, SyncJob } from '../types'
 
 const props = defineProps<{ taskId: string; username: string; syncStatus: SyncJob['status']; aiConfigured: boolean }>()
-const emit = defineEmits<{ back: []; sync: []; saved: []; retest: [] }>()
+const emit = defineEmits<{ back: []; sync: []; saved: []; practice: [taskId: string] }>()
 interface Attempt { id: number; verdict: string; createdAt: number }
 interface View {
   problem: Problem
@@ -288,7 +288,7 @@ onUnmounted(() => clearInterval(timer))
         <a class="button secondary" :href="detail.problem.url" target="_blank" rel="noopener noreferrer">去原站做题 ↗</a>
       </header>
 
-      <CounterexampleLab v-if="detail.problem.id === 'CF-706-B'" :task-id="taskId" :username="username" :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'" @retest="emit('retest')" />
+      <CounterexampleLab v-if="detail.problem.id === 'CF-706-B'" :task-id="taskId" :username="username" :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'" @practice="emit('practice', $event)" />
       <div class="practice-columns">
         <section v-if="!detail.practice.finishedAt || reports.length || detail.practice.hints.length" class="panel practice-card practice-coach">
           <template v-if="!detail.practice.finishedAt">

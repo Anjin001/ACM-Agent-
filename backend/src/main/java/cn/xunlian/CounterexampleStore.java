@@ -1,6 +1,8 @@
 package cn.xunlian;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
@@ -10,20 +12,21 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.util.LinkedHashMap;
 
-/** Separate projection: unrevealed assessment data never leaves via /api/state or plan exports. */
+/** Private per-account evidence, outside /api/state and shared plan exports. */
 @Repository
-class TransferStudyStore {
+class CounterexampleStore {
     static final class Study {
-        public LinkedHashMap<String, TransferStudyController.Entry> entries = new LinkedHashMap<>();
-        public TransferStudyController.Retest retest;
-        public java.util.Set<TransferStudyController.Target> seen = new java.util.HashSet<>();
-        public java.util.List<TransferStudyController.Retest> finished = new java.util.ArrayList<>();
+        public LinkedHashMap<String, CounterexampleController.Entry> entries = new LinkedHashMap<>();
+        // Preserve older databases without exposing or using retired hand-trace data.
+        @JsonInclude(JsonInclude.Include.NON_NULL) public JsonNode retest;
+        @JsonInclude(JsonInclude.Include.NON_NULL) public JsonNode seen;
+        @JsonInclude(JsonInclude.Include.NON_NULL) public JsonNode finished;
     }
     record Read(long revision, Study study) {}
 
     private final JdbcTemplate db;
     private final ObjectMapper json;
-    TransferStudyStore(JdbcTemplate db, ObjectMapper json) { this.db = db; this.json = json; }
+    CounterexampleStore(JdbcTemplate db, ObjectMapper json) { this.db = db; this.json = json; }
 
     Read read(long user) {
         return db.query("SELECT revision, payload FROM transfer_study WHERE user_id=?",

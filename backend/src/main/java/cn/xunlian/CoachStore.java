@@ -146,11 +146,6 @@ public class CoachStore {
         return new HashSet<>(db.queryForList("SELECT DISTINCT problem_id FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)", String.class, userId, handle));
     }
 
-    public boolean hasAttemptedProblem(long userId, String problemId) {
-        return db.queryForObject("SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND problem_id=?",
-                Long.class, userId, problemId) > 0;
-    }
-
     public Map<String, long[]> acceptedStats(long userId, String handle) {
         Map<String, long[]> result = new HashMap<>();
         db.query("SELECT problem_id,MIN(submitted_at) AS first_ac,MAX(submitted_at) AS last_ac,COUNT(*) AS ac_count FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?) AND verdict='OK' GROUP BY problem_id", rs -> {

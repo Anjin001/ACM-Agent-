@@ -43,7 +43,6 @@ import TopicsPage from './components/TopicsPage.vue'
 import CfSyncPage from './components/CfSyncPage.vue'
 import TopicPicker from './components/TopicPicker.vue'
 import PracticeSession from './components/PracticeSession.vue'
-import TransferRetest from './components/TransferRetest.vue'
 import PlanTemplates from './components/PlanTemplates.vue'
 import { api, ApiError } from './api'
 import type {
@@ -64,7 +63,6 @@ type Page =
   | 'plan'
   | 'templates'
   | 'practice'
-  | 'retest'
   | 'topics'
   | 'library'
   | 'cf'
@@ -81,7 +79,6 @@ const navigation = [
   { id: 'cf' as Page, label: 'CF 已做题', icon: Link2 },
   { id: 'ability' as Page, label: '能力评估', icon: ChartNoAxesColumnIncreasing },
   { id: 'review' as Page, label: '训练复盘', icon: NotebookPen },
-  { id: 'retest' as Page, label: '跨题复测', icon: Target },
   { id: 'code' as Page, label: '教练工作台', icon: Code2 },
 ]
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -248,11 +245,11 @@ function readPracticeId(): string {
 function readPage(): Page {
   if (readPracticeId()) return 'practice'
   const hash = location.hash.replace('#', '')
+  if (hash === 'retest') return 'plan'
   return [
     'dashboard',
     'plan',
     'templates',
-    'retest',
     'topics',
     'library',
     'cf',
@@ -1115,6 +1112,7 @@ onUnmounted(() => {
               </p>
             </div>
             <div class="heading-actions">
+              <button class="button secondary" type="button" :disabled="!!busy" @click="openCounterexampleLab">试用反例检查（CF706B）</button>
               <button class="button outline" :disabled="!plan" @click="exportPlan">
                 <Download :size="16" />导出</button
               ><button class="button primary" :disabled="!!busy" @click="generate">
@@ -1279,9 +1277,8 @@ onUnmounted(() => {
           @back="navigate('plan')"
           @sync="syncCf('incremental')"
           @saved="refreshPracticeState"
-          @retest="navigate('retest')"
+          @practice="enterPractice"
         />
-        <TransferRetest v-if="page === 'retest'" :key="state.username" :demo="!!state.demo" :username="state.username" @plan="navigate('plan')" @login="modal = 'auth'" @lab="openCounterexampleLab" @practice="enterPractice" />
         <TopicsPage
           v-if="page === 'topics'"
           :state="state"

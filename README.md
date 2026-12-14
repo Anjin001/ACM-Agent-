@@ -233,6 +233,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Start.ps1
 
 验证结果：前端 `vue-tsc` 与 `vite build` 通过；后端 `mvn verify` 通过（28 项测试，0 失败）；打包后的 JAR 实际启动后，`/api/bootstrap`、`/api/problems`、`/api/learning`、`/api/memory`、`/api/profile/model`、`/api/plan/generate` 均返回 200，题库 11582 道、84 个专题；`code-review` 的 9 项测试全部通过。详见 `docs/验收记录.md` 的「合并版本复验」一节。
 
-## 反例实验与跨题复测
+## 单题反例检查
 
-在个人账号下进入「跨题复测 → 打开反例实验题」，展开陪练页的「反例实验室」。输入你自己的运行输出，系统用固定的参考规则找差异；你确认错因后，才会进入记忆或安排手算复测。详见 [快速上手](docs/evidence-quickstart.md) 和 [十轮迭代与验收记录](docs/evidence-iteration.md)。
+在个人账号下进入「周训练计划 → 试用反例检查（CF706B）」，或者打开计划里的 CF706B 单题陪练，使用「检查程序输出」。系统核对你在自己的环境里运行程序后贴回的输出，不执行源码，也不让模型猜正确答案。详见 [快速上手](docs/evidence-quickstart.md)。
