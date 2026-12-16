@@ -147,6 +147,49 @@ export interface ChallengeResult {
   explanation: string
   createdAt: string
 }
+export interface PetBalloonSkin {
+  id: string
+  name: string
+  rankLabel: string
+  unlockLevel: number
+  unlocked: boolean
+}
+export interface PetStageInfo {
+  stage: number
+  name: string
+  subtitle: string
+  minLevel: number
+  unlocked: boolean
+}
+export interface PetLog {
+  action: 'earn' | 'feed' | string
+  deltaFish: number
+  deltaExp: number
+  reason: string
+  createdAt: string
+}
+export interface PetView {
+  fish: number
+  totalFishEarned: number
+  totalFishFed: number
+  exp: number
+  level: number
+  levelExp: number
+  nextLevelExp: number
+  progress: number
+  stage: number
+  stageName: string
+  stageSubtitle: string
+  nextStageLevel: number | null
+  energy: number
+  theme: 'dark' | 'light'
+  balloonColor: string
+  lastFedAt: string
+  rewardedCount: number
+  balloonSkins: PetBalloonSkin[]
+  stages: PetStageInfo[]
+  recentLogs: PetLog[]
+}
 export interface AppState {
   revision: number
   workspace: Workspace
@@ -160,6 +203,7 @@ export interface AppState {
   topics: Topic[]
   catalogTotal: number
   cfSolvedIds: string[]
+  pet?: PetView
 }
 
 export interface Topic {

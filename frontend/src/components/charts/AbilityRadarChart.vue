@@ -2,12 +2,19 @@
 import { computed, ref } from 'vue'
 import type { AbilityArea } from '../../types'
 
-const props = defineProps<{ areas: AbilityArea[] }>()
+const props = defineProps<{ areas: AbilityArea[]; highlightedArea?: string | null }>()
 const emit = defineEmits<{
   'select-area': [areaName: string]
+  'hover-area': [areaName: string | null]
 }>()
 
 const activeIdx = ref<number | null>(null)
+const effectiveIdx = computed(() => {
+  if (activeIdx.value !== null) return activeIdx.value
+  if (!props.highlightedArea) return null
+  const idx = props.areas.findIndex((a) => a.name === props.highlightedArea)
+  return idx >= 0 ? idx : null
+})
 const size = 320
 const cx = size / 2
 const cy = size / 2
@@ -68,7 +75,7 @@ const cfPolygon = computed(() => {
 
 const hasReviewData = computed(() => props.areas.some((a) => a.level !== null))
 const hasCfData = computed(() => props.areas.some((a) => a.cfReferenceLevel !== null || a.level !== null))
-const activeArea = computed(() => (activeIdx.value !== null ? props.areas[activeIdx.value] : null))
+const activeArea = computed(() => (effectiveIdx.value !== null ? props.areas[effectiveIdx.value] : null))
 </script>
 
 <template>
@@ -110,7 +117,7 @@ const activeArea = computed(() => (activeIdx.value !== null ? props.areas[active
           :x2="axis.outer.x"
           :y2="axis.outer.y"
           class="radar-axis"
-          :class="{ highlighted: activeIdx === axis.idx }"
+          :class="{ highlighted: effectiveIdx === axis.idx }"
         />
         <polygon v-if="hasCfData" :points="cfPolygon" class="radar-poly-cf" />
         <polygon v-if="hasReviewData" :points="reviewPolygon" class="radar-poly-review" />
@@ -119,12 +126,12 @@ const activeArea = computed(() => (activeIdx.value !== null ? props.areas[active
           v-for="axis in axes"
           :key="'p-' + axis.area.name"
           class="radar-node"
-          @mouseenter="activeIdx = axis.idx"
-          @mouseleave="activeIdx = null"
+          @mouseenter="activeIdx = axis.idx; emit('hover-area', axis.area.name)"
+          @mouseleave="activeIdx = null; emit('hover-area', null)"
           @click="emit('select-area', axis.area.name)"
         >
           <circle
-            v-if="axis.effective > 0 && activeIdx === axis.idx"
+            v-if="axis.effective > 0 && effectiveIdx === axis.idx"
             :cx="point(axis.idx, areas.length, axis.effective / 5).x"
             :cy="point(axis.idx, areas.length, axis.effective / 5).y"
             r="10"
@@ -134,7 +141,7 @@ const activeArea = computed(() => (activeIdx.value !== null ? props.areas[active
             v-if="axis.effective > 0"
             :cx="point(axis.idx, areas.length, axis.effective / 5).x"
             :cy="point(axis.idx, areas.length, axis.effective / 5).y"
-            :r="activeIdx === axis.idx ? 5.5 : 4"
+            :r="effectiveIdx === axis.idx ? 5.5 : 4"
             :class="axis.area.level !== null ? 'dot-review' : 'dot-cf'"
           />
           <text
@@ -143,7 +150,7 @@ const activeArea = computed(() => (activeIdx.value !== null ? props.areas[active
             text-anchor="middle"
             dominant-baseline="middle"
             class="radar-label"
-            :class="{ highlighted: activeIdx === axis.idx }"
+            :class="{ highlighted: effectiveIdx === axis.idx }"
           >
             {{ axis.area.name }}
           </text>

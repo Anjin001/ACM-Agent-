@@ -400,9 +400,13 @@ public class PracticeController {
         Task t = task(w, id);
         if (t != null) t.status = f.outcome;
         w.feedback.removeIf(old -> id.equals(old.taskId) && p.problemId.equals(old.problemId));
-        f.causes = memory.observeFeedback(user, f, store.problem(p.problemId));
+        Problem solvedProblem = store.problem(p.problemId);
+        f.causes = memory.observeFeedback(user, f, solvedProblem);
         w.feedback.add(f);
         w.proposal = null;
+        boolean passed = "accepted".equals(p.verdict);
+        boolean hasNotes = !note.isBlank() || !mistake.isBlank() || !cause.isBlank();
+        PetService.rewardForSolve(w, solvedProblem, p.problemId, "单题陪练通过", passed, hasNotes);
         store.save(user, snap.revision(), w);
         memory.event(user, "feedback", "完成单题陪练复盘");
         return view(user, w, p);

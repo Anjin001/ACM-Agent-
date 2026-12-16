@@ -20,16 +20,39 @@ const idePillMeta = document.getElementById('ide-pill-meta')
 const ideSubmitBtn = document.getElementById('ide-submit-btn')
 const ideSubmitLabel = document.getElementById('ide-submit-label')
 
+const levelupRing = document.getElementById('levelup-ring')
+const balloonBadgeText = document.getElementById('balloon-badge-text')
+const mpLvPill = document.getElementById('mp-lv-pill')
+const mpStageName = document.getElementById('mp-stage-name')
+const mpExpText = document.getElementById('mp-exp-text')
+const mpExpFill = document.getElementById('mp-exp-fill')
+const mpQuickFeed = document.getElementById('mp-quick-feed')
+const mpFishCount = document.getElementById('mp-fish-count')
+const hudLv = document.getElementById('hud-lv')
+const hudFishCount = document.getElementById('hud-fish-count')
+const hudExpFill = document.getElementById('hud-exp-fill')
+const dockFishBadge = document.getElementById('dock-fish-badge')
+const petMicroHud = document.getElementById('pet-micro-hud')
+const petNextEvo = document.getElementById('pet-next-evo')
+const petStagesGrid = document.getElementById('pet-stages-grid')
+const petBalloonLabel = document.getElementById('pet-balloon-label')
+const petBalloonRow = document.getElementById('pet-balloon-row')
+const petTotalStat = document.getElementById('pet-total-stat')
+const petLogsList = document.getElementById('pet-logs-list')
+
+const STAGE_ICONS = ['🐾', '🤓', '🦸', '👑']
+
 let currentState = null
+let petState = null
 let upsolving = []
 let profileModel = null
 let activeIdeContext = null
 let submittingNow = false
+let feedingNow = false
 let activeTab = 'today'
 let panelOpen = false
 let bubbleTimer = null
 let moodTimer = null
-let treatsFed = 0
 let dragging = false
 let pointerDown = false
 let downX = 0
@@ -39,7 +62,7 @@ let pokeIdx = 0
 let rapidPokes = []
 
 const pokeQuotes = [
-  '别光戳我，赶紧过一道题给 AC 气球充气呀！',
+  '别光戳我，赶紧过一道题给毛怪赚小鱼干呀！',
   '毛怪提醒：数组开够了吗？long long 开了吗？多测清空了吗？',
   '卡壳了可以按 Alt+Space 呼出全局指令岛，或者右键找我！',
   '摸头一次 +10% 灵感！祝你下一发直接 AC！',
@@ -77,9 +100,21 @@ function updateMouseIgnore(event) {
 }
 window.addEventListener('mousemove', updateMouseIgnore, { passive: true })
 
-/* ==================== Mood Chain & Speech Bubble ==================== */
+/* ==================== Mood Chain, Fish Toss & Celebration FX ==================== */
+const ALL_MOODS = [
+  'mood-idle',
+  'mood-happy',
+  'mood-thinking',
+  'mood-sleepy',
+  'mood-shy',
+  'mood-puffed',
+  'mood-eating',
+  'mood-hungry',
+  'mood-levelup',
+]
+
 function setMood(mood, resetMs = 0) {
-  mascotZone.classList.remove('mood-idle', 'mood-happy', 'mood-thinking', 'mood-sleepy', 'mood-shy', 'mood-puffed')
+  mascotZone.classList.remove(...ALL_MOODS)
   mascotZone.classList.add('mood-' + mood)
   clearTimeout(moodTimer)
   if (resetMs > 0) {
@@ -93,7 +128,7 @@ function setMood(mood, resetMs = 0) {
 function applyAutoMood() {
   const days = profileModel?.activityHeatmap || []
   const latest = days.length ? days[days.length - 1] : null
-  const todayActions = latest ? (latest.cfAccepted + latest.reviews) : 0
+  const todayActions = latest ? latest.cfAccepted + latest.reviews : 0
   if (todayActions > 0) {
     setMood('idle')
     return
@@ -103,6 +138,8 @@ function applyAutoMood() {
     setMood('sleepy')
   } else if (upsolving.length >= 3) {
     setMood('thinking')
+  } else if (petState && petState.fish > 0 && petState.energy < 60) {
+    setMood('hungry')
   } else {
     setMood('idle')
   }
@@ -117,7 +154,7 @@ function showBubble(text, ms = 5400, actions = []) {
     actions.forEach((act) => {
       const btn = document.createElement('button')
       btn.type = 'button'
-      btn.className = 'speech-act-btn' + (act.accent ? ' accent' : '')
+      btn.className = 'speech-act-btn' + (act.variant ? ' ' + act.variant : act.accent ? ' accent' : '')
       btn.textContent = act.label
       btn.addEventListener('click', (e) => {
         e.stopPropagation()
@@ -138,85 +175,289 @@ function showBubble(text, ms = 5400, actions = []) {
   }
 }
 
-function bounceAndSpark(label = 'AC!', burstCount = 1) {
+function bounceAndSpark(label = 'AC!', burstCount = 1, tone = '') {
   mascotZone.classList.remove('bouncing')
   void mascotZone.offsetWidth
   mascotZone.classList.add('bouncing')
   setTimeout(() => mascotZone.classList.remove('bouncing'), 520)
 
-  const symbols = burstCount > 1 ? ['🎈AC', '✦', 'AC!', '★', '🎈'] : [label]
+  const symbols =
+    burstCount > 1
+      ? tone === 'gold'
+        ? ['✦', '+20 EXP', '★', '♥', '✦', 'Lv UP!']
+        : ['🎈AC', '✦', 'AC!', '★', '🎈']
+      : [label]
   for (let i = 0; i < burstCount; i++) {
     const span = document.createElement('span')
-    span.className = 'burst-particle mono'
-    span.textContent = symbols[i % symbols.length]
-    span.style.setProperty('--dx', `${Math.round((Math.random() - 0.5) * 84)}px`)
-    span.style.setProperty('--dy', `${Math.round(-36 - Math.random() * 44)}px`)
-    span.style.animationDelay = `${i * 70}ms`
+    span.className = 'burst-particle mono' + (tone ? ' ' + tone : '')
+    span.textContent = i === 0 && label ? label : symbols[i % symbols.length]
+    span.style.setProperty('--dx', `${Math.round((Math.random() - 0.5) * 96)}px`)
+    span.style.setProperty('--dy', `${Math.round(-40 - Math.random() * 52)}px`)
+    span.style.animationDelay = `${i * 65}ms`
     mascotZone.appendChild(span)
-    setTimeout(() => span.remove(), 1100)
+    setTimeout(() => span.remove(), 1120)
   }
 }
 
-function celebrateAc(text) {
-  setMood('happy', 6000)
-  bounceAndSpark('AC!', 5)
-  showBubble(text || '漂亮！又攻克一题，毛怪为你放飞 AC 气球！', 6000)
+function launchFlyingFish() {
+  const svgNS = 'http://www.w3.org/2000/svg'
+  const svg = document.createElementNS(svgNS, 'svg')
+  svg.setAttribute('viewBox', '0 0 32 20')
+  svg.classList.add('flying-fish')
+  svg.innerHTML = `
+    <path d="M25 10c-4-5.5-10-7.2-15.5-4.8L3 2v16l6.5-3.2C15 17.2 21 15.5 25 10Z" fill="#F59E0B" stroke="#78350F" stroke-width="1.6" stroke-linejoin="round"/>
+    <path d="M14 6.5 L12.5 13.5 M18 6.8 L16.8 13.2" stroke="#B45309" stroke-width="1.3" stroke-linecap="round"/>
+    <circle cx="20.5" cy="8.8" r="1.4" fill="#2D160B"/>
+  `
+  mascotZone.appendChild(svg)
+  setTimeout(() => svg.remove(), 580)
+}
+
+function triggerLevelupShockwave() {
+  if (!levelupRing) return
+  levelupRing.classList.remove('active')
+  void levelupRing.offsetWidth
+  levelupRing.classList.add('active')
+  setTimeout(() => levelupRing.classList.remove('active'), 950)
+}
+
+function celebrateAc(text, fishEarned = 0) {
+  setMood('happy', 6200)
+  bounceAndSpark(fishEarned > 0 ? `+${fishEarned} 🐟` : 'AC!', 6, fishEarned > 0 ? 'gold' : '')
+  const actions =
+    fishEarned > 0 || (petState && petState.fish > 0)
+      ? [{ label: '🐟 立刻投喂毛怪', variant: 'fish', onClick: () => void feedTreat() }]
+      : []
+  showBubble(text || '漂亮！又攻克一题，毛怪为你放飞 AC 气球！', 7200, actions)
+}
+
+/* ==================== Pet Growth Rendering ==================== */
+function applyPetState(pet) {
+  if (!pet) return
+  petState = pet
+
+  mascotZone.classList.remove('stage-1', 'stage-2', 'stage-3', 'stage-4')
+  const stage = Math.max(1, Math.min(4, Number(pet.stage || 1)))
+  mascotZone.classList.add('stage-' + stage)
+
+  const allBalloons = ['green', 'cyan', 'blue', 'purple', 'orange', 'red', 'gold']
+  allBalloons.forEach((c) => mascotZone.classList.remove('balloon-' + c))
+  const activeBalloon = allBalloons.includes(pet.balloonColor) ? pet.balloonColor : 'green'
+  mascotZone.classList.add('balloon-' + activeBalloon)
+  if (balloonBadgeText) {
+    balloonBadgeText.textContent = activeBalloon === 'gold' ? '★AC' : 'AC'
+    balloonBadgeText.setAttribute('font-size', activeBalloon === 'gold' ? '16.5' : '20')
+  }
+
+  const pct = Math.max(0, Math.min(100, Math.round((pet.progress || 0) * 100)))
+  const fish = Number(pet.fish || 0)
+  const lv = Number(pet.level || 1)
+
+  hudLv.textContent = `Lv.${lv}`
+  hudFishCount.textContent = String(fish)
+  hudExpFill.style.width = `${pct}%`
+  dockFishBadge.textContent = String(fish)
+
+  mpLvPill.textContent = `Lv.${lv}`
+  mpStageName.textContent = pet.stageName || '奶团毛怪'
+  mpExpText.textContent = `${pet.levelExp ?? 0}/${pet.nextLevelExp ?? 40}`
+  mpExpFill.style.width = `${pct}%`
+  mpFishCount.textContent = String(fish)
+  mpQuickFeed.classList.toggle('empty', fish <= 0)
+
+  petNextEvo.textContent = pet.nextStageLevel ? `Lv.${pet.nextStageLevel} 进化下一形态` : '已达最高形态 👑'
+  petTotalStat.textContent = `累计投喂 ${pet.totalFishFed ?? 0} 条`
+
+  renderPetStages(pet)
+  renderBalloonSkins(pet)
+  renderPetLogs(pet)
+}
+
+function renderPetStages(pet) {
+  const stages = Array.isArray(pet.stages) ? pet.stages : []
+  petStagesGrid.innerHTML = ''
+  stages.forEach((st) => {
+    const node = document.createElement('div')
+    node.className = 'stage-node' + (st.unlocked ? ' unlocked' : '') + (st.stage === pet.stage ? ' current' : '')
+    node.title = `${st.name}（Lv.${st.minLevel}+）：${st.subtitle}`
+    node.innerHTML = `
+      <span class="stage-node-icon">${STAGE_ICONS[st.stage - 1] || '🐾'}</span>
+      <span class="stage-node-name">${st.name}</span>
+      <span class="stage-node-lv mono">Lv.${st.minLevel}+</span>
+    `
+    petStagesGrid.appendChild(node)
+  })
+}
+
+function renderBalloonSkins(pet) {
+  const skins = Array.isArray(pet.balloonSkins) ? pet.balloonSkins : []
+  petBalloonRow.innerHTML = ''
+  const active = skins.find((s) => s.id === pet.balloonColor)
+  petBalloonLabel.textContent = active ? `${active.name} · ${active.rankLabel}` : '经典 AC 绿'
+
+  skins.forEach((skin) => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'balloon-swatch' + (skin.id === pet.balloonColor ? ' active' : '')
+    btn.dataset.color = skin.id
+    btn.disabled = !skin.unlocked
+    btn.title = skin.unlocked
+      ? `切换为「${skin.name}」(${skin.rankLabel})`
+      : `${skin.name} · Lv.${skin.unlockLevel} 解锁`
+    btn.textContent = skin.unlocked ? (skin.id === 'gold' ? '★' : 'AC') : `L${skin.unlockLevel}`
+    btn.addEventListener('click', () => void equipBalloon(skin.id))
+    petBalloonRow.appendChild(btn)
+  })
+}
+
+function renderPetLogs(pet) {
+  const logs = Array.isArray(pet.recentLogs) ? pet.recentLogs : []
+  petLogsList.innerHTML = ''
+  if (!logs.length) {
+    petLogsList.innerHTML = '<div class="mp-empty">过一道题就能赚到第一条小鱼干！</div>'
+    return
+  }
+  logs.slice(0, 5).forEach((row) => {
+    const el = document.createElement('div')
+    el.className = 'pet-log-row'
+    const reason = document.createElement('span')
+    reason.className = 'pet-log-reason'
+    reason.textContent = row.reason || '日常互动'
+    const delta = document.createElement('span')
+    delta.className = 'pet-log-delta mono ' + (row.action === 'earn' ? 'earn' : 'feed')
+    if (row.action === 'earn') {
+      delta.textContent = `+${row.deltaFish} 🐟`
+    } else {
+      delta.textContent = `+${row.deltaExp} EXP`
+    }
+    el.append(reason, delta)
+    petLogsList.appendChild(el)
+  })
+}
+
+async function equipBalloon(colorId) {
+  try {
+    const res = await bridge.api('/pet/customize', 'POST', { balloonColor: colorId })
+    if (res?.pet) {
+      applyPetState(res.pet)
+      bounceAndSpark('🎈', 2)
+    }
+  } catch {
+    showBubble('切换气球配色失败，请稍后重试。', 3200)
+  }
+}
+
+async function feedTreat(count = 1) {
+  if (feedingNow) return
+  feedingNow = true
+  rapidPokes = []
+  try {
+    const res = await bridge.api('/pet/feed', 'POST', { count })
+    if (res?.pet) applyPetState(res.pet)
+    if (!res?.ok) {
+      setMood('hungry', 3800)
+      bounceAndSpark('🐟?', 1, 'gold')
+      showBubble(res?.message || '小鱼干罐头空啦！快去过一道题赚小鱼干吧～', 5200, [
+        {
+          label: '📋 看今日任务',
+          accent: true,
+          onClick: () => {
+            togglePanel(true)
+            switchTab('today')
+          },
+        },
+      ])
+      return
+    }
+
+    launchFlyingFish()
+    setTimeout(() => {
+      if (res.evolved || res.leveledUp) {
+        triggerLevelupShockwave()
+        setMood('levelup', 4800)
+        bounceAndSpark(res.evolved ? `进化! Lv.${res.newLevel}` : `Lv.${res.newLevel}!`, res.evolved ? 9 : 6, 'gold')
+      } else {
+        setMood('eating', 2100)
+        bounceAndSpark(`+${res.expGained} EXP`, 3, 'gold')
+      }
+      if (!panelOpen) {
+        showBubble(res.message, res.evolved ? 7000 : 4200)
+      } else if (res.evolved || res.leveledUp) {
+        showBubble(res.message, 6200)
+      }
+    }, 340)
+  } catch {
+    showBubble('刚才没连上服务，小鱼干还在罐头里没丢哦～', 3800)
+  } finally {
+    setTimeout(() => {
+      feedingNow = false
+    }, 420)
+  }
 }
 
 /* ==================== Eye Tracking ==================== */
-window.addEventListener('pointermove', (event) => {
-  if (mascotZone.classList.contains('mood-sleepy') || mascotZone.classList.contains('mood-puffed')) return
-  const rect = mascotZone.getBoundingClientRect()
-  const cx = rect.left + rect.width * 0.44
-  const cy = rect.top + rect.height * 0.52
-  const dx = event.clientX - cx
-  const dy = event.clientY - cy
-  const dist = Math.hypot(dx, dy) || 1
-  const factor = Math.min(1, dist / 160)
-  const tx = ((dx / dist) * 3.0 * factor).toFixed(2)
-  const ty = ((dy / dist) * 2.2 * factor).toFixed(2)
-  document.querySelectorAll('.eye-pupil').forEach((g) => {
-    g.style.transform = `translate(${tx}px, ${ty}px)`
-  })
-}, { passive: true })
+window.addEventListener(
+  'pointermove',
+  (event) => {
+    if (
+      pointerDown ||
+      dragging ||
+      mascotZone.classList.contains('mood-sleepy') ||
+      mascotZone.classList.contains('mood-puffed') ||
+      mascotZone.classList.contains('mood-eating') ||
+      mascotZone.classList.contains('mood-levelup')
+    ) {
+      return
+    }
+    const rect = mascotZone.getBoundingClientRect()
+    const cx = rect.left + rect.width * 0.44
+    const cy = rect.top + rect.height * 0.52
+    const dx = event.clientX - cx
+    const dy = event.clientY - cy
+    const dist = Math.hypot(dx, dy) || 1
+    const factor = Math.min(1, dist / 160)
+    const tx = ((dx / dist) * 3.1 * factor).toFixed(2)
+    const ty = ((dy / dist) * 2.2 * factor).toFixed(2)
+    document.querySelectorAll('.eye-pupil').forEach((g) => {
+      g.style.transform = `translate(${tx}px, ${ty}px)`
+    })
+  },
+  { passive: true },
+)
 
 /* ==================== Smooth Native Drag + Tap Mood Chain ==================== */
-mascotZone.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || event.target.closest('.pet-dock')) return
-  pointerDown = true
-  dragging = false
-  downX = event.screenX
-  downY = event.screenY
-  bridge.dragStart()
-})
+let activePointerId = null
 
-window.addEventListener('pointermove', (event) => {
-  if (!pointerDown) return
-  const dist = Math.hypot(event.screenX - downX, event.screenY - downY)
-  if (dist > 4) dragging = true
-  if (dragging) bridge.dragMove()
-})
-
-window.addEventListener('pointerup', () => {
+function finishDrag(triggerTap = false) {
   if (!pointerDown) return
   const wasDrag = dragging
   pointerDown = false
   dragging = false
+  mascotZone.classList.remove('is-dragging')
+  if (activePointerId !== null) {
+    try {
+      mascotZone.releasePointerCapture(activePointerId)
+    } catch {
+      // ignore if already released
+    }
+    activePointerId = null
+  }
   bridge.dragEnd()
-  if (!wasDrag) {
+
+  if (triggerTap && !wasDrag) {
     const now = Date.now()
     rapidPokes = rapidPokes.filter((t) => now - t < 4200)
     rapidPokes.push(now)
 
     if (rapidPokes.length >= 4) {
       setMood('puffed', 4800)
-      bounceAndSpark('💢', 2)
+      bounceAndSpark('💢', 2, 'pink')
       showBubble(puffedQuotes[pokeIdx % puffedQuotes.length], 4800, [
-        { label: '🍓 投喂安抚', accent: true, onClick: () => feedTreat() },
+        { label: '🐟 投喂安抚', variant: 'fish', onClick: () => void feedTreat() },
       ])
     } else if (rapidPokes.length >= 2) {
       setMood('shy', 2800)
-      bounceAndSpark('♡', 2)
+      bounceAndSpark('♡', 2, 'pink')
       showBubble(shyQuotes[pokeIdx % shyQuotes.length], 3800)
     } else {
       const line = pokeQuotes[pokeIdx % pokeQuotes.length]
@@ -226,7 +467,42 @@ window.addEventListener('pointerup', () => {
     }
     pokeIdx++
   }
+}
+
+mascotZone.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || event.target.closest('.pet-dock') || event.target.closest('.pet-micro-hud')) return
+  pointerDown = true
+  dragging = false
+  downX = event.screenX
+  downY = event.screenY
+  activePointerId = event.pointerId
+  try {
+    mascotZone.setPointerCapture(event.pointerId)
+  } catch {
+    // ignore
+  }
+  if (ignoringMouse) {
+    ignoringMouse = false
+    bridge.setIgnoreMouse(false)
+  }
+  mascotZone.classList.remove('edge-left', 'edge-right')
+  mascotZone.classList.add('is-dragging')
+  bridge.dragStart()
 })
+
+mascotZone.addEventListener('pointermove', (event) => {
+  if (!pointerDown) return
+  if (event.buttons === 0) {
+    finishDrag(false)
+    return
+  }
+  const dist = Math.hypot(event.screenX - downX, event.screenY - downY)
+  if (dist > 4) dragging = true
+})
+
+mascotZone.addEventListener('pointerup', () => finishDrag(true))
+mascotZone.addEventListener('pointercancel', () => finishDrag(false))
+window.addEventListener('blur', () => finishDrag(false))
 
 mascotZone.addEventListener('contextmenu', (event) => {
   event.preventDefault()
@@ -234,7 +510,7 @@ mascotZone.addEventListener('contextmenu', (event) => {
 })
 
 mascotZone.addEventListener('dblclick', (event) => {
-  if (event.target.closest('.pet-dock')) return
+  if (event.target.closest('.pet-dock') || event.target.closest('.pet-micro-hud')) return
   togglePanel()
 })
 
@@ -244,6 +520,7 @@ function switchTab(tab) {
   document.querySelectorAll('.mp-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab))
   document.getElementById('tab-today').classList.toggle('hidden', tab !== 'today')
   document.getElementById('tab-upsolving').classList.toggle('hidden', tab !== 'upsolving')
+  document.getElementById('tab-pet').classList.toggle('hidden', tab !== 'pet')
   document.getElementById('tab-ask').classList.toggle('hidden', tab !== 'ask')
 }
 
@@ -254,21 +531,19 @@ function togglePanel(forceState) {
   mascotZone.classList.toggle('panel-active', panelOpen)
   if (panelOpen) {
     speechBubble.classList.add('hidden')
+    if (typeof bridge.fitPanel === 'function') bridge.fitPanel()
     void refreshData()
   }
 }
 
-function feedTreat() {
-  treatsFed++
-  rapidPokes = []
-  setMood('happy', 3500)
-  bounceAndSpark('♥', 3)
-  showBubble(`咔哧咔哧！收到第 ${treatsFed} 块小鱼干，毛怪立刻顺毛满血陪你 AC！`, 4000)
-}
-
 document.getElementById('dock-panel').addEventListener('click', () => togglePanel())
 document.getElementById('dock-spot').addEventListener('click', () => bridge.openSpotlight())
-document.getElementById('dock-feed').addEventListener('click', feedTreat)
+document.getElementById('dock-feed').addEventListener('click', () => void feedTreat())
+mpQuickFeed.addEventListener('click', () => void feedTreat())
+petMicroHud.addEventListener('click', (e) => {
+  e.stopPropagation()
+  void feedTreat()
+})
 document.getElementById('dock-main').addEventListener('click', () => bridge.openMain('dashboard'))
 document.getElementById('dock-hide').addEventListener('click', () => {
   togglePanel(false)
@@ -310,9 +585,7 @@ function renderIdePill(ctx) {
     if (check.passedLocal) {
       idePill.classList.add('verdict-ac')
       idePillMeta.textContent =
-        check.totalCount > 0
-          ? `样例 ${check.passedCount}/${check.totalCount} AC · 可交 OJ`
-          : '静态检查通过 · 可交 OJ'
+        check.totalCount > 0 ? `样例 ${check.passedCount}/${check.totalCount} AC · 可交 OJ` : '静态检查通过 · 可交 OJ'
     } else {
       idePill.classList.add('verdict-fail')
       idePillMeta.textContent = `本地 ${check.localVerdict} · 点提交重测`
@@ -330,9 +603,7 @@ async function handleLaunchOjSubmit(silent = false) {
   const plat = platformName(activeIdeContext.platform)
   setMood('thinking')
   showBubble(
-    silent
-      ? `正在后台静默提交至 ${plat}…`
-      : `正在打开 ${plat} 提交窗口并自动填入 C++ 代码…`,
+    silent ? `正在后台静默提交至 ${plat}…` : `正在打开 ${plat} 提交窗口并自动填入 C++ 代码…`,
     6500,
   )
   try {
@@ -352,7 +623,13 @@ async function handleRecordLocalComplete() {
   try {
     const res = await bridge.recordLocalComplete({ markCompleted: true })
     if (res?.ok) {
-      celebrateAc(`已将 ${activeIdeContext.platform} ${activeIdeContext.code} 记为本地通过并同步到本周训练计划！`)
+      if (res.pet) applyPetState(res.pet)
+      const bonus = Number(res.petReward || 0)
+      const fishMsg = bonus > 0 ? `\n🐟 做题奖励：获得 +${bonus} 条小鱼干！` : ''
+      celebrateAc(
+        `已将 ${activeIdeContext.platform} ${activeIdeContext.code} 记为本地通过并同步到本周训练计划！${fishMsg}`,
+        bonus,
+      )
       void refreshData()
     } else {
       showBubble(res?.error || '记录训练状态失败', 4500)
@@ -365,7 +642,7 @@ async function handleRecordLocalComplete() {
 async function triggerPetSubmit() {
   if (submittingNow) return
   if (!activeIdeContext) {
-    showBubble('先在 VS Code 侧边栏点开一道训练题（或在我面板里点「写」），写完再点我提交！', 5500)
+    showBubble('先在 VS Code 侧边栏点开一道训练题（或在我面板里点「IDE写」），写完再点我提交！', 5500)
     return
   }
   submittingNow = true
@@ -387,7 +664,7 @@ async function triggerPetSubmit() {
 
     if (!res.passedLocal) {
       setMood('puffed', 6500)
-      bounceAndSpark('⚠', 2)
+      bounceAndSpark('⚠', 2, 'pink')
       let msg = ''
       if (res.localVerdict === 'CE') {
         const firstErr = String(res.compilerError || '').split(/\r?\n/).find(Boolean) || '编译错误'
@@ -413,14 +690,11 @@ async function triggerPetSubmit() {
       return
     }
 
-    // Local samples passed -> auto silent submit already launched!
     setMood('thinking')
     bounceAndSpark('⚡', 2)
     idePillMeta.textContent = `本地全AC · 静默交${activeIdeContext.platform === 'LG' ? '洛谷' : 'CF'}…`
     const sampleText =
-      res.totalCount > 0
-        ? `本地 ${res.passedCount}/${res.totalCount} 样例全 AC（${res.compileMs}ms）`
-        : '本地静态检查通过'
+      res.totalCount > 0 ? `本地 ${res.passedCount}/${res.totalCount} 样例全 AC（${res.compileMs}ms）` : '本地静态检查通过'
     let warnText = ''
     if (res.findingsCount > 0 && res.topFindings?.length) {
       const top = res.topFindings[0]
@@ -470,7 +744,8 @@ function renderToday() {
     title.textContent = p ? `${p.code} ${p.title}` : task.problemId
     const meta = document.createElement('div')
     meta.className = 'mp-row-meta mono'
-    meta.textContent = `${p?.rating ? 'CF ' + p.rating + ' · ' : ''}估 ${task.minutes}m`
+    const rewardEst = p?.rating && p.rating >= 1600 ? 3 : p?.rating && p.rating >= 1200 ? 2 : 1
+    meta.textContent = `${p?.rating ? 'CF ' + p.rating + ' · ' : ''}估 ${task.minutes}m · +${rewardEst}🐟`
     main.append(title, meta)
 
     const actions = document.createElement('div')
@@ -491,7 +766,7 @@ function renderToday() {
           launchVsCode: true,
         })
         if (res?.ok) {
-          showBubble(`已打开 ${p ? p.code : task.problemId}！写完直接点我身上的「🚀 提交」就行～`, 5500)
+          showBubble(`已打开 ${p ? p.code : task.problemId}！写完直接点我身上的「🚀 提交」就能赚小鱼干～`, 5500)
         }
       } catch (err) {
         showBubble(`打开 IDE 失败：${err.message || err}`, 4500)
@@ -550,9 +825,14 @@ async function refreshData() {
       bridge.api('/cf/upsolving').catch(() => []),
       bridge.api('/profile/model').catch(() => null),
     ])
+    const prevFish = petState?.fish ?? null
+    if (st?.pet) applyPetState(st.pet)
+
     const solved = st?.workspace?.sync?.solvedCount ?? 0
     if (lastSolvedCount !== null && solved > lastSolvedCount) {
-      celebrateAc(`检测到新 AC！已通过 ${solved} 题，AC 气球亮度 +1！`)
+      const gained = prevFish !== null && st?.pet ? Math.max(0, st.pet.fish - prevFish) : 0
+      const fishPart = gained > 0 ? `，小鱼干 +${gained}！` : '，AC 气球亮度 +1！'
+      celebrateAc(`检测到新 AC！已通过 ${solved} 题${fishPart}`, gained)
     }
     lastSolvedCount = solved
     currentState = st
@@ -599,8 +879,11 @@ askForm.addEventListener('submit', async (event) => {
 /* ==================== Listen to Main Window / Clipboard / Companion Events ==================== */
 bridge.onCoachEvent((payload) => {
   if (!payload) return
-  if (payload.type === 'celebrate') {
-    celebrateAc(payload.text)
+  if (payload.type === 'pet-sync') {
+    if (payload.pet) applyPetState(payload.pet)
+    else void refreshData()
+  } else if (payload.type === 'celebrate') {
+    celebrateAc(payload.text, Number(payload.fishEarned || 0))
     void refreshData()
   } else if (payload.type === 'oj-detected' && payload.problem) {
     const p = payload.problem
@@ -626,17 +909,13 @@ bridge.onCoachEvent((payload) => {
     const p = payload.problem
     setMood('happy', 5200)
     bounceAndSpark('⚡', 2)
-    showBubble(
-      `收到浏览器推题 ${p.code || p.name}（${(p.tests || []).length} 组样例）！已送进本地对拍台～`,
-      7500,
-      [
-        {
-          label: '🧪 打开对拍台',
-          accent: true,
-          onClick: () => bridge.openAction({ type: 'drawer', drawer: 'runner', problem: p }),
-        },
-      ],
-    )
+    showBubble(`收到浏览器推题 ${p.code || p.name}（${(p.tests || []).length} 组样例）！已送进本地对拍台～`, 7500, [
+      {
+        label: '🧪 打开对拍台',
+        accent: true,
+        onClick: () => bridge.openAction({ type: 'drawer', drawer: 'runner', problem: p }),
+      },
+    ])
   } else if (payload.text) {
     showBubble(payload.text, 4800)
   }
@@ -660,7 +939,7 @@ bridge.onIdeContext((ctx) => {
     const plat = platformName(ctx.platform)
     setMood('happy', 2600)
     bounceAndSpark('⚡', 1)
-    showBubble(`已锁定 ${plat} ${ctx.code}（${ctx.fileName}），写完直接点「🚀 提交」找我！`, 4800)
+    showBubble(`已锁定 ${plat} ${ctx.code}（${ctx.fileName}），写完直接点「🚀 提交」找毛怪赚小鱼干！`, 4800)
   }
 })
 
@@ -704,53 +983,57 @@ bridge.onOjVerdict((verdict) => {
     idePill.classList.add('verdict-ac')
     idePillMeta.textContent = `${verdict.platform} AC 🎉`
     const stats = verdict.timeMs ? `（${verdict.timeMs}ms${verdict.memoryKb ? ` · ${verdict.memoryKb}KB` : ''}）` : ''
+    const reward = Number(verdict.petReward || 0)
+    const fishLine = reward > 0 ? `\n🐟 奖励 +${reward} 条小鱼干已入罐！` : ''
     setMood('happy', 8500)
-    bounceAndSpark('🎈AC', 7)
-    showBubble(
-      `🎉 ${verdict.platform} ${code} Accepted！${stats}\n毛怪已自动同步到本周训练计划，放飞 AC 气球！`,
-      12000,
-      [
-        { label: '查看训练计划 ↗', accent: true, onClick: () => bridge.openMain('plan') },
-        ...(verdict.submissionUrl
-          ? [{ label: '查看评测记录', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
-          : []),
-      ],
-    )
+    bounceAndSpark(reward > 0 ? `+${reward} 🐟` : '🎈AC', 7, reward > 0 ? 'gold' : '')
+    showBubble(`🎉 ${verdict.platform} ${code} Accepted！${stats}${fishLine}`, 12000, [
+      { label: '🐟 立刻投喂毛怪', variant: 'fish', onClick: () => void feedTreat() },
+      { label: '查看训练计划 ↗', onClick: () => bridge.openMain('plan') },
+      ...(verdict.submissionUrl
+        ? [{ label: '评测记录', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
+        : []),
+    ])
     void refreshData()
   } else {
     idePill.classList.remove('verdict-ac')
     idePill.classList.add('verdict-fail')
     idePillMeta.textContent = `${verdict.platform} ${verdict.verdict}`
     setMood('puffed', 7000)
-    bounceAndSpark('💢', 2)
-    showBubble(
-      `${verdict.platform} ${code} 判题结果：${verdict.verdict}。别灰心，毛怪陪你一起找卡点！`,
-      12000,
-      [
-        {
-          label: '💬 问毛怪思路',
-          accent: true,
-          onClick: () => {
-            togglePanel(true)
-            switchTab('ask')
-            askInput.value = `${code} 提交出现 ${verdict.verdict}，可能漏了什么边界？`
-            void submitHintQuery(askInput.value)
-          },
+    bounceAndSpark('💢', 2, 'pink')
+    showBubble(`${verdict.platform} ${code} 判题结果：${verdict.verdict}。别灰心，毛怪陪你一起找卡点！`, 12000, [
+      {
+        label: '💬 问毛怪思路',
+        accent: true,
+        onClick: () => {
+          togglePanel(true)
+          switchTab('ask')
+          askInput.value = `${code} 提交出现 ${verdict.verdict}，可能漏了什么边界？`
+          void submitHintQuery(askInput.value)
         },
-        ...(verdict.submissionUrl
-          ? [{ label: '看评测详情 ↗', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
-          : []),
-      ],
-    )
+      },
+      ...(verdict.submissionUrl
+        ? [{ label: '看评测详情 ↗', onClick: () => bridge.openExternal(verdict.submissionUrl) }]
+        : []),
+    ])
   }
 })
 
 /* Initial boot greeting */
-void bridge.getIdeContext().then((ctx) => {
-  if (ctx) renderIdePill(ctx)
-}).catch(() => {})
+void bridge
+  .getIdeContext()
+  .then((ctx) => {
+    if (ctx) renderIdePill(ctx)
+  })
+  .catch(() => {})
 
 void refreshData().then(() => {
-  showBubble('毛怪上线啦！在 IDE 点开训练题写完代码，直接点我身上的「🚀 提交」就能测样例 + 一键交 CF/洛谷～', 6500)
+  const fish = petState?.fish ?? 0
+  const lv = petState?.level ?? 1
+  const greet =
+    fish > 0
+      ? `毛怪 Lv.${lv} 回来啦！罐头里有 ${fish} 条小鱼干，点我脚边徽章就能投喂升级哦～`
+      : '毛怪回来啦！过一道题就能赚小鱼干喂我进化，右键面板可看成长路线和换气球～'
+  showBubble(greet, 6500)
 })
 setInterval(refreshData, 45000)

@@ -88,6 +88,7 @@ public class CoachController {
         result.put("cfSolvedIds", store.solved(id, snapshot.workspace().profile.handle));
         result.put("aiConfigured", ai.configured(modelSettings));
         result.put("aiSettings", modelSettings);
+        result.put("pet", PetService.view(snapshot.workspace()));
         CodeforcesClient.Job job = cf.status(id);
         result.put("syncJob", job.handle.equalsIgnoreCase(snapshot.workspace().profile.handle) ? job : new CodeforcesClient.Job());
         return result;
@@ -345,13 +346,19 @@ public class CoachController {
         workspace.feedback.add(feedback);
         task.status = body.outcome();
         workspace.proposal = null;
+        Problem problem = store.problems().stream().filter(item -> item.id.equals(feedback.problemId)).findFirst().orElse(null);
+        boolean solvedOutcome = "independent".equals(body.outcome()) || "editorial".equals(body.outcome());
+        boolean hasNotes = !feedback.note.isBlank() || !feedback.editorialNotes.isBlank()
+                || (feedback.mistakeNote != null && !feedback.mistakeNote.isBlank());
+        int fishEarned = PetService.rewardForSolve(workspace, problem, feedback.problemId,
+                "independent".equals(body.outcome()) ? "独立通过" : "参考题解完成", solvedOutcome, hasNotes);
         store.save(id, snapshot.revision(), workspace);
 
-        Problem problem = store.problems().stream().filter(item -> item.id.equals(feedback.problemId)).findFirst().orElse(null);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(body.outcome()) + "）");
         Map<String, Object> result = state(session);
         result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
+        result.put("petReward", fishEarned);
         return result;
     }
 
@@ -804,6 +811,58 @@ public class CoachController {
             problem = store.problem(explicitId);
         }
         return ai.petHint(account, workspace, question, problem);
+    }
+
+    /** 读取桌宠当前成长状态、小鱼干库存与已解锁外观。 */
+    @GetMapping("/pet/state")
+    public Map<String, Object> petState(HttpSession session) {
+        long id = userId(session);
+        return PetService.view(store.snapshot(id).workspace());
+    }
+
+    /** 投喂小鱼干：消耗库存并增加伴侣经验与元气，支持升级与形态进化。 */
+    @PostMapping("/pet/feed")
+    public Map<String, Object> petFeed(@RequestBody(required = false) Map<String, Object> body, HttpSession session) {
+        long id = userId(session);
+        int count = 1;
+        if (body != null && body.get("count") instanceof Number num) {
+            count = num.intValue();
+        }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Snapshot snapshot = store.snapshot(id);
+            Workspace workspace = snapshot.workspace();
+            Map<String, Object> res = PetService.feed(workspace, count);
+            if (!Boolean.TRUE.equals(res.get("ok"))) {
+                return res;
+            }
+            try {
+                store.save(id, snapshot.revision(), workspace);
+                return res;
+            } catch (ResponseStatusException ex) {
+                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
+            }
+        }
+        throw new ResponseStatusException(HttpStatus.CONFLICT, "投喂过于频繁，请稍后重试");
+    }
+
+    /** 保存毛怪桌宠偏好设置（已解锁的气球配色）。 */
+    @PostMapping("/pet/customize")
+    public Map<String, Object> petCustomize(@RequestBody Map<String, String> body, HttpSession session) {
+        long id = userId(session);
+        String theme = body == null ? null : body.get("theme");
+        String balloonColor = body == null ? null : body.get("balloonColor");
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Snapshot snapshot = store.snapshot(id);
+            Workspace workspace = snapshot.workspace();
+            Map<String, Object> res = PetService.customize(workspace, theme, balloonColor);
+            try {
+                store.save(id, snapshot.revision(), workspace);
+                return res;
+            } catch (ResponseStatusException ex) {
+                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
+            }
+        }
+        throw new ResponseStatusException(HttpStatus.CONFLICT, "保存偏好失败，请稍后重试");
     }
 
     private void archive(Workspace workspace) {

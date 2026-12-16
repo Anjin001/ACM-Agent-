@@ -136,6 +136,8 @@ public class IdeController {
                 || workspace.practices.values().stream().anyMatch(p -> p.finishedAt == null && problem.id.equals(p.problemId))
                 || workspace.feedback.stream().anyMatch(f -> targetTaskId.equals(f.taskId)));
         boolean ojAccepted = Set.of("OK", "AC", "ACCEPTED").contains(Objects.toString(body.ojVerdict(), "").strip().toUpperCase(Locale.ROOT));
+        boolean localAccepted = "AC".equalsIgnoreCase(Objects.toString(body.localVerdict(), "").strip()) && body.markCompleted();
+        boolean workspaceDirty = false;
         if (body.markCompleted() && ojAccepted && matchedTask != null && !preserved && !store.account(userId).demo()) {
             matchedTask.status = "unverified";
             Feedback fb = new Feedback();
@@ -153,10 +155,20 @@ public class IdeController {
             fb.createdAt = Instant.now().toString();
             workspace.feedback.add(fb);
             workspace.proposal = null;
-            store.save(userId, snapshot.revision(), workspace);
+            workspaceDirty = true;
             fb.causes = memory.observeFeedback(userId, fb, problem);
             memory.event(userId, "feedback", "桌宠记录原站通过：" + problem.code + "（独立性未确认）");
             taskUpdated = true;
+        }
+
+        int fishEarned = 0;
+        if (ojAccepted || localAccepted) {
+            String src = ojAccepted ? "OJ AC" : "本地全样例通过";
+            fishEarned = PetService.rewardForSolve(workspace, problem, problem.id, src, true, false);
+            if (fishEarned > 0) workspaceDirty = true;
+        }
+        if (workspaceDirty) {
+            store.save(userId, snapshot.revision(), workspace);
         }
 
         Snapshot latest = store.snapshot(userId);
@@ -167,6 +179,8 @@ public class IdeController {
         out.put("taskUpdated", taskUpdated);
         out.put("taskStatus", matchedTask == null ? "" : matchedTask.status);
         out.put("revision", latest.revision());
+        out.put("petReward", fishEarned);
+        out.put("pet", PetService.view(latest.workspace()));
         out.put("message", preserved ? detail + "。保留已有陪练或复盘，不覆盖完成状态。" : detail);
         return out;
     }

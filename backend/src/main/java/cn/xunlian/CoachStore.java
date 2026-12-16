@@ -298,6 +298,9 @@ public class CoachStore {
             if (!snapshot.workspace().profile.handle.equalsIgnoreCase(handle)) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "CF handle 已更改，请重新同步");
             }
+            Workspace workspace = snapshot.workspace();
+            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank();
+            Set<String> previousSolved = solved(userId, handle);
             Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
             List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
             List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
@@ -316,11 +319,13 @@ public class CoachStore {
                 ps.setLong(3, userId);
                 ps.setLong(4, submission.id());
             });
-            Workspace workspace = snapshot.workspace();
             info.submissionCount = db.queryForObject("SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)", Integer.class, userId, handle);
             workspace.sync = info;
             Set<String> solved = solved(userId, handle);
             info.solvedCount = solved.size();
+            Set<String> newlySolved = new LinkedHashSet<>(solved);
+            newlySolved.removeAll(previousSolved);
+            PetService.rewardForCfSync(workspace, newlySolved, initialSync, catalogById);
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);
@@ -352,6 +357,18 @@ public class CoachStore {
         workspace.profile.name = "演示学员";
         workspace.profile.level = 1200;
         workspace.profile.goal = "巩固二分与搜索，独立完成 1200 分左右的题目";
+        workspace.pet.fish = 5;
+        workspace.pet.totalFishEarned = 7;
+        workspace.pet.totalFishFed = 2;
+        workspace.pet.exp = 40;
+        workspace.pet.level = 2;
+        workspace.pet.energy = 85;
+        workspace.pet.theme = "light";
+        workspace.pet.balloonColor = "green";
+        workspace.pet.rewardedProblemIds.addAll(List.of("CF-706-B", "LG-P2249"));
+        String now = Instant.now().toString();
+        workspace.pet.recentLogs.add(new PetLog("earn", 2, 0, "独立通过 CF 706B", now));
+        workspace.pet.recentLogs.add(new PetLog("feed", -2, 40, "连喂 2 条小鱼干 · 升至 Lv.2", now));
         LocalDate monday = LocalDate.now(ZoneId.of("Asia/Shanghai")).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
         Plan plan = new Plan();
         plan.weekStart = monday.toString();

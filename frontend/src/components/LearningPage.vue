@@ -26,7 +26,7 @@ interface Challenge {
   code: string
   fixes: string[]
 }
-const props = defineProps<{ state: AppState }>()
+const props = defineProps<{ state: AppState; embedded?: boolean }>()
 const emit = defineEmits<{ update: [state: AppState]; route: [names: string[]] }>()
 const catalog = ref<{ questions: Question[]; challenges: Challenge[] }>({
   questions: [],
@@ -144,7 +144,7 @@ function verify() {
 }
 </script>
 <template>
-  <div class="page-heading">
+  <div v-if="!embedded" class="page-heading">
     <div>
       <h1>先理解，再用证据验证。</h1>
       <p>通过理解题寻找学习起点，再用反例检查预设程序。</p>
@@ -153,6 +153,15 @@ function verify() {
       >已保存 {{ state.workspace.assessments.length }} 次诊断 /
       {{ state.workspace.challenges.length }} 次验证</span
     >
+  </div>
+  <div v-else class="panel learning-embedded-head">
+    <div>
+      <strong>概念快诊 &amp; 反例挑战</strong>
+      <p class="muted small-text">12 道算法核心理解题 + 3 组二分边界/溢出反例验证，快速定位薄弱专题。</p>
+    </div>
+    <span class="quiet-badge">
+      已保存 {{ state.workspace.assessments.length }} 次诊断 / {{ state.workspace.challenges.length }} 次验证
+    </span>
   </div>
   <div v-if="error" class="notice error" role="alert">
     {{ error

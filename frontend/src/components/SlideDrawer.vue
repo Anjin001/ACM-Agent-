@@ -77,13 +77,13 @@ onUnmounted(() => {
 .drawer-sheet {
   width: min(760px, 94vw);
   height: calc(100vh - 24px);
-  background: rgba(248, 250, 252, 0.96);
+  background: var(--drawer-bg, rgba(248, 250, 252, 0.96));
   backdrop-filter: blur(26px);
-  border: 1px solid rgba(255, 255, 255, 0.9);
+  border: 1px solid var(--border-strong);
   border-radius: 22px;
   box-shadow:
-    -18px 0 48px rgba(15, 23, 42, 0.18),
-    0 2px 12px rgba(15, 23, 42, 0.06);
+    -18px 0 48px rgba(15, 23, 42, 0.24),
+    0 2px 12px rgba(15, 23, 42, 0.08);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -98,8 +98,8 @@ onUnmounted(() => {
   align-items: center;
   gap: 16px;
   padding: 18px 22px 14px;
-  background: rgba(255, 255, 255, 0.9);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 .drawer-title-line {
@@ -117,12 +117,12 @@ onUnmounted(() => {
 .drawer-header h2 {
   font-size: 18.5px;
   font-weight: 750;
-  color: #0f172a;
+  color: var(--ink);
 }
 .drawer-header p {
   margin-top: 3px;
   font-size: 13px;
-  color: #64748b;
+  color: var(--muted);
 }
 .drawer-header-right {
   display: flex;
@@ -134,8 +134,8 @@ onUnmounted(() => {
 }
 .drawer-tabs-row {
   padding: 10px 22px;
-  background: rgba(255, 255, 255, 0.72);
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;

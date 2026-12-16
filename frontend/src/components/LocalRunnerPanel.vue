@@ -35,6 +35,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   celebrate: [message: string]
   notify: [message: string, isError?: boolean]
+  'open-docker-demo': []
 }>()
 
 interface PresetProblem {
@@ -379,7 +380,10 @@ function applyCapturedProblem(item: CapturedProblem) {
   } else if (matchedPreset) {
     tests.value = matchedPreset.tests.map((t) => ({ ...t }))
   }
-  if (!linkedFilePath.value && matchedPreset) {
+  if (item.codeText && item.codeText.trim()) {
+    code.value = item.codeText
+    mode.value = 'sample'
+  } else if (!linkedFilePath.value && matchedPreset) {
     code.value = language.value === 'python' ? matchedPreset.python : matchedPreset.cpp
   }
   response.value = null
@@ -559,14 +563,24 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <button
-        v-if="desktopMode && mode === 'sample'"
-        type="button"
-        class="sim-btn"
-        @click="simulateCompanionCapture"
-      >
-        <Sparkles :size="13" />模拟收题演示
-      </button>
+      <div class="mode-right-actions">
+        <button
+          type="button"
+          class="sim-btn"
+          title="打开单题陪练中的 CF706B Docker 隔离对拍与反例实验"
+          @click="emit('open-docker-demo')"
+        >
+          <Bug :size="13" />隔离反例演示 (706B)
+        </button>
+        <button
+          v-if="desktopMode && mode === 'sample'"
+          type="button"
+          class="sim-btn"
+          @click="simulateCompanionCapture"
+        >
+          <Sparkles :size="13" />模拟收题演示
+        </button>
+      </div>
     </div>
 
     <!-- Toolchain & Companion Status Banner -->
@@ -930,6 +944,12 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.mode-right-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
 }
 .mode-pills {
