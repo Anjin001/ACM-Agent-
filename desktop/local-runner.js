@@ -2,6 +2,7 @@ const { spawn, execFile } = require('child_process')
 const fs = require('fs')
 const os = require('os')
 const path = require('path')
+const { maxSamples } = require('./runner-limits.json')
 
 const RUN_ROOT = path.join(os.tmpdir(), 'xunlian-runner')
 const MAX_OUTPUT_BYTES = 128 * 1024
@@ -143,7 +144,10 @@ function runProcess(command, args, { cwd, input = '', timeoutMs = 2000 }) {
 
 async function runSamples({ language = 'cpp', code = '', tests = [], timeLimitMs = 2000 }) {
   const safeLimit = Math.min(Math.max(Number(timeLimitMs) || 2000, 400), 6000)
-  const cleanTests = Array.isArray(tests) ? tests.slice(0, 16) : []
+  const cleanTests = Array.isArray(tests) ? tests : []
+  if (cleanTests.length > maxSamples) {
+    return { ok: false, stage: 'validate', message: `一次最多运行 ${maxSamples} 组样例，当前有 ${cleanTests.length} 组，请分批运行。`, results: [] }
+  }
   if (!code || !code.trim()) {
     return { ok: false, stage: 'validate', message: '请先输入或载入要运行的代码。', results: [] }
   }
@@ -258,7 +262,7 @@ async function runSamples({ language = 'cpp', code = '', tests = [], timeLimitMs
         verdict = 'WA'
       }
 
-      if (verdict === 'AC' || verdict === 'DONE') passedCount++
+      if (verdict === 'AC') passedCount++
       results.push({
         index: i + 1,
         verdict,
@@ -270,17 +274,20 @@ async function runSamples({ language = 'cpp', code = '', tests = [], timeLimitMs
       })
     }
 
-    const allPassed = results.length > 0 && results.every((r) => r.verdict === 'AC' || r.verdict === 'DONE')
+    const uncheckedCount = results.filter(r => r.verdict === 'DONE').length
+    const allPassed = results.length > 0 && passedCount === results.length
     return {
       ok: true,
       stage: 'done',
       compileMs,
       allPassed,
       passedCount,
+      uncheckedCount,
       totalCount: results.length,
       message: allPassed
         ? `全部 ${results.length} 组样例通过！`
-        : `通过 ${passedCount}/${results.length} 组样例`,
+        : `通过 ${passedCount}/${results.length} 组样例` +
+          (uncheckedCount ? `，${uncheckedCount} 组未填写预期输出，结果未核对` : ''),
       results,
     }
   } finally {

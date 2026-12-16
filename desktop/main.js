@@ -30,6 +30,8 @@ const PORT = Number(process.env.XUNLIAN_PORT || 18082)
 if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw new Error('Invalid XUNLIAN_PORT')
 const SMOKE_HIDDEN = process.env.XUNLIAN_DESKTOP_SMOKE === '1'
 const BASE_URL = `http://127.0.0.1:${PORT}`
+// Revalidate the HTML entry on each launch without clearing user data or hashed assets.
+const CLIENT_URL = `${BASE_URL}/?launch=${Date.now()}`
 const ROOT_DIR = path.resolve(__dirname, '..')
 const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach-0.1.0.jar')
 const desktopProfile = path.resolve(process.env.XUNLIAN_DESKTOP_PROFILE || path.join(ROOT_DIR, 'data', 'desktop-profile'))
@@ -306,11 +308,11 @@ async function runPetSubmitCheck(options = {}) {
   let sampleResult = {
     ok: true,
     stage: 'skipped',
-    allPassed: true,
+    allPassed: false,
     passedCount: 0,
     totalCount: 0,
     compileMs: 0,
-    message: '暂无公开样例，已跳过样例对拍',
+    message: '暂无公开样例，未核对输出，请自行确认后再提交。',
     results: [],
   }
   if (ctx.samples && ctx.samples.length > 0) {
@@ -343,7 +345,7 @@ async function runPetSubmitCheck(options = {}) {
   const passedLocal = !!(sampleResult.ok && sampleResult.allPassed)
   const localVerdict = !sampleResult.ok
     ? (sampleResult.stage === 'compile' ? 'CE' : 'ERR')
-    : (sampleResult.allPassed ? (sampleResult.totalCount > 0 ? 'AC' : 'READY') : (firstFail?.verdict || 'WA'))
+    : (sampleResult.allPassed ? 'AC' : (firstFail?.verdict || '未核对'))
 
   const summaryPayload = {
     ok: true,
@@ -390,6 +392,7 @@ async function runPetSubmitCheck(options = {}) {
     localVerdict,
     compileMs: summaryPayload.compileMs,
     compilerError: summaryPayload.compilerError ? summaryPayload.compilerError.slice(0, 260) : '',
+    sampleMessage: summaryPayload.sampleMessage,
     passedCount: summaryPayload.passedCount,
     totalCount: summaryPayload.totalCount,
     firstFail: summaryPayload.firstFail,
@@ -806,7 +809,7 @@ function createMainWindow() {
     },
   })
 
-  mainWin.loadURL(BASE_URL)
+  mainWin.loadURL(CLIENT_URL)
 
   mainWin.on('maximize', () => {
     if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('window:maximized-changed', true)
@@ -958,7 +961,7 @@ function showMainWindow(hash = '') {
     createMainWindow()
   }
   if (hash) {
-    mainWin.loadURL(`${BASE_URL}/#${hash.replace(/^#/, '')}`)
+    mainWin.loadURL(`${CLIENT_URL}#${hash.replace(/^#/, '')}`)
   }
   if (mainWin.isMinimized()) mainWin.restore()
   mainWin.show()

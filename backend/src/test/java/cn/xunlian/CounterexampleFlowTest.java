@@ -103,6 +103,38 @@ class CounterexampleFlowTest {
         assertThat(coach.snapshot(user(session)).workspace().feedback.get(0).note).isEqualTo("first-note");
     }
 
+    @Test void linkedPracticeUpdatesOnlyTheResumedTaskAndSurvivesUndo() throws Exception {
+        var s = account();
+        var plan = request(s, "/api/plan/tasks", Map.of("revision", 0, "problemId", CounterexamplePack.SOURCE), 200);
+        String original = plan.at("/workspace/plan/tasks/0/id").asText();
+        String template = request(s, "/api/templates", Map.of("title", "复用同一题"), 200).path("id").asText();
+        request(s, "/api/practice", Map.of("taskId", original), 200);
+        request(s, "/api/practice/" + original + "/hints", Map.of("kind","WA","shown",0), 200);
+        String use = "/api/templates/" + template + "/use";
+        var reused = request(s, use, Map.of("revision", coach.snapshot(user(s)).revision()), 200);
+        String replacement = reused.at("/workspace/plan/tasks/0/id").asText();
+        assertThat(replacement).isNotEqualTo(original);
+        assertThat(request(s, "/api/practice", Map.of("taskId",replacement), 200)
+                .at("/practice/taskId").asText()).isEqualTo(original);
+        var done = request(s, "/api/practice/" + original + "/finish",
+                Map.of("result","accepted","externalHelp","none","minutes",25), 200);
+        Snapshot saved = coach.snapshot(user(s));
+        assertThat(saved.workspace().plan.tasks.get(0).status).isEqualTo("assisted");
+        assertThat(saved.workspace().feedback).hasSize(1);
+        assertThat(saved.workspace().feedback.get(0).taskId).isEqualTo(original);
+        assertThat(request(s, "/api/practice", Map.of("taskId",replacement), 200).at("/practice/feedbackId"))
+                .isEqualTo(done.at("/practice/feedbackId"));
+        request(s, "/api/feedback", Map.of("revision", saved.revision(), "taskId", replacement,
+                "outcome","independent","minutes",1,"note",""), 400);
+        var undo = request(s, "/api/plan/undo", Map.of("revision", saved.revision()), 200);
+        assertThat(undo.at("/workspace/plan/tasks").size()).isOne();
+        assertThat(undo.at("/workspace/plan/tasks/0/status").asText()).isEqualTo("assisted");
+        var fresh = request(s, use, Map.of("revision", undo.path("revision").asLong()), 200);
+        String retry = fresh.at("/workspace/plan/tasks/0/id").asText();
+        assertThat(request(s, "/api/practice", Map.of("taskId",retry), 200).at("/practice/taskId").asText())
+                .isEqualTo(retry);
+    }
+
     @Test void newProbePacketUsesOnlyActivePriorConfirmation() throws Exception {
         var s = account();
         String first = "/api/counterexamples/probes/" + lab(s);

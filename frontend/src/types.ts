@@ -27,6 +27,7 @@ export interface Problem {
 export interface Task {
   id: string
   problemId: string
+  resumedPracticeId?: string | null
   day: number
   minutes: number
   status: string

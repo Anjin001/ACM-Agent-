@@ -5,7 +5,13 @@ import { api } from '../api'
 import type { Problem, SyncJob } from '../types'
 import { cfRank } from '../utils/cf'
 
-defineProps<{ problems: Record<string, Problem>; syncJob: SyncJob; ready?: boolean }>()
+const props = defineProps<{
+  problems: Record<string, Problem>
+  syncJob: SyncJob
+  ready?: boolean
+  demo: boolean
+  refreshWorkspace: () => Promise<void>
+}>()
 const emit = defineEmits<{ sync: [] }>()
 type Result = { problemId: string; status: string; submissions: number; firstAcceptedSeconds: number | null }
 type Assessment = {
@@ -51,10 +57,15 @@ async function update(path = '/assessment', method = 'GET', body?: unknown) {
   busy.value = true
   error.value = ''
   try {
-    state.value = await api<State>(path, method, body)
+    const result = await api<State>(path, method, body)
+    serverOffset = result.serverTime - Date.now() / 1000
+    // 短测写入会改变工作区版本，新抽到的题目也只在最新工作区中。
+    if (method !== 'GET' || result.current?.problemIds.some(id => !props.problems[id])) {
+      await props.refreshWorkspace()
+    }
+    state.value = result
     reflection.value = state.value.current?.reflection ?? ''
     reflectionSaved.value = path.endsWith('/reflection')
-    serverOffset = state.value.serverTime - Date.now() / 1000
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '短测请求失败'
   } finally {
@@ -84,7 +95,8 @@ onUnmounted(() => clearInterval(timer))
       </div>
 
       <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-      <p v-if="!ready" class="notice">
+      <p v-if="demo" class="notice">演示空间可查看短测历史，请登录个人账号后开始短测。</p>
+      <p v-else-if="!ready" class="notice">
         需要先绑定并同步 Codeforces 账号，才能按真实提交时间对账结算。
       </p>
 
@@ -93,7 +105,7 @@ onUnmounted(() => clearInterval(timer))
           v-for="(id, idx) in current.problemIds"
           :key="id"
           class="timed-problem-card"
-          :href="problems[id]?.url || '#'"
+          :href="problems[id]?.url"
           target="_blank"
           rel="noopener noreferrer"
         >
@@ -152,7 +164,7 @@ onUnmounted(() => clearInterval(timer))
       </form>
 
       <div class="assessment-actions">
-        <template v-if="state && canStart">
+        <template v-if="state && canStart && !demo">
           <button class="button primary" :disabled="busy || syncJob.status === 'running' || !ready" @click="update('/assessment', 'POST')">
             <Play :size="14" />开始新一轮短测
           </button>
@@ -162,7 +174,7 @@ onUnmounted(() => clearInterval(timer))
           </button>
           <span v-if="current?.cancelled" class="muted small-text">上一场已放弃</span>
         </template>
-        <template v-else-if="current && seconds > 0">
+        <template v-else-if="current && seconds > 0 && !demo">
           <button class="button outline" :disabled="busy" @click="update('/assessment/' + current.id + '/end', 'POST')">
             提前交卷
           </button>
@@ -170,7 +182,7 @@ onUnmounted(() => clearInterval(timer))
             放弃本场
           </button>
         </template>
-        <template v-else-if="current">
+        <template v-else-if="current && !demo">
           <button class="button outline" :disabled="busy || syncJob.status === 'running'" @click="emit('sync')">
             <RefreshCw :size="14" :class="{ spinning: syncJob.status === 'running' }" />同步 {{ current.handle }} 提交
           </button>

@@ -3,6 +3,7 @@ package cn.xunlian;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -306,7 +307,7 @@ public class CoachController {
         if (workspace.plan == null) bad("当前没有周计划");
         Task target = workspace.plan.tasks.stream().filter(t -> t.id.equals(taskId)).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "任务不存在或已移除"));
-        if (!"todo".equals(target.status) || workspace.practices.containsKey(taskId)) {
+        if (!"todo".equals(target.status) || workspace.practices.containsKey(target.practiceKey())) {
             bad("已有训练或复盘记录的任务不可直接删除");
         }
         workspace.plan.tasks.remove(target);
@@ -317,6 +318,7 @@ public class CoachController {
     }
 
     @PostMapping("/feedback")
+    @Transactional
     public Map<String, Object> feedback(@RequestBody FeedbackRequest body, HttpSession session) {
         if (!Set.of("independent", "editorial", "stuck").contains(Objects.toString(body.outcome(), ""))) bad("请选择完成情况");
         if (body.minutes() < 1 || body.minutes() > 600) bad("训练用时需在 1～600 分钟之间");
@@ -325,9 +327,9 @@ public class CoachController {
         Snapshot snapshot = checked(id, body.revision());
         Workspace workspace = snapshot.workspace();
         if (workspace.plan == null) bad("请先生成训练计划");
-        if (workspace.practices.containsKey(body.taskId())) bad("请在单题陪练页完成这次复盘");
         Task task = workspace.plan.tasks.stream().filter(item -> item.id.equals(body.taskId())).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "训练任务已变化，请刷新"));
+        if (workspace.practices.containsKey(task.practiceKey())) bad("请在单题陪练页完成这次复盘");
         Feedback feedback = new Feedback();
         feedback.id = UUID.randomUUID().toString();
         feedback.taskId = task.id;
@@ -341,14 +343,13 @@ public class CoachController {
             bad("题解要点最多 1200 字，本次失误最多 400 字");
         }
         feedback.createdAt = Instant.now().toString();
-        workspace.feedback.removeIf(item -> item.taskId.equals(task.id) && item.problemId.equals(task.problemId));
+        workspace.feedback.removeIf(item -> task.id.equals(item.taskId) && task.problemId.equals(item.problemId));
         workspace.feedback.add(feedback);
         task.status = body.outcome();
         workspace.proposal = null;
-        store.save(id, snapshot.revision(), workspace);
-
-        Problem problem = store.problems().stream().filter(item -> item.id.equals(feedback.problemId)).findFirst().orElse(null);
+        Problem problem = store.problem(feedback.problemId);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
+        store.save(id, snapshot.revision(), workspace);
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(body.outcome()) + "）");
         Map<String, Object> result = state(session);
         result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
@@ -428,11 +429,12 @@ public class CoachController {
     private void applyHistoricalPlan(long id, Snapshot snapshot, Workspace workspace, Plan previous, String label) {
         Map<String, Task> recorded = new LinkedHashMap<>();
         if (workspace.plan != null && previous.weekStart.equals(workspace.plan.weekStart)) {
-            workspace.plan.tasks.stream().filter(task -> !task.status.equals("todo")).forEach(task -> recorded.put(task.id, task));
+            workspace.plan.tasks.stream().filter(task -> !task.status.equals("todo")).forEach(task -> recorded.put(task.practiceKey(), task));
         }
         for (int i = 0; i < previous.tasks.size(); i++) {
-            Task current = recorded.remove(previous.tasks.get(i).id);
-            if (current != null) previous.tasks.set(i, current);
+            Task historical = previous.tasks.get(i);
+            Task current = recorded.remove(historical.practiceKey());
+            if (current != null) historical.status = current.status;
         }
         previous.tasks.addAll(recorded.values());
         previous.tasks.sort(Comparator.comparingInt(task -> task.day));
@@ -491,7 +493,10 @@ public class CoachController {
         item.topics = new ArrayList<>(workspace.profile.topics == null ? List.of() : workspace.profile.topics);
         item.level = workspace.profile.level;
         item.plan = store.copy(current, Plan.class);
-        for (Task task : item.plan.tasks) task.status = "todo";
+        for (Task task : item.plan.tasks) {
+            task.status = "todo";
+            task.resumedPracticeId = null;
+        }
         item.plan.basis = new ArrayList<>();
         item.plan.timeEcho = "";
         item.plan.modelMessage = "";
@@ -541,6 +546,7 @@ public class CoachController {
         for (Task task : reused.tasks) {
             task.id = UUID.randomUUID().toString();
             task.status = "todo";
+            task.resumedPracticeId = null;
         }
         archive(workspace);
         workspace.plan = reused;

@@ -33,6 +33,7 @@ export interface RunnerResponse {
   compilerError?: string
   allPassed?: boolean
   passedCount?: number
+  uncheckedCount?: number
   totalCount?: number
   message: string
   results: RunnerCaseResult[]

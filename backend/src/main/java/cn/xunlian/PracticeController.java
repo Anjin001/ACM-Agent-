@@ -63,19 +63,23 @@ public class PracticeController {
         long user = user(session);
         Snapshot snap = store.snapshot(user);
         Workspace w = snap.workspace();
-        Practice p = w.practices.get(body.taskId());
-        if (p != null) return view(user, w, p);
         if (body.taskId() == null || body.taskId().isBlank()) throw error(HttpStatus.BAD_REQUEST, "请选择训练任务");
+        Task task = task(w, body.taskId());
+        Practice p = w.practices.get(task == null ? body.taskId() : task.practiceKey());
+        if (p != null) return view(user, w, p);
         if (w.feedback.stream().anyMatch(f -> body.taskId().equals(f.taskId)))
             throw error(HttpStatus.CONFLICT, "该任务已有旧版复盘，可直接查看，不会覆盖原记录");
-        Task task = task(w, body.taskId());
         if (task == null || store.problem(task.problemId) == null) throw error(HttpStatus.NOT_FOUND, "找不到当前计划中的题目");
         // A plan replacement changes task IDs, not the underlying open attempt.
         Practice existing = w.practices.values().stream()
                 .filter(other -> other.finishedAt == null && task.problemId.equals(other.problemId))
                 .min(Comparator.comparingLong((Practice other) -> other.startedAt).thenComparing(other -> other.taskId))
                 .orElse(null);
-        if (existing != null) return view(user, w, existing);
+        if (existing != null) {
+            task.resumedPracticeId = existing.taskId;
+            store.save(user, snap.revision(), w);
+            return view(user, w, existing);
+        }
         p = new Practice();
         p.taskId = task.id;
         p.problemId = task.problemId;
@@ -397,8 +401,11 @@ public class PracticeController {
         f.editorialNotes = "";
         f.createdAt = Instant.now().toString();
         p.feedbackId = f.id;
-        Task t = task(w, id);
-        if (t != null) t.status = f.outcome;
+        if (w.plan != null) {
+            w.plan.tasks.stream()
+                    .filter(t -> id.equals(t.practiceKey()) && p.problemId.equals(t.problemId))
+                    .forEach(t -> t.status = f.outcome);
+        }
         w.feedback.removeIf(old -> id.equals(old.taskId) && p.problemId.equals(old.problemId));
         f.causes = memory.observeFeedback(user, f, store.problem(p.problemId));
         w.feedback.add(f);

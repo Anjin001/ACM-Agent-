@@ -245,9 +245,18 @@ const plan = computed(() => workspace.value?.plan)
 const tasks = computed(() => plan.value?.tasks || [])
 const planProblemIds = computed(() => tasks.value.map((t) => t.problemId))
 const reviewedTaskIds = computed(() => workspace.value?.feedback.map((item) => item.taskId) || [])
+const taskPractices = computed(() => {
+  const practices = workspace.value?.practices ?? {}
+  const linked: typeof practices = {}
+  for (const task of tasks.value) {
+    const practice = practices[task.resumedPracticeId ?? task.id]
+    if (practice) linked[task.id] = practice
+  }
+  return linked
+})
 const detachedPractices = computed(() =>
   Object.entries(workspace.value?.practices || {}).filter(
-    ([taskId, practice]) => !practice.finishedAt && !tasks.value.some((task) => task.id === taskId),
+    ([taskId, practice]) => !practice.finishedAt && !tasks.value.some((task) => (task.resumedPracticeId ?? task.id) === taskId),
   ),
 )
 const preflightChecks = computed(() =>
@@ -648,6 +657,10 @@ function removeTask(task: Task) {
   })
 }
 function openFeedback(task: Task) {
+  if (taskPractices.value[task.id]) {
+    enterPractice(task.resumedPracticeId ?? task.id)
+    return
+  }
   activeTask.value = task
   const previous = workspace.value?.feedback.find(
     (item) => item.taskId === task.id && item.problemId === task.problemId,
@@ -906,6 +919,12 @@ function refreshPracticeState() {
     adopt(await api<AppState>('/state'), false)
     void loadProfileModel()
   })
+}
+async function refreshAssessmentState() {
+  const value = await api<AppState>('/state')
+  if (value.username === state.value?.username && value.revision >= state.value.revision) {
+    adopt(value, drawer.value !== 'settings')
+  }
 }
 function addTopic(name: string) {
   setTopics([...workspace.value!.profile.topics, name])
@@ -1577,7 +1596,7 @@ onUnmounted(() => {
                   :tasks="visibleTasks"
                   :problems="problemMap"
                   :show-day="selectedDay < 0"
-                  :practices="workspace?.practices"
+                  :practices="taskPractices"
                   :reviewed="reviewedTaskIds"
                   :can-remove="true"
                   @practice="openPractice"
@@ -1616,7 +1635,7 @@ onUnmounted(() => {
                     <TaskList
                       :tasks="day.dayTasks"
                       :problems="problemMap"
-                      :practices="workspace?.practices"
+                      :practices="taskPractices"
                       :reviewed="reviewedTaskIds"
                       :can-remove="true"
                       @practice="openPractice"
@@ -1730,6 +1749,8 @@ onUnmounted(() => {
               :problems="problemMap"
               :sync-job="syncJob"
               :ready="canAssess"
+              :demo="state.demo"
+              :refresh-workspace="refreshAssessmentState"
               @sync="synchronize"
             />
           </AbilityAssessment>
@@ -1882,7 +1903,7 @@ onUnmounted(() => {
           :revision="state.revision"
           :username="state.username"
           :problems="problemMap"
-          :pending-intent="pendingTemplateIntent"
+          :pending-intent="busy ? null : pendingTemplateIntent"
           @use="useTemplate"
           @notify="notify"
           @login-required="requireTemplateLogin"

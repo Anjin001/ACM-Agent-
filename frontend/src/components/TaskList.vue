@@ -41,7 +41,7 @@ const labels: Record<string, string> = {
         type="button"
         class="task-check"
         :class="task.status"
-        :title="task.status === 'todo' ? '点击快速打卡复盘' : '点击修改复盘状态'"
+        :title="practices?.[task.id] ? '在单题陪练中查看或完成复盘' : task.status === 'todo' ? '点击快速打卡复盘' : '点击修改复盘状态'"
         :aria-label="`打卡复盘 ${problems[task.problemId]?.title || task.problemId}`"
         @click="$emit('feedback', task)"
       >

@@ -901,6 +901,36 @@ class CoachFlowTest {
         }
     }
 
+    @Test
+    void demoQuickReviewCanBeSavedAndEditedWithUnlinkedHistory() throws Exception {
+        MockHttpSession s = new MockHttpSession();
+        var before = getJson(s, "/api/bootstrap");
+        var history = before.at("/workspace/feedback");
+        assertThat(history.findValues("taskId").stream().anyMatch(JsonNode::isNull)).isTrue();
+        String id = before.at("/workspace/plan/tasks/2/id").asText();
+        for (int minutes : List.of(20, 31)) {
+            send(s, "POST", "/api/feedback", Map.of("revision", state(s).path("revision").asLong(),
+                    "taskId", id, "outcome", "editorial", "minutes", minutes, "note", "边界判断出错"));
+            var saved = state(s).at("/workspace/feedback");
+            assertThat(saved.size()).isEqualTo(history.size() + 1);
+            for (int i = 0; i < history.size(); i++) assertThat(saved.get(i)).isEqualTo(history.get(i));
+            assertThat(saved.get(history.size()).path("minutes").asInt()).isEqualTo(minutes);
+        }
+    }
+
+    @Test
+    void quickReviewPersistsNotesAndSelectedMistakesAsCauses() throws Exception {
+        for (boolean chip : List.of(true, false)) {
+            var s = register();
+            var plan = seedPlan(s);
+            send(s, "POST", "/api/feedback", Map.of("revision", plan.path("revision").asLong(),
+                    "taskId", plan.at("/workspace/plan/tasks/0/id").asText(), "outcome", "stuck", "minutes", 25,
+                    "note", chip ? "" : "二分边界判断错误", "mistakeNote", chip ? "边界条件 / 特判遗漏" : ""));
+            assertThat(state(s).at("/workspace/feedback/0/causes").toString()).contains("边界");
+            assertThat(getJson(s, "/api/memory").path("observations").toString()).contains("边界");
+        }
+    }
+
     private JsonNode seedPlan(MockHttpSession session) throws Exception {
         JsonNode generated = send(session, "POST", "/api/plan/generate", Map.of("revision", 0));
         if (generated.path("workspace").path("plan").path("tasks").isEmpty()) {

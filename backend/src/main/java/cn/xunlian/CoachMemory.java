@@ -29,7 +29,13 @@ public class CoachMemory {
     public List<String> observeFeedback(long userId, Feedback feedback, Problem problem) {
         List<String> tags = new ArrayList<>();
         String topic = problem == null || problem.tags.isEmpty() ? "" : problem.tags.get(0);
-        String causeText = feedback.confirmedCause == null ? feedback.note : feedback.confirmedCause;
+        String causeText = feedback.confirmedCause;
+        if (causeText == null) {
+            causeText = feedback.note == null ? "" : feedback.note;
+            if (feedback.mistakeNote != null && !feedback.mistakeNote.isBlank()) {
+                causeText = feedback.mistakeNote + (causeText.isBlank() ? "" : "；" + causeText);
+            }
+        }
         for (Nlp.Cause cause : Nlp.causes(causeText)) {
             tags.add(cause.tag());
             String statement = (topic.isBlank() ? "近期训练" : "「" + topic + "」训练")

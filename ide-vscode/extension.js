@@ -1131,7 +1131,7 @@ function activate(context) {
               } else if (payload.stage === 'local-failed') {
                 updateStatusBar(`$(error) ${payload.code || ''} 本地 ${payload.localVerdict || '未通过'}`)
                 if (statementPanel) {
-                  let detail = ''
+                  let detail = payload.sampleMessage || ''
                   if (payload.localVerdict === 'CE') {
                     detail = payload.compilerError || '编译错误'
                   } else if (payload.firstFail) {

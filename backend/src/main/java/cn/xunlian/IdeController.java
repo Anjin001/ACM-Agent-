@@ -132,7 +132,7 @@ public class IdeController {
 
         boolean taskUpdated = false;
         String targetTaskId = matchedTask == null ? "" : matchedTask.id;
-        boolean preserved = matchedTask != null && (workspace.practices.containsKey(targetTaskId)
+        boolean preserved = matchedTask != null && (workspace.practices.containsKey(matchedTask.practiceKey())
                 || workspace.practices.values().stream().anyMatch(p -> p.finishedAt == null && problem.id.equals(p.problemId))
                 || workspace.feedback.stream().anyMatch(f -> targetTaskId.equals(f.taskId)));
         boolean ojAccepted = Set.of("OK", "AC", "ACCEPTED").contains(Objects.toString(body.ojVerdict(), "").strip().toUpperCase(Locale.ROOT));

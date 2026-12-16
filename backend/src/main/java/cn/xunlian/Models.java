@@ -39,6 +39,9 @@ public final class Models {
     public static class Task {
         public String id;
         public String problemId;
+        /** 换计划后从此任务续练时，保留原练习的链接和复盘归属。 */
+        public String resumedPracticeId;
+        public String practiceKey() { return resumedPracticeId == null ? id : resumedPracticeId; }
         public int day;
         public int minutes;
         public String status = "todo";
