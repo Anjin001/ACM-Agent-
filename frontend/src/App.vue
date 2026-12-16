@@ -428,6 +428,22 @@ function openUpsolvingPage() {
   libraryTab.value = 'cf'
   switchView('library')
 }
+// 顶栏 CF 入口：未绑定时直接跳到设置里的 CF 绑定表单，而不是打开空白的补题雷达。
+function openCfBinding() {
+  if (state.value?.demo) {
+    modal.value = 'auth'
+    notify('请先登录个人账号后再绑定 CF Handle')
+    return
+  }
+  if (!canAssess.value) {
+    openDrawer('settings')
+    void nextTick(() => {
+      document.getElementById('cf-binding-section')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    return
+  }
+  openDrawer('upsolving')
+}
 function openQuickCommand() {
   if (desktopMode.value && window.xunlianDesktop?.openSpotlight) {
     window.xunlianDesktop.openSpotlight()
@@ -1195,7 +1211,7 @@ onUnmounted(() => {
             <em class="mono">{{ desktopMode ? 'Desktop' : 'Studio' }}</em>
           </span>
 
-          <button type="button" class="topbar-chip" @click="openDrawer('upsolving')">
+          <button type="button" class="topbar-chip" @click="openCfBinding">
             <span class="status-dot" :class="{ online: canAssess }" />
             <span class="mono">{{ canAssess ? workspace!.profile.handle : '绑定 CF' }}</span>
             <strong
@@ -2035,7 +2051,7 @@ onUnmounted(() => {
             </div>
           </section>
 
-          <section class="panel form-panel">
+          <section id="cf-binding-section" class="panel form-panel">
             <div class="panel-heading">
               <h2>Codeforces 绑定</h2>
               <Link2 :size="15" />
