@@ -504,7 +504,7 @@ async function askHint() {
 .growth-lv {
   padding: 1px 6px;
   border-radius: 99px;
-  background: #16a34a;
+  background: #15763a;
   color: #ffffff;
   font-size: 10.5px;
   font-weight: 800;

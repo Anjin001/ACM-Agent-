@@ -897,7 +897,7 @@ async function propose() {
       }),
     )
     stalePlan.value = false
-    notify('已生成草稿，原计划保持不变')
+    if (window.innerWidth > 940) notify('已生成草稿，原计划保持不变')
     ready = true
   })
   if (ready && window.innerWidth <= 940) {
@@ -1498,7 +1498,7 @@ onUnmounted(() => {
             <strong
               v-if="canAssess && workspace!.sync.rating"
               class="mono"
-              :style="{ color: cfRank(workspace!.sync.rating).color }"
+              :style="{ '--rating-color': cfRank(workspace!.sync.rating).color }"
             >
               {{ workspace!.sync.rating }}
             </strong>
@@ -1519,7 +1519,7 @@ onUnmounted(() => {
         <div class="topbar-right no-drag">
           <button
             type="button"
-            class="topbar-cmd-btn"
+            class="topbar-cmd-btn" aria-label="搜题或问毛怪" title="搜题或问毛怪"
             @click="commandPaletteOpen = true"
           >
             <Zap :size="13" />

@@ -352,68 +352,54 @@ onMounted(() => run('load', async () => {
 </template>
 
 <style scoped>
-.workspace-path { flex: 1 1 220px; width: auto; min-width: 0; }
-.workspace-link { text-align: left; color: #3159d9; overflow-wrap: anywhere; padding: 4px 0; }
-.workspace-source { max-height: 420px; overflow: auto; padding: 12px; background: #fff; }
-.workspace { margin-bottom: 22px; padding: clamp(16px, 3vw, 26px); display: grid; gap: 15px; min-width: 0; }
-.workspace-header, .workspace-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.workspace h2 { font-size: 19px; }
-.workspace h3 { font-size: 15px; }
-.workspace h4 { font-size: 13px; margin-bottom: 8px; }
-.workspace-header p, .workspace-hint, .workspace-actions p { color: #68788e; font-size: 12px; margin-top: 5px; }
-.workspace-picker { cursor: pointer; position: relative; overflow: hidden; }
-.workspace-picker input { position: absolute; inset: 0; cursor: pointer; opacity: 0; }
-.workspace-picker:focus-within { outline: 2px solid #3159d9; }
-.workspace-selection { background: #f6f8fc; border: 1px solid #e8eef7; border-radius: 8px; padding: 12px; }
-.workspace-selection p { margin-bottom: 6px; overflow-wrap: anywhere; }
-.workspace summary { cursor: pointer; font-weight: 600; color: #405985; }
-.workspace-files { max-height: 210px; overflow: auto; margin: 8px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
-.workspace-progress progress { width: 100%; accent-color: #3159d9; }
-.workspace-progress p { display: flex; align-items: center; gap: 8px; color: #53688c; font-size: 12px; }
-.workspace-topics { display: flex; flex-wrap: wrap; gap: 6px; }
-.workspace-topics span { padding: 3px 9px; border-radius: 5px; background: #eef3ff; color: #405985; font-size: 12px; }
-.workspace-actions label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: #465570; }
-.workspace input[type='checkbox'] { flex: 0 0 auto; width: auto; padding: 0; }
-.workspace-report { display: grid; gap: 14px; border-top: 1px solid #e9edf5; padding-top: 16px; line-height: 1.55; overflow-wrap: anywhere; }
-.workspace-assessment { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
-.workspace-assessment > div { padding: 13px; background: #f6f8fc; border-radius: 8px; }
-.workspace-assessment ul { padding-left: 18px; margin: 0; }
-.workspace-evidence, .workspace-messages { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
-.workspace-evidence li { border-bottom: 1px solid #edf0f6; padding: 6px 0; }
-.workspace-evidence code { color: #53688c; font-size: 12px; }
-.workspace-chat { display: grid; gap: 10px; }
-.workspace-tools { background: #f6f8fc; border: 1px solid #e8eef7; border-radius: 8px; padding: 10px; }
-.workspace-tools > summary { overflow-wrap: anywhere; }
-.workspace-tools[open] > summary { margin-bottom: 10px; }
-.workspace-messages { max-height: 360px; overflow: auto; }
-.workspace-messages li { background: #f5f7fc; padding: 8px 12px; border-radius: 8px; }
-.workspace-messages li.user { background: #eef3ff; }
-.workspace-messages p { white-space: pre-wrap; }
-.workspace-compose { display: grid; gap: 8px; }
-.workspace-compose textarea { min-height: 62px; }
-.workspace { gap:12px; padding:20px; align-content:start; margin:0; grid-template-columns:minmax(0,1fr); }
-.chat-head h2,.context-strip,.ask-suggestions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.chat-head h2 { font-size:17px; }
-.model-indicator { font-size:12px; font-weight:650; color:var(--ink); background:var(--bg); padding:6px 9px; border-radius:9px; }
-.context-strip span,.context-strip button { font-size:12px; color:var(--muted); }
-.context-strip span { padding-right:10px; border-right:1px solid var(--border-strong); }
-.context-strip button { color:var(--ink-soft); text-decoration:underline; text-underline-offset:3px; }
-.chat-welcome { padding:18px; background:linear-gradient(115deg,#0ab18011,#2685d909); border-radius:14px; }
-.chat-welcome strong { font-size:17px; }
-.chat-welcome p,.plan-reply p,.workspace-messages p { font-size:14px; color:var(--ink-soft); line-height:1.75; padding-top:5px; }
-.ask-suggestions { margin-top:14px; }
-.ask-suggestions button { padding:7px 10px; border-radius:9px; background:var(--surface); color:var(--ink-soft); border:1px solid var(--border); font-size:12px; text-align:left; }
-.ask-suggestions button:hover,.model-indicator:hover { box-shadow:0 0 0 1px #10b981; }
-.workspace-chat { grid-template-columns:minmax(0,1fr); gap:14px; }
-.workspace-messages { min-height:160px; max-height:min(44vh,460px); gap:14px; overscroll-behavior:contain; }
-.workspace-messages>li { max-width:95%; width:fit-content; border-radius:14px 14px 14px 4px; background:var(--bg); padding:13px 16px; font-size:13px; overflow-wrap:anywhere; }
-.workspace-messages>li.user { justify-self:end; border-radius:14px 14px 4px 14px; background:#10b98116; }
-.workspace summary,.workspace-actions label,.workspace-hint,.workspace-tools,.workspace-link { color:var(--ink-soft); }
-.workspace-messages details { margin-top:4px; font-size:12px; color:var(--muted); }
-.workspace-messages details li { background:none; }
-.workspace-tools,.workspace-selection,.workspace-assessment>div,.workspace-source,.workspace-topics span { background:var(--bg); border-color:var(--border); color:var(--ink-soft); min-width:0; }
-.plan-reply { border-left:3px solid #16a37a; padding:9px 13px; background:#10b98110; border-radius:4px 12px 12px 4px; font-size:13px; }
-.workspace-compose { padding:12px; border:1px solid var(--border-strong); border-radius:16px; }
+.workspace { display:grid; min-width:0; gap:12px; padding:20px; align-content:start; margin:0; grid-template-columns:minmax(0,1fr); }
+.workspace h2 {font-size:17px;}
+.workspace h3 {font-size:15px;}
+.workspace h4 {font-size:13px;margin-bottom:8px;}
+.workspace-header,.workspace-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+.workspace-header p,.workspace-hint,.workspace-actions p {color:var(--ink-soft);font-size:12px;margin-top:5px;}
+.workspace summary {cursor:pointer;font-weight:600;color:var(--ink-soft);font-size:14px;}
+.workspace-report,.workspace-tools,.workspace-selection {padding:12px 14px; border-radius:10px; background:var(--surface-subtle); border:1px solid var(--border);min-width:0;color:var(--ink-soft);}
+.workspace-report {line-height:1.55;overflow-wrap:anywhere;}
+.workspace-report[open] > summary,.workspace-tools[open] > summary {margin-bottom:10px;}
+.workspace-report > :not(summary) + * {margin-top:14px;}
+.workspace-assessment {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;}
+.workspace-assessment > div {padding:13px;border-radius:8px;background:var(--bg);min-width:0;}
+.workspace-assessment ul {padding-left:18px;margin:0;}
+.workspace-path {flex:1 1 220px;width:auto;min-width:0;}
+.workspace-actions {margin-top:10px;}
+.workspace-actions label {display:flex;align-items:center;gap:8px;margin:0;font-size:13px;color:var(--ink-soft);}
+.workspace input[type='checkbox'] {flex:0 0 auto;width:auto;padding:0;}
+.workspace-link {text-align:left;color:var(--ink-soft);overflow-wrap:anywhere;padding:4px 0;text-decoration:underline;}
+.workspace-source {max-height:420px;overflow:auto;padding:12px;background:var(--bg);min-width:0;}
+.workspace-selection p {margin-bottom:6px;overflow-wrap:anywhere;}
+.workspace-progress progress {width:100%;accent-color:#0f927d;}
+.workspace-progress p {display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;}
+.workspace-topics {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;}
+.workspace-topics span {padding:3px 9px;border-radius:5px;background:var(--bg);border:1px solid var(--border);color:var(--ink-soft);font-size:12px;}
+.workspace-files,.workspace-evidence,.workspace-messages {list-style:none;padding:0;margin:8px 0 0;display:grid;gap:6px;font-size:13.5px;}
+.workspace-files {max-height:210px;overflow:auto;overflow-wrap:anywhere;}
+.workspace-evidence li {border-bottom:1px solid var(--border);padding:6px 0;}
+.workspace-evidence code {color:var(--muted);font-size:12px;}
+.chat-head h2,.context-strip,.ask-suggestions {display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.model-indicator {font-size:12px;font-weight:650;color:var(--ink);background:var(--bg);padding:6px 9px;border-radius:9px;}
+.context-strip span,.context-strip button {font-size:12px;color:var(--muted);}
+.context-strip span {padding-right:10px;border-right:1px solid var(--border-strong);}
+.context-strip button {color:var(--ink-soft);text-decoration:underline;text-underline-offset:3px;}
+.chat-welcome {padding:18px;background:linear-gradient(115deg,#0ab18011,#2685d909);border-radius:14px;}
+.chat-welcome strong {font-size:17px;}
+.chat-welcome p,.plan-reply p,.workspace-messages p {font-size:14px;color:var(--ink-soft);line-height:1.75;padding-top:5px;}
+.ask-suggestions {margin-top:14px;}
+.ask-suggestions button {padding:7px 10px;border-radius:9px;background:var(--surface);color:var(--ink-soft);border:1px solid var(--border);font-size:12px;text-align:left;}
+.ask-suggestions button:hover,.model-indicator:hover {box-shadow:0 0 0 1px #10b981;}
+.workspace-chat {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;}
+.workspace-messages {overflow-y:auto;min-height:160px;gap:14px;overscroll-behavior:contain;}
+.workspace-messages>li {max-width:95%;width:fit-content;border:1px solid var(--border);border-radius:14px 14px 14px 4px;background:var(--bg);padding:13px 16px;font-size:13px;overflow-wrap:anywhere;}
+.workspace-messages>li.user {justify-self:end;border-radius:14px 14px 4px 14px;background:#10b98116;}
+.workspace-messages p {white-space:pre-wrap;}
+.workspace-messages details {margin-top:4px;font-size:12px;color:var(--muted);}
+.plan-reply {border-left:3px solid #16a37a;padding:9px 13px;background:#10b98110;border-radius:4px 12px 12px 4px;font-size:13px;}
+.workspace-compose {display:grid;gap:8px;padding:12px;border:1px solid var(--border-strong);border-radius:16px;}
 .workspace-compose:focus-within { border-color:#139e80; box-shadow:0 0 0 3px #0ca58110; }
 .workspace-compose textarea { padding:5px; border:0; color:var(--ink); line-height:1.6; background:transparent; min-height:68px; resize:vertical; box-shadow:none; }
 .workspace-compose textarea:focus { outline:none; box-shadow:none; }

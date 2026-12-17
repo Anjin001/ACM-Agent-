@@ -266,12 +266,12 @@ function clickCell(area: string, cell: DifficultyCell) {
   z-index: 2;
   box-shadow: 0 0 0 2px #111827, 0 4px 12px rgba(15, 23, 42, 0.12);
 }
-.lv-0 { background: #f3f4f6; color: #cbd5e1; font-weight: 500; }
+.lv-0 { background: #f3f4f6; color: #64748b; font-weight: 500; }
 .lv-0:hover { background: #e5e7eb; color: #6b7280; }
 .lv-tried { background: #fffbeb; color: #b45309; border-color: #fcd34d; font-size: 12.5px; }
 .lv-1 { background: #dcfce7; color: #166534; }
 .lv-2 { background: #86efac; color: #14532d; }
-.lv-3 { background: #40c463; color: #ffffff; }
+.lv-3 { background: #40c463; color: #062f19; }
 .lv-4 { background: #216e39; color: #ffffff; }
 .matrix-empty { font-size: 13.5px; color: var(--muted); padding: 16px 0; }
 .matrix-panel {grid-template-columns:minmax(0,1fr);}

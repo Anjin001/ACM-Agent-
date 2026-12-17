@@ -271,7 +271,7 @@ function togglePin(day: ActivityDay) {
   gap: 5px;
   padding: 4px 10px;
   border-radius: 7px;
-  background: #f9fafb;
+  background: var(--surface-subtle);
   border: 1px solid var(--border);
   font-size: 12.5px;
   color: var(--ink-soft);
@@ -286,7 +286,7 @@ function togglePin(day: ActivityDay) {
   display: inline-flex;
   padding: 3px;
   border-radius: 8px;
-  background: #f3f4f6;
+  background: var(--bg);
   gap: 2px;
 }
 .range-switch button {
@@ -298,7 +298,7 @@ function togglePin(day: ActivityDay) {
 }
 .range-switch button:hover { color: var(--ink); }
 .range-switch button.active {
-  background: #ffffff;
+  background: var(--surface);
   color: var(--ink);
   font-weight: 650;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
@@ -424,8 +424,8 @@ button.heatmap-cell.pinned {
   gap: 12px;
   padding: 9px 13px;
   border-radius: 9px;
-  background: #f0fdf4;
-  border: 1px solid #bbf7d0;
+  background: #16a34a12;
+  border: 1px solid #16a34a55;
   font-size: 13px;
   color: var(--ink-soft);
 }
@@ -443,14 +443,14 @@ button.heatmap-cell.pinned {
   border: 1px solid #bbf7d0;
   color: #166534;
 }
-.ac-num { color: #15803d; }
+.ac-num { color: var(--ink); }
 .pinned-close {
   width: 24px;
   height: 24px;
   border-radius: 6px;
   display: grid;
   place-items: center;
-  color: #166534;
+  color: var(--ink-soft);
 }
 .pinned-close:hover { background: rgba(22, 163, 74, 0.12); }
 
