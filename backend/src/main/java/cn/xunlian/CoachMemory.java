@@ -15,12 +15,12 @@ import static cn.xunlian.Models.*;
 @Service
 public class CoachMemory {
     private final MemoryStore memory;
-
     private final CoachStore store;
-
     private final TopicService topics;
+    private final RecallExamples examples;
 
-    public CoachMemory(MemoryStore memory, CoachStore store, TopicService topics) {
+    public CoachMemory(MemoryStore memory, CoachStore store, TopicService topics, RecallExamples examples) {
+        this.examples = examples;
         this.topics = topics;
         this.memory = memory;
         this.store = store;
@@ -45,8 +45,9 @@ public class CoachMemory {
         memory.syncProfile(userId, "constraint", handle.isEmpty() ? "" : "CF handle 关联：" + handle, "用于同步公开提交记录");
     }
 
+    @Transactional
     public List<String> observeFeedback(long userId, Feedback f, Problem problem) {
-        memory.detach(userId, f.id);
+        var previous = memory.detach(userId, f.id);
         String text = f.confirmedCause;
         if (text == null) {
             text = Objects.toString(f.mistakeNote, "").strip();
@@ -73,6 +74,7 @@ public class CoachMemory {
             memory.linkExample(userId, f, problem, topic, "", "strength", label + "题目可以明显快于预估时间独立完成",
                     "来自 " + problem.code + " · 预估 " + problem.minutes + " 分钟，实际 " + f.minutes + " 分钟");
         }
+        examples.reconcile(userId, f.id, previous);
         return tags;
     }
 
@@ -165,10 +167,28 @@ public class CoachMemory {
 
     public List<Feedback> visibleFeedback(long user, Workspace w) {
         Set<String> ignored = new HashSet<>();
+        Map<String,Set<String>> kept = new HashMap<>();
         for (Observation o : memory.list(user, false)) {
-            if (!o.active || "stable".equals(o.status)) o.evidence.forEach(e -> ignored.add(e.feedbackId()));
+            for (MemoryEvidence e : o.evidence) {
+                if (!o.active || "stable".equals(o.status)) ignored.add(e.feedbackId());
+                else if (!o.cause.isEmpty() && "example".equals(e.role()))
+                    kept.computeIfAbsent(e.feedbackId(), k -> new LinkedHashSet<>()).add(o.cause);
+            }
         }
-        return w.feedback.stream().filter(f -> !ignored.contains(f.id)).toList();
+        List<Feedback> visible = new ArrayList<>();
+        for (Feedback f : w.feedback) {
+            if (!ignored.contains(f.id)) { visible.add(f); continue; }
+            // Free-form notes can mention several causes. For a partially muted review keep
+            // the dated outcome and the remaining labels only, never the original prose.
+            if (kept.containsKey(f.id)) {
+                Feedback row = store.copy(f, Feedback.class);
+                row.causes = new ArrayList<>(kept.get(f.id));
+                row.confirmedCause = String.join("、", row.causes);
+                row.note = row.mistakeNote = row.editorialNotes = "";
+                visible.add(row);
+            }
+        }
+        return visible;
     }
 
     public void event(long userId, String type, String summary) {

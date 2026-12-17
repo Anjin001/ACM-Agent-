@@ -444,6 +444,8 @@ class CoachGrowthTest {
         assertThat(RecallExamples.matches("24","2 4")).isFalse();
         assertThat(claim(u,"边界").validations).isZero();
         var w = store.snapshot(u.id).workspace();
+        assertThat(recall.insights(u.id,w,"二分我记住了吗？").localReply())
+                .contains("\n换一道陌生题","重复值").doesNotContain("\\n", hidden);
         assertThat(store.encode(w)).doesNotContain(hidden);
         assertThat(recall.insights(u.id,w,"二分有哪些回想").toString()).doesNotContain(hidden, input).contains("有把握且答对");
         assertThat(deck(other).toString()).doesNotContain(exampleId,hidden);
@@ -498,6 +500,8 @@ class CoachGrowthTest {
         var w = store.snapshot(u.id).workspace();
         var summary = recall.insights(u.id, w, "几何我记住了吗？");
         assertThat(summary.localReply()).contains("227A","答对但不确定").doesNotContain("二分","706B","首答正确 1/2");
+        assertThat(summary.localReply()).doesNotContain("\\n");
+        assertThat(summary.facts().toString()).contains("共线");
         assertThat(recall.insights(u.id,w,"我的回想情况").localReply()).contains("首答正确 1/2","706B","227A");
         memories.detach(u.id, binary.sourceId);
         assertThat(deck(u).at("/stats/count").asInt()).isOne();
@@ -506,6 +510,46 @@ class CoachGrowthTest {
         assertThat(RecallCoach.interval(1)).isEqualTo(3);
         assertThat(RecallCoach.interval(2)).isEqualTo(7);
         assertThat(RecallCoach.interval(99)).isEqualTo(14);
+    }
+
+    @Test
+    void changingWordsKeepsPersonalExamplesButRetractingTheCauseCleansDerivedData() throws Exception {
+        Student u = student();
+        Task task = add(u,"CF-706-B");
+        review(u,task,"stuck","二分边界",false);
+        var before = claim(u,"边界");
+        recall.configure(u.id, before.id, new RecallCoach.Preference("检查等号",false));
+        recall.keepExample(u.id, new RecallExamples.Draft(before.id, before.sourceId, "", "计数", "2 2", "2", "保留重复值",true));
+        priorRecall(u, before, 1, false,false);
+        review(u,task,"stuck","二分边界，漏掉等号",false);
+        var same = deck(u);
+        assertThat(same.at("/tracks/0/example/code").asText()).isEqualTo("706B");
+        assertThat(same.at("/tracks/0/cue").asText()).isEqualTo("检查等号");
+        assertThat(same.at("/stats/count").asInt()).isOne();
+        review(u,task,"stuck","超时",false);
+        for (String table : List.of("recall_attempts","recall_preferences","recall_examples"))
+            assertThat(db.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE user_id=?",Integer.class,u.id)).isZero();
+        assertThat(deck(u).toString()).doesNotContain("检查等号",before.id);
+        review(u,task,"stuck","二分边界",false);
+        var next = claim(u,"边界");
+        assertThat(recall.keepExample(u.id, new RecallExamples.Draft(next.id,next.sourceId,"","计数","1","1","重新核实",true))
+                .tracks().get(0).example()).isNotNull();
+    }
+
+    @Test
+    void partialMuteKeepsActiveCauseWithoutPassingTheOriginalProseToCoach() throws Exception {
+        Student u = student();
+        Task task = add(u,"CF-706-B");
+        review(u,task,"stuck","二分边界，还有多组数据未清空 PRIVATE_MARKER",false);
+        var boundary = claim(u,"边界");
+        memories.correct(u.id,boundary.id,null,false);
+        var w = store.snapshot(u.id).workspace();
+        var visible = coach.visibleFeedback(u.id,w);
+        assertThat(visible).hasSize(1);
+        assertThat(visible.get(0).causes).containsExactly("实现");
+        assertThat(store.encode(visible)).doesNotContain("PRIVATE_MARKER","边界");
+        assertThat(w.feedback.get(0).mistakeNote).contains("PRIVATE_MARKER");
+        assertThat(deck(u).toString()).doesNotContain(boundary.id);
     }
 
     private Feedback evidence(Student u,String id,int daysAgo,String outcome,String cause,String target) {

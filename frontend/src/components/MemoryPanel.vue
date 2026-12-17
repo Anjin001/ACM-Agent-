@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { MemoryEvent, Observation } from '../types'
+import type { MemoryEvent, Observation, RecallTrack } from '../types'
 
 const props = defineProps<{
   observations: Observation[]
+  tracks?: RecallTrack[]
   events: MemoryEvent[]
   busy?: string
   scheduled: string[]
@@ -26,6 +27,7 @@ const kindLabels: Record<string, string> = {
   strength: '优势',
 }
 const kindOrder = ['error_pattern', 'constraint', 'goal', 'strength', 'exposure', 'code_issue']
+const tracksById = computed(() => new Map((props.tracks || []).map(t => [t.key, t])))
 const scope = ref('all')
 const search = ref('')
 const selectedCause = ref('')
@@ -190,7 +192,9 @@ function formatDate(value: string) {
             </span>
             <b>换题验证 {{ item.validations }}/2</b>
             <span v-if="item.dueOn">{{ item.due ? '已到期' : '建议 ' + item.dueOn + ' 再练' }}</span>
-            <span v-if="item.reminder && item.status !== 'stable'" class="mem-tip">下次检查 · {{ item.reminder }}</span>
+            <span v-if="item.reminder && item.status !== 'stable'" class="mem-tip">
+              下次检查 · {{ tracksById.get(item.id)?.cue || item.reminder }}
+            </span>
           </div>
           <details v-if="item.evidence.length" class="evidence-list">
             <summary>查看练习依据 · {{ item.evidence.length }}</summary>

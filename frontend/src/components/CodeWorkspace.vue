@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { CalendarDays, FolderOpen, LoaderCircle, Send, Sparkles } from 'lucide-vue-next'
 import { api, ApiError } from '../api'
 
@@ -23,6 +23,21 @@ const emit = defineEmits<{
 }>()
 const question = defineModel<string>('instruction', { required: true })
 const associate = ref(false)
+const recallQuestion = ref<string | null>(null)
+const input = ref<HTMLTextAreaElement>()
+const composer = computed({
+  get: () => recallQuestion.value ?? question.value,
+  set: (text: string) => {
+    if (recallQuestion.value === null) question.value = text
+    else recallQuestion.value = text
+  },
+})
+function discussRecall(topic: string, cause: string) {
+  const subject = topic ? topic + '的' + cause : cause
+  recallQuestion.value = '关于' + subject + '，我真的记住了吗？请对照我的回想首答和换题记录，给我一个下次能执行的检查动作。'
+  void nextTick(() => input.value?.focus())
+}
+defineExpose({ discussRecall })
 const draftHints = ['我的最近几次失误有什么共性？', '哪些我以为会了，换题还会再犯？', '根据我的 CF 记录，我该从多少分练起？', '这周只练字符串，每天 60 分钟']
 
 interface WorkspaceReport {
@@ -139,28 +154,31 @@ function seeDraft() {
 }
 function ask() {
   void run('chat', async () => {
-    if (!question.value.trim()) return
-    const note = question.value.trim()
-    if (remember.value && note.length > 300) throw new Error('加入教练记忆的自述最多 300 字')
+    if (!composer.value.trim()) return
+    const note = composer.value.trim()
+    const recall = recallQuestion.value !== null
+    const keep = !recall && remember.value
+    if (keep && note.length > 300) throw new Error('加入教练记忆的自述最多 300 字')
     const result = await api<WorkspaceReport>('/code/workspace/chat', 'POST', {
-      problemId: associate.value ? props.focusId : undefined,
+      problemId: !recall && associate.value ? props.focusId : undefined,
       workspaceId: report.value?.id,
       revision: report.value?.revision ?? 0,
-      sourceFile: attachSource.value ? source.value?.file : undefined,
-      sourceLine: attachSource.value ? source.value?.firstLine : undefined,
+      sourceFile: !recall && attachSource.value ? source.value?.file : undefined,
+      sourceLine: !recall && attachSource.value ? source.value?.firstLine : undefined,
       question: note,
       useModel: props.aiConfigured && useModel.value,
-      remember: remember.value,
+      remember: keep,
     })
     if (props.demo && report.value) result.messages = [...report.value.messages, ...result.messages.slice(-2)].slice(-30)
     report.value = result
-    if (question.value.trim() === note) question.value = ''
-    attachSource.value = false
+    if (recall && recallQuestion.value?.trim() === note) recallQuestion.value = null
+    if (!recall && question.value.trim() === note) question.value = ''
+    if (!recall) attachSource.value = false
     await nextTick()
     const messages = document.querySelector('.workspace-messages')
     if (messages) messages.scrollTop = messages.scrollHeight
-    if (remember.value) emit('refresh')
-    remember.value = false
+    if (keep) emit('refresh')
+    if (!recall) remember.value = false
   })
 }
 
@@ -249,7 +267,7 @@ onMounted(() => run('load', async () => {
           <strong>今天想从哪里开始？</strong>
           <p>可以先聊一个卡点，或告诉我这周有几天能练。改计划会先给你看草稿。</p>
           <div class="ask-suggestions">
-            <button v-for="hint in draftHints" :key="hint" type="button" @click="question = hint">{{ hint }}</button>
+            <button v-for="hint in draftHints" :key="hint" type="button" @click="composer = hint">{{ hint }}</button>
           </div>
         </div>
         <ol v-if="report?.messages.length" class="workspace-messages" aria-live="polite">
@@ -328,21 +346,25 @@ onMounted(() => run('load', async () => {
     </details>
 
         <form class="workspace-compose" @submit.prevent="ask">
-          <textarea v-model="question" rows="3" maxlength="1000" aria-label="回复教练"
+          <div v-if="recallQuestion !== null" class="recall-consult">
+            <span>追问回想 · 保留原草稿，不附带自检句、反例或源码</span>
+            <button type="button" class="text-button" :disabled="!!busy" @click="recallQuestion = null">返回原草稿</button>
+          </div>
+          <textarea ref="input" v-model="composer" rows="3" maxlength="1000" aria-label="回复教练"
             placeholder="说说哪里卡住了，或写下排期要求，例如「周六 90 分钟，这周只练二分」"
             @keydown.ctrl.enter.prevent="ask" />
-          <div class="workspace-actions options">
+          <div v-if="recallQuestion === null" class="workspace-actions options">
             <label v-if="!demo"><input v-model="remember" type="checkbox" :disabled="!!busy" />记住这句话</label>
             <label v-if="focusId && focusCode"><input v-model="associate" type="checkbox" :disabled="!!busy" />问 {{ focusCode }} 思路</label>
             <label v-if="source && aiConfigured"><input v-model="attachSource" type="checkbox" />附上预览片段</label>
             <button v-if="!demo && !report?.folder && report?.messages.length" class="text-button" type="button" :disabled="!!busy" @click="clear">清空对话</button>
           </div>
-          <p v-if="associate" class="workspace-hint">本题通过前的解法提示会记为有帮助。投喂奖励照常发放。</p>
+          <p v-if="associate && recallQuestion === null" class="workspace-hint">本题通过前的解法提示会记为有帮助。投喂奖励照常发放。</p>
           <div class="workspace-actions send-actions">
-            <button type="button" class="button outline" :disabled="!!busy || previewing" @click="emit('preview')">
+            <button v-if="recallQuestion === null" type="button" class="button outline" :disabled="!!busy || previewing" @click="emit('preview')">
               <CalendarDays :size="15" />预览计划
             </button>
-            <button class="button primary" :disabled="!!busy || previewing || !question.trim()" type="submit">
+            <button class="button primary" :disabled="!!busy || previewing || !composer.trim()" type="submit">
               <Send :size="15" />{{ busy === 'chat' ? '正在回复' : '发送' }}
             </button>
           </div>
@@ -352,6 +374,7 @@ onMounted(() => run('load', async () => {
 </template>
 
 <style scoped>
+.recall-consult { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; color:var(--ink-soft); font-size:12px; }
 .workspace { display:grid; min-width:0; gap:12px; padding:20px; align-content:start; margin:0; grid-template-columns:minmax(0,1fr); }
 .workspace h2 {font-size:17px;}
 .workspace h3 {font-size:15px;}

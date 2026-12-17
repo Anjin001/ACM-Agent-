@@ -55,16 +55,40 @@ public class RecallExamples {
                 user, target.id, item.id(), item.feedbackId(), store.encode(item));
     }
 
+    // Updating a review can move it to a different cause. Remove derived records for withdrawn
+    // sources only, so merely editing the wording never wipes a learner's examples or attempts.
+    void reconcile(long user, String feedback, List<String> previous) {
+        for (String key : previous) {
+            List<String> sources = db.queryForList("""
+                    SELECT feedback_id FROM coach_evidence WHERE user_id=? AND observation_id=? AND evidence_role='example'
+                    """, String.class, user, key);
+            if (sources.contains(feedback)) continue;
+            if (sources.isEmpty()) {
+                db.update("DELETE FROM recall_attempts WHERE user_id=? AND item_key=?", user, key);
+                db.update("DELETE FROM recall_preferences WHERE user_id=? AND item_key=?", user, key);
+                db.update("DELETE FROM recall_examples WHERE user_id=? AND observation_id=?", user, key);
+                continue;
+            }
+            db.queryForList("SELECT id FROM recall_examples WHERE user_id=? AND observation_id=? AND feedback_id=?",
+                    String.class,user,key,feedback).forEach(id -> remove(user, id));
+            purge(user, key, r -> feedback.equals(r.sourceId()));
+        }
+    }
+
     void remove(long user, String id) {
         String key = db.queryForList("SELECT observation_id FROM recall_examples WHERE user_id=? AND id=?", String.class,
                 user, id).stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "反例已不存在"));
         // Answers can contain the exact input, expected output and the learner's explanation. Purge just that example.
+        purge(user, key, result -> id.equals(result.exampleId()));
+        db.update("DELETE FROM recall_examples WHERE user_id=? AND observation_id=? AND id=?", user, key, id);
+    }
+
+    private void purge(long user, String key, java.util.function.Predicate<RecallCoach.Result> matches) {
         var days = db.queryForList("SELECT payload FROM recall_attempts WHERE user_id=? AND item_key=?", String.class, user, key)
-                .stream().map(row -> store.decode(row, RecallCoach.Result.class)).filter(r -> id.equals(r.exampleId())).toList();
+                .stream().map(row -> store.decode(row, RecallCoach.Result.class)).filter(matches).toList();
         for (var result : days) {
             db.update("DELETE FROM recall_attempts WHERE user_id=? AND item_key=? AND attempt_day=?", user, key, result.day());
         }
-        db.update("DELETE FROM recall_examples WHERE user_id=? AND observation_id=? AND id=?", user, key, id);
     }
 
     static String field(String value, int limit, String name) {

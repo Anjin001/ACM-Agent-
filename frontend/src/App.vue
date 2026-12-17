@@ -143,6 +143,12 @@ const scheduleExpanded = ref(false)
 const scheduleMode = ref<'list' | 'week'>('list')
 const libraryTab = ref<LibraryTab>('catalog')
 const coachTab = ref<CoachTab>('workspace')
+const coachChat = ref<InstanceType<typeof CodeWorkspace>>()
+async function discussRecall(topic: string, cause: string) {
+  openCoach('workspace')
+  await nextTick()
+  coachChat.value?.discussRecall(topic, cause)
+}
 const journalSearch = ref('')
 const journalStatus = ref('')
 const confirmedChecks = ref<Record<string, boolean>>({})
@@ -2159,7 +2165,7 @@ onUnmounted(() => {
             </nav>
           </div>
           <div v-show="coachTab === 'workspace'" class="coach-columns">
-            <CodeWorkspace :key="state.username" v-model:instruction="instruction"
+            <CodeWorkspace ref="coachChat" :key="state.username" v-model:instruction="instruction"
               :ai-configured="!state.demo && state.aiConfigured" :demo="state.demo" :level="trainingLevel ?? 0"
               :review-count="recentFeedback.length" :memory-count="activeMemories.length"
               :focus-id="heroProblem?.id" :focus-code="heroProblem?.code"
@@ -2173,11 +2179,12 @@ onUnmounted(() => {
               @settings="openDrawer('settings')" />
           </div>
           <RecallPanel v-if="coachTab === 'memory' && memoryData.recall" :key="'recall-' + state.username"
+            :feedback="workspace!.feedback" @ask="discussRecall"
             :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
             :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
             @retest="scheduleRetest" @learn="abilityTab = 'learning'; switchView('ability')" />
           <MemoryPanel v-if="coachTab === 'memory'" :key="state.username"
-            :observations="memoryData.observations" :events="memoryData.events"
+            :observations="memoryData.observations" :events="memoryData.events" :tracks="memoryData.recall?.tracks"
             :scheduled="scheduledChecks" :busy="memoryBusy || busy"
             @correct="correctMemory" @remove="removeMemory" @add="addMemory" @refresh="loadMemory"
             @retest="scheduleRetest" @locate="locateReview" />

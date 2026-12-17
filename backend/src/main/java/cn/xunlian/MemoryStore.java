@@ -171,8 +171,12 @@ public class MemoryStore {
         }
     }
 
-    void detach(long user, String feedbackId) {
+    List<String> detach(long user, String feedbackId) {
+        List<String> previous = db.queryForList("""
+                SELECT observation_id FROM coach_evidence WHERE user_id=? AND feedback_id=? AND evidence_role='example'
+                """, String.class, user, feedbackId);
         db.update("DELETE FROM coach_evidence WHERE user_id=? AND feedback_id=?", user, feedbackId);
+        return previous;
     }
 
     void linkExample(long user, Feedback feedback, Problem problem, String topic, String cause, String kind,

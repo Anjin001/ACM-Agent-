@@ -16,6 +16,7 @@ const question = ref('')
 const input = ref(props.seed?.input || '')
 const expected = ref(props.seed?.expected || '')
 const reason = ref('')
+const rows = (value: string) => Math.max(3, Math.min(9, value.trimEnd().split('\n').length))
 const confirmed = ref(false)
 const removing = ref(false)
 const sending = ref(false)
@@ -53,10 +54,10 @@ async function commit(remove = false) {
     </label>
     <div class="io">
       <label>最小输入
-        <textarea v-model="input" required rows="3" maxlength="350" placeholder="贴入一组合法的小数据" />
+        <textarea v-model="input" required :rows="rows(input)" maxlength="350" placeholder="贴入一组合法的小数据" />
       </label>
       <label>预期输出
-        <textarea v-model="expected" required rows="3" maxlength="250" placeholder="先手算，次日核对" />
+        <textarea v-model="expected" required :rows="rows(expected)" maxlength="250" placeholder="先手算，次日核对" />
       </label>
     </div>
     <label>这组数据为什么容易错
@@ -75,7 +76,7 @@ async function commit(remove = false) {
 </template>
 
 <style scoped>
-.example-form { display:grid; gap:10px; background:var(--surface-subtle); border-radius:12px; padding:16px; color:var(--ink); margin:12px 0; min-width:0; }
+.example-form { scroll-margin:80px 0; display:grid; gap:10px; background:var(--surface-subtle); border-radius:12px; padding:16px; color:var(--ink); margin:12px 0; min-width:0; }
 .example-form > strong { font-size:15px; }
 .example-form p { font-size:13px; color:var(--muted); margin:0; line-height:1.6; }
 .example-form label { display:grid; gap:5px; font-size:13.5px; font-weight:600; min-width:0; }

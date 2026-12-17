@@ -3,12 +3,14 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { ArrowRight, BrainCircuit, Check, ChevronDown, CircleCheck, History, RotateCcw, SlidersHorizontal } from 'lucide-vue-next'
 import { api, ApiError } from '../api'
 import RecallExampleForm from './RecallExampleForm.vue'
-import type { Observation, RecallDeck, RecallResult, RecallTrack } from '../types'
+import RecallComparison from './RecallComparison.vue'
+import type { Feedback, Observation, RecallDeck, RecallResult, RecallTrack } from '../types'
 
 const props = defineProps<{
   deck: RecallDeck
   demo: boolean
   observations: Observation[]
+  feedback: Feedback[]
   scheduled: string[]
   busy: boolean
 }>()
@@ -16,6 +18,7 @@ const emit = defineEmits<{
   updated: [deck: RecallDeck]
   refresh: []
   learn: []
+  ask: [topic: string, cause: string]
   locate: [problemId: string]
   retest: [id: string]
 }>()
@@ -47,6 +50,11 @@ const focus = computed(() => records.value.get(result.value?.key || card.value?.
   || active.value[0])
 const check = computed(() => props.observations.find(o => o.id === focus.value?.key))
 const editing = computed(() => records.value.get(editKey.value))
+const reviewChecklist = computed(() => {
+  const feedback = props.feedback.find(f => f.id === editing.value?.feedbackId && f.confirmedCause != null)
+  const note = feedback?.note?.trim().replace(/\s+/g, ' ') || ''
+  return note.length <= 120 && note !== cue.value ? note : ''
+})
 const stats = computed(() => props.deck.stats)
 const total = computed(() => Math.min(props.deck.limit, props.deck.done + props.deck.due))
 const lastLabels = { sureWrong: '有把握却答错', unsureWrong: '还没想清楚', unsureRight: '答对但没把握', sureRight: '有把握且答对' }
@@ -79,16 +87,20 @@ function caseSaved(deck: RecallDeck) {
 function edit(t: RecallTrack) {
   caseKey.value = ''
   editKey.value = t.key
+  section.value = ''
+  void nextTick(() => document.getElementById('private-check')?.focus())
   cue.value = t.cue
   message.value = ''
 }
 function toggle(tab: 'recent' | 'settings') {
+  caseKey.value = ''
   section.value = section.value === tab ? '' : tab
   editKey.value = ''
   message.value = ''
 }
 function next() {
   receipt.value = ''
+  caseKey.value = ''
   section.value = ''
   editKey.value = ''
   message.value = ''
@@ -126,6 +138,7 @@ function submit() {
     emit('updated', answer.deck)
     await nextTick()
     surface.value?.focus({ preventScroll: true })
+    if ((surface.value?.getBoundingClientRect().top ?? 0) < 60) surface.value?.scrollIntoView({ block: 'start' })
   })
 }
 function configure(key: string, change: { cue?: string; paused?: boolean }) {
@@ -186,8 +199,9 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
       <details v-for="r in deck.recent" :key="r.token">
         <summary>{{ r.day.slice(5) }} · {{ r.skill }} · <strong :class="{ caution: !r.correct }">{{ verdict(r) }}</strong></summary>
         <p>{{ r.prompt }}</p>
-        <pre v-if="r.input">{{ r.input }}</pre>
-        <p>你选了 {{ r.picked }}，正确答案是 {{ r.answer }}。{{ r.explanation }}</p>
+        <RecallComparison v-if="r.input" :result="r" />
+        <p v-else>你选了 {{ r.picked }}，正确答案是 {{ r.answer }}。</p>
+        <p>{{ r.explanation }}</p>
       </details>
     </div>
 
@@ -200,11 +214,7 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
           <span v-if="focus" class="minor">{{ timing(focus) }}</span>
         </div>
         <p class="minor">{{ result.prompt }}</p>
-        <template v-if="result.input">
-          <pre>{{ result.input }}</pre>
-          <p class="answer">你写的输出</p><pre>{{ result.picked }}</pre>
-          <p>自己核实过的预期输出</p><pre>{{ result.answer }}</pre>
-        </template>
+        <RecallComparison v-if="result.input" :result="result" />
         <p v-else-if="!result.correct" class="answer">你选了 {{ result.picked }}，正确答案是 <strong>{{ result.answer }}</strong>。</p>
         <p v-else class="answer">答案是 <strong>{{ result.answer }}</strong>。</p>
         <p>{{ result.explanation }}</p>
@@ -218,12 +228,12 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
       <form v-else-if="card" :key="card.token" class="question" @submit.prevent="submit">
         <div class="line"><strong class="skill">{{ card.skill }}</strong><span class="minor">{{ card.reason }}</span></div>
         <h3 ref="prompt" tabindex="-1">{{ card.prompt }}</h3>
-        <template v-if="card.input">
-          <strong>输入</strong><pre>{{ card.input }}</pre>
+        <div v-if="card.input" class="manual-case">
+          <div><strong>输入</strong><pre>{{ card.input }}</pre></div>
           <label class="blind">写出预期输出
-            <textarea v-model="output" maxlength="250" rows="3" :disabled="locked" placeholder="先手算，再提交。比较时忽略空白差异。" />
+            <textarea v-model="output" maxlength="250" rows="4" :disabled="locked" placeholder="先手算，再提交。比较时忽略空白差异。" />
           </label>
-        </template>
+        </div>
         <fieldset v-else class="choices" :class="{ three: card.options.length === 3 }" aria-label="选择一个答案">
           <label v-for="(option, i) in card.options" :key="i" :class="{ chosen: selected === i }">
             <input v-model="selected" type="radio" name="recall-answer" :value="i" :disabled="locked" />
@@ -275,6 +285,8 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
             换题核对 {{ focus.validations }}/2
           </li>
         </ol>
+        <button v-if="focus.lastState || focus.diagnostic" type="button" class="under consult"
+          @click="emit('ask', focus.topic, focus.cause)">问教练，换题还会再犯吗？ <ArrowRight :size="13" /></button>
         <template v-if="!focus.diagnostic && (result || !card)">
           <p class="cue">{{ focus.cue || focus.suggested }}</p>
           <div class="actions">
@@ -298,6 +310,7 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
     <form v-if="editing" class="custom" @submit.prevent="configure(editing!.key, { cue: cue.trim() })">
       <label for="private-check">{{ editing.topic }} · {{ editing.cause }} 的自检句</label>
       <p class="minor">仅用于本站个人自检，不会作为教练提示词发送。留空可恢复默认建议。</p>
+      <button v-if="reviewChecklist" type="button" class="under" @click="cue = reviewChecklist">沿用复盘清单 · {{ reviewChecklist }}</button>
       <input id="private-check" v-model="cue" type="text" maxlength="120" :placeholder="editing.suggested" />
       <div class="actions">
         <button type="submit" :disabled="locked" class="button primary">保存自检句</button>
@@ -328,6 +341,7 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
   --recall-color: color-mix(in srgb, #0d9b8b 64%, var(--ink));
   --recall-tint: color-mix(in srgb, var(--recall-color) 7%, var(--surface-subtle));
   --recall-line: color-mix(in srgb, var(--recall-color) 28%, var(--border));
+  scroll-margin-top: 70px;
   margin-bottom: 16px;
   min-width: 0;
   padding: 18px 22px;
@@ -337,7 +351,10 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
   overflow-wrap: anywhere;
 }
 pre, .blind textarea { display:block; width:100%; min-width:0; padding:10px 12px; border-radius:8px; color:var(--ink); background:var(--surface-subtle); font: 14px/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
-.blind textarea { border:1px solid var(--border-strong); resize:vertical; margin-top:4px; }
+.manual-case { display:grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap:14px; }
+.manual-case pre { margin:4px 0 0; max-height:210px; overflow:auto; }
+.blind { display:flex; flex-direction:column; font-weight:600; }
+.blind textarea { border:1px solid var(--border-strong); resize:vertical; margin-top:4px; flex:1; font-weight:400; }
 .recall-panel:focus, h3:focus { outline: none; }
 .recall-head, .title, .tools, .line, .predict, .actions, .progress, .manage-row, .metrics, footer {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -385,7 +402,7 @@ fieldset label.chosen span { color: inherit; }
 .confidence { display: flex; align-items: center; gap: 6px; }
 .confidence legend { float: left; margin-right: 6px; color: var(--muted); font-size: 13px; }
 .confidence label { font-size: 13px; padding: 6px 14px; border-radius: 24px; }
-aside { background: var(--recall-tint); border: 1px solid var(--recall-line); border-radius: 14px; padding: 14px 16px; }
+aside { align-self: start; background: var(--recall-tint); border: 1px solid var(--recall-line); border-radius: 14px; padding: 14px 16px; }
 aside h3 { font-size: 14px; font-weight: 650; }
 aside ol { padding: 0; margin: 10px 0 0; list-style: none; font-size: 13px; color: var(--ink-soft); }
 aside li { position: relative; padding: 0 0 7px 21px; }
@@ -395,6 +412,7 @@ aside li:not(:last-child)::after { content: ''; position: absolute; top: 17px; b
 aside li.marked::before { background: var(--recall-color); }
 aside li button, .under { color: var(--recall-color); text-align: left; }
 aside button:hover, .under:hover { text-decoration: underline; }
+.consult { margin-top: 9px; }
 .cue { margin: 10px 0 5px; border-top: 1px solid var(--recall-line); padding-top: 9px; font-size: 13.5px; }
 .fold, .custom { margin-top: 12px; padding: 12px 16px; background: var(--surface-subtle); border-radius: 12px; }
 .fold { max-height: 320px; overflow: auto; }
@@ -416,6 +434,7 @@ footer { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 18p
 }
 @media (max-width: 600px) {
   .recall-panel { padding: 14px; }
+  .manual-case { grid-template-columns: minmax(0,1fr); gap:8px; }
   .recall-head { gap: 6px; }
   .tools button { padding: 5px 6px; }
   .question h3 { font-size: 15px; }

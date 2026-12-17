@@ -52,6 +52,7 @@ export interface Plan {
   tasks: Task[]
 }
 export interface Feedback {
+  confirmedCause?: string | null
   checkedTarget?: boolean
   firstHelpAt?: number
   reviewClaimId?: string | null

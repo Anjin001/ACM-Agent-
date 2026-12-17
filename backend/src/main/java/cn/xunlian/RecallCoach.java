@@ -345,7 +345,8 @@ public class RecallCoach {
                 .filter(t -> !t.paused() && (!t.lastState().isEmpty() || t.diagnostic() && !t.retired()))
                 .sorted(Comparator.comparingInt((Track t) -> relevance(t, question)).reversed()
                         .thenComparing(Track::lastDay, Comparator.reverseOrder())).toList();
-        List<String> facts = rows.stream().limit(4).map(RecallCoach::fact).toList();
+        List<String> facts = rows.stream().limit(4).map(t -> fact(t) +
+                (t.retired() ? "" : " 可检查的动作 · " + t.suggested())).toList();
         Stats stats = deck.stats();
         StringBuilder reply = new StringBuilder();
         if (!requested.isEmpty()) {
@@ -358,14 +359,15 @@ public class RecallCoach {
         } else {
             reply.append("近 30 天没有可用的回想首答。");
         }
-        facts.stream().limit(2).forEach(f -> reply.append("\n").append(f));
+        rows.stream().limit(2).map(RecallCoach::fact).forEach(f -> reply.append("\n").append(f));
         Card next = deck.cards().stream().filter(c -> requested.isEmpty() || rows.stream().anyMatch(t -> t.key().equals(c.key())))
                 .findFirst().orElse(null);
         if (next != null) reply.append("\n今天可以在长期记忆里试试「").append(next.skill()).append("」。");
         else if (rows.isEmpty()) reply.append("可以先做理解诊断，或在复盘里写下具体错因。");
         else if (rows.get(0).retired()) reply.append("\n该项已暂停提醒，新出现的同类失误会重新进入回想。");
         else if (rows.get(0).diagnostic()) reply.append("\n可以在理解诊断中不看提示重做，编码能力仍需新题验证。");
-        else reply.append("\n能回想起来只说明记得这个检查点。要判断能不能用上，请在到期后换一道陌生题独立核对。");
+        else reply.append("\n换一道陌生题，先不看提示。").append(rows.get(0).suggested())
+                .append("独立通过后再确认这项检查，才能验证能否用上。");
         String revision = deck.tracks().stream().filter(t -> !t.paused())
                 .map(t -> t.key() + t.lastDay() + t.lastState() + t.cause() + t.transfer() + t.retired()).sorted()
                 .collect(Collectors.joining("|"));
