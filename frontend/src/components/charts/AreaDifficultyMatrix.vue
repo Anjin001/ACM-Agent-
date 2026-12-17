@@ -5,7 +5,7 @@ import { cfRank } from '../../utils/cf'
 
 const props = defineProps<{ rows: AreaDifficultyRow[]; highlightedArea?: string | null }>()
 const emit = defineEmits<{
-  'drill-down': [payload: { area: string; minRating: number; maxRating: number }]
+  'drill-down': [payload: { area: string; minRating: number; maxRating: number; completion: string }]
   'hover-area': [areaName: string | null]
 }>()
 
@@ -22,11 +22,18 @@ function bandBounds(cell: DifficultyCell): { minRating: number; maxRating: numbe
   return { minRating: cell.minRating, maxRating: cell.minRating + 100 }
 }
 
+const modes = { solved:'全部通过', independent:'独立完成', assisted:'借助提示或题解', unverified:'独立性待确认' }
+const mode = ref<keyof typeof modes>('solved')
+function count(cell: DifficultyCell): number {
+  return mode.value === 'unverified' ? cell.solved - cell.independent - cell.assisted : cell[mode.value]
+}
 function cellLevel(cell: DifficultyCell): string {
   if (cell.solved === 0) return cell.attempted > 0 ? 'lv-tried' : 'lv-0'
-  if (cell.solved === 1) return 'lv-1'
-  if (cell.solved <= 3) return 'lv-2'
-  if (cell.solved <= 6) return 'lv-3'
+  const n = count(cell)
+  if (n === 0) return 'lv-0'
+  if (n === 1) return 'lv-1'
+  if (n <= 3) return 'lv-2'
+  if (n <= 6) return 'lv-3'
   return 'lv-4'
 }
 
@@ -47,7 +54,8 @@ function hideTip() {
 
 function clickCell(area: string, cell: DifficultyCell) {
   const { minRating, maxRating } = bandBounds(cell)
-  emit('drill-down', { area, minRating, maxRating })
+  emit('drill-down', { area, minRating, maxRating,
+    completion: count(cell) ? mode.value : cell.attempted && !cell.solved ? 'attempted' : 'unsolved' })
 }
 </script>
 
@@ -55,9 +63,9 @@ function clickCell(area: string, cell: DifficultyCell) {
   <section class="panel matrix-panel">
     <div class="matrix-head">
       <div>
-        <h2>领域 × CF 难度掌握矩阵</h2>
+        <h2>领域 × CF 难度覆盖</h2>
         <p class="matrix-sub">
-          点击任意方格直接下钻到题库筛选同段位题；绿格越深代表越扎实，琥珀框表示尝试过尚未 AC。
+          颜色越深表示题数越多。点击数字查看对应题目，点击空格找同领域、同分段的练习。
         </p>
       </div>
       <div class="matrix-legend">
@@ -69,6 +77,10 @@ function clickCell(area: string, cell: DifficultyCell) {
       </div>
     </div>
 
+    <nav class="review-filters" aria-label="查看不同完成方式">
+      <button v-for="(label, key) in modes" :key="key" type="button" :aria-pressed="key === mode"
+        :class="{chosen: mode === key}" @click="mode = key">{{ label }}</button>
+    </nav>
     <div v-if="rows.length" ref="stageRef" class="matrix-stage" @mouseleave="hideTip">
       <div
         v-if="tooltip"
@@ -82,7 +94,8 @@ function clickCell(area: string, cell: DifficultyCell) {
         </div>
         <div class="tip-stats">
           已过 <strong class="mono">{{ tooltip.cell.solved }}</strong> / 尝试 <strong class="mono">{{ tooltip.cell.attempted }}</strong>
-          <em>· 点击筛选同段位题 →</em>
+          <div>独立 {{ tooltip.cell.independent }} · 借助提示或题解 {{ tooltip.cell.assisted }}</div>
+          <div>独立性待确认 {{ tooltip.cell.solved - tooltip.cell.independent - tooltip.cell.assisted }}</div>
         </div>
       </div>
 
@@ -116,24 +129,24 @@ function clickCell(area: string, cell: DifficultyCell) {
                   type="button"
                   class="matrix-cell mono"
                   :class="cellLevel(cell)"
-                  :aria-label="`${row.area} ${cell.band}：通过 ${cell.solved} 题，尝试 ${cell.attempted} 题，点击筛选练习题`"
+                  :aria-label="`${row.area} ${cell.band}：通过 ${cell.solved} 题，独立 ${cell.independent} 题，借助提示或题解 ${cell.assisted} 题，尝试 ${cell.attempted} 题，点击筛选练习题`"
                   @mouseenter="showTip(row.area, cell, $event)"
                   @focus="showTip(row.area, cell, $event)"
                   @blur="hideTip"
                   @click="clickCell(row.area, cell)"
                 >
-                  <template v-if="cell.solved > 0">{{ cell.solved }}</template>
+                  <template v-if="cell.solved > 0">{{ count(cell) || '·' }}</template>
                   <template v-else-if="cell.attempted > 0">0/{{ cell.attempted }}</template>
                   <template v-else>·</template>
                 </button>
               </td>
-              <td class="col-total mono">{{ row.totalSolved }}</td>
+              <td class="col-total mono">{{ row.cells.reduce((n,c) => n+count(c),0) }}</td>
             </tr>
           </tbody>
         </table>
       </div>
     </div>
-    <div v-else class="matrix-empty">同步 CF 提交或记录复盘后，这里会生成领域 × 难度掌握矩阵。</div>
+    <div v-else class="matrix-empty">同步 CF 提交或记录复盘后，这里会显示各领域的难度覆盖。</div>
   </section>
 </template>
 
@@ -143,6 +156,7 @@ function clickCell(area: string, cell: DifficultyCell) {
   display: grid;
   gap: 16px;
   min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
 }
 .matrix-panel > * { min-width: 0; }
 .matrix-head {
@@ -183,7 +197,7 @@ function clickCell(area: string, cell: DifficultyCell) {
   display: inline-block;
   border: 1px solid rgba(0, 0, 0, 0.08);
 }
-.matrix-stage { position: relative; min-width: 0; }
+.matrix-stage { position: relative; }
 .matrix-tip {
   position: absolute;
   transform: translate(-50%, -100%);
@@ -257,12 +271,16 @@ function clickCell(area: string, cell: DifficultyCell) {
   z-index: 2;
   box-shadow: 0 0 0 2px #111827, 0 4px 12px rgba(15, 23, 42, 0.12);
 }
-.lv-0 { background: #f3f4f6; color: #cbd5e1; font-weight: 500; }
+.lv-0 { background: #f3f4f6; color: #64748b; font-weight: 500; }
 .lv-0:hover { background: #e5e7eb; color: #6b7280; }
 .lv-tried { background: #fffbeb; color: #b45309; border-color: #fcd34d; font-size: 12.5px; }
 .lv-1 { background: #dcfce7; color: #166534; }
 .lv-2 { background: #86efac; color: #14532d; }
-.lv-3 { background: #40c463; color: #ffffff; }
+.lv-3 { background: #40c463; color: #062f19; }
 .lv-4 { background: #216e39; color: #ffffff; }
 .matrix-empty { font-size: 13.5px; color: var(--muted); padding: 16px 0; }
+.matrix-stage,.matrix-scroll {min-width:0;}
+.matrix-sub {line-height:1.6;}
+.tip-stats {display:block;line-height:1.6;}
+@media(max-width:580px){.matrix-panel{padding:15px;}}
 </style>

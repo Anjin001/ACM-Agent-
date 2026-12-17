@@ -33,6 +33,7 @@ export interface RunnerResponse {
   compilerError?: string
   allPassed?: boolean
   passedCount?: number
+  uncheckedCount?: number
   totalCount?: number
   message: string
   results: RunnerCaseResult[]
@@ -94,7 +95,7 @@ export interface PickedCodeFile {
 }
 
 export interface DesktopNavigateAction {
-  type: 'drawer' | 'view' | 'refresh-state'
+  type: 'drawer' | 'view' | 'refresh-state' | 'refresh-pet'
   drawer?: 'upsolving' | 'runner' | 'coach' | 'templates' | 'settings'
   view?: 'home' | 'library' | 'ability'
   problem?: CapturedProblem

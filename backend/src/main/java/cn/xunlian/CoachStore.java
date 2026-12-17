@@ -10,9 +10,14 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
@@ -28,20 +33,23 @@ public class CoachStore {
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final PetStore pets;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private volatile List<Problem> catalog = List.of();
     private volatile Map<String, Problem> catalogById = Map.of();
 
-    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx) {
+    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx, PetStore pets) {
         this.db = db;
         this.json = json;
         this.tx = tx;
+        this.pets = pets;
     }
 
     @PostConstruct
     void initialize() throws Exception {
         List<Problem> seed = json.readValue(new ClassPathResource("catalog.json").getInputStream(), new TypeReference<>() {});
         saveProblems(seed);
+        pets.migrate();
         if (accountByName("demo") == null) {
             createAccount("demo", UUID.randomUUID().toString(), true);
             Account demo = accountByName("demo");
@@ -89,6 +97,7 @@ public class CoachStore {
                 // 新账号默认用用户名当昵称，避免所有新账号都显示“新同学”。
                 if (!demo) state.profile.name = username;
                 db.update("INSERT INTO workspaces(user_id,revision,payload) VALUES(?,0,?)", account.id(), encode(state));
+                pets.create(account.id(), state.pet);
                 return account;
             });
         } catch (DuplicateKeyException ex) {
@@ -106,27 +115,41 @@ public class CoachStore {
         return !account.demo() && passwords.matches(password, account.passwordHash());
     }
 
-    /** 签发长期有效的“记住登录”令牌，让客户端重启后仍保持同一账号。 */
+    static final int REMEMBER_SECONDS = 30 * 24 * 3600;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static String tokenDigest(String token) {
+        try {
+            return "v1:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.US_ASCII)));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(unavailable);
+        }
+    }
+
+    @Transactional
     public String issueAuthToken(long userId) {
-        String token = (UUID.randomUUID().toString() + UUID.randomUUID().toString()).replace("-", "");
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        String token = HexFormat.of().formatHex(bytes);
         long now = System.currentTimeMillis();
-        long expiresAt = now + 30L * 24 * 3600 * 1000;
+        long expiresAt = now + REMEMBER_SECONDS * 1000L;
         db.update("DELETE FROM auth_tokens WHERE expires_at <= ?", now);
         db.update("INSERT INTO auth_tokens(token,user_id,expires_at,created_at) VALUES(?,?,?,?)",
-                token, userId, expiresAt, now);
+                tokenDigest(token), userId, expiresAt, now);
         return token;
     }
 
     public Account accountByAuthToken(String token) {
-        if (token == null || token.isBlank()) return null;
-        return db.query("SELECT a.* FROM auth_tokens t JOIN accounts a ON a.id=t.user_id WHERE t.token=? AND t.expires_at > ?",
+        if (token == null || !token.matches("[0-9a-f]{64}")) return null;
+        return db.query("SELECT a.* FROM auth_tokens t JOIN accounts a ON a.id=t.user_id WHERE a.demo=0 AND t.token=? AND t.expires_at > ?",
                 (rs, row) -> new Account(rs.getLong("id"), rs.getString("username"), rs.getString("password_hash"), rs.getBoolean("demo")),
-                token, System.currentTimeMillis()).stream().findFirst().orElse(null);
+                tokenDigest(token), System.currentTimeMillis()).stream().findFirst().orElse(null);
     }
 
     public void revokeAuthToken(String token) {
-        if (token == null || token.isBlank()) return;
-        db.update("DELETE FROM auth_tokens WHERE token=?", token);
+        if (token == null || !token.matches("[0-9a-f]{64}")) return;
+        db.update("DELETE FROM auth_tokens WHERE token=?", tokenDigest(token));
     }
 
     public Snapshot snapshot(long userId) {
@@ -155,7 +178,10 @@ public class CoachStore {
         });
         List<Problem> loaded = db.query("SELECT payload FROM problems ORDER BY id", (rs, row) -> decode(rs.getString(1), Problem.class));
         Map<String, Problem> byId = new LinkedHashMap<>();
-        loaded.forEach(problem -> byId.put(problem.id, problem));
+        loaded.forEach(problem -> {
+            TopicService.correctLegacyTags(problem);
+            byId.put(problem.id, problem);
+        });
         catalogById = Collections.unmodifiableMap(byId);
         catalog = List.copyOf(loaded);
     }
@@ -235,6 +261,23 @@ public class CoachStore {
                 WHERE user_id=? AND LOWER(handle)=LOWER(?) AND submitted_at>=? AND submitted_at<?
                 """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
                 userId, handle, start, end);
+    }
+
+    public int todaySolved(long user, Workspace workspace) {
+        var date = LocalDate.now(Nlp.ZONE);
+        Set<String> ids = new HashSet<>();
+        if (!workspace.profile.handle.isBlank() && workspace.profile.handle.equalsIgnoreCase(workspace.sync.handle)) {
+            submissionsBetween(user, workspace.profile.handle, date.atStartOfDay(Nlp.ZONE).toEpochSecond(),
+                    date.plusDays(1).atStartOfDay(Nlp.ZONE).toEpochSecond()).stream()
+                    .filter(row -> "OK".equals(row.verdict())).forEach(row -> ids.add(row.problemId()));
+        }
+        for (Feedback row : workspace.feedback) {
+            if (row.createdAt == null || !Set.of("independent", "editorial", "unverified", "assisted").contains(Objects.toString(row.outcome, ""))) continue;
+            try {
+                if (Instant.parse(row.createdAt).atZone(Nlp.ZONE).toLocalDate().equals(date)) ids.add(row.problemId);
+            } catch (java.time.format.DateTimeParseException ignored) { /* Legacy timestamps. */ }
+        }
+        return ids.size();
     }
 
     public Set<String> solved(long userId, String handle) {
@@ -322,9 +365,17 @@ public class CoachStore {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "CF handle 已更改，请重新同步");
             }
             Workspace workspace = snapshot.workspace();
-            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank();
+            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank()
+                    || !handle.equalsIgnoreCase(workspace.sync.handle);
+            long previousMax = initialSync ? 0 : latestSubmission(userId, handle);
             Set<String> previousSolved = solved(userId, handle);
-            Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
+            Set<Long> known = new HashSet<>(), pending = new HashSet<>();
+            db.query("SELECT submission_id,handle,verdict FROM cf_submissions WHERE user_id=?", row -> {
+                long id = row.getLong("submission_id");
+                known.add(id);
+                if (handle.equalsIgnoreCase(row.getString("handle"))
+                        && Set.of("TESTING", "PENDING").contains(row.getString("verdict"))) pending.add(id);
+            }, userId);
             List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
             List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
             // Merge the fetched window, retaining older records and refreshing rejudged verdicts.
@@ -348,7 +399,18 @@ public class CoachStore {
             info.solvedCount = solved.size();
             Set<String> newlySolved = new LinkedHashSet<>(solved);
             newlySolved.removeAll(previousSolved);
-            PetService.rewardForCfSync(workspace, newlySolved, initialSync, catalogById);
+            if (!initialSync && previousMax > 0) {
+                Set<String> live = new HashSet<>();
+                // A pending submission may acquire an AC without acquiring a new submission ID.
+                submissions.stream().filter(s -> (s.id() > previousMax || pending.contains(s.id())) && "OK".equals(s.verdict()))
+                        .forEach(s -> live.add(s.problemId()));
+                Set<String> history = new HashSet<>(newlySolved);
+                history.removeAll(live);
+                pets.sync(userId, history, true, catalogById);
+                newlySolved.retainAll(live);
+            }
+            info.newAcceptedCount = initialSync ? 0 : newlySolved.size();
+            info.fishEarned = pets.sync(userId, newlySolved, initialSync, catalogById);
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);
@@ -381,6 +443,8 @@ public class CoachStore {
         workspace.profile.level = 1200;
         workspace.profile.goal = "巩固二分与搜索，独立完成 1200 分左右的题目";
         workspace.pet.fish = 5;
+        workspace.pet.snacks = 2;
+        workspace.pet.stars = 1;
         workspace.pet.totalFishEarned = 7;
         workspace.pet.totalFishFed = 2;
         workspace.pet.exp = 40;

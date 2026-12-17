@@ -26,7 +26,7 @@ public class UtilityModeler {
     private static double gain(String outcome) {
         return switch (Objects.toString(outcome, "")) {
             case "independent" -> 1.0;
-            case "editorial" -> 0.4;
+            case "editorial", "assisted" -> 0.4;
             case "stuck" -> 0.15;
             default -> 0.0;
         };
@@ -133,7 +133,7 @@ public class UtilityModeler {
             }
             double avg = rows.isEmpty() ? 0 : utility / rows.size();
             result.add(new UtilityBucket(entry.getKey(), rows.size(), avg,
-                    rows.isEmpty() ? 0 : (double) independent / rows.size()));
+                    (double) independent / Math.max(1L, rows.stream().filter(item -> !"unverified".equals(item.outcome)).count())));
         }
         return result;
     }

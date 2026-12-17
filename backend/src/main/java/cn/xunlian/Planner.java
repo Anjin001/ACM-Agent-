@@ -1,6 +1,8 @@
 package cn.xunlian;
 
 import org.springframework.stereotype.Service;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.*;
 import java.time.temporal.TemporalAdjusters;
@@ -12,8 +14,13 @@ import static cn.xunlian.Models.*;
 public class Planner {
     private final CoachStore store;
     private final TopicService topics;
+    private final CoachMemory memoryService;
 
-    public Planner(CoachStore store, TopicService topics) { this.store = store; this.topics = topics; }
+    public Planner(CoachStore store, TopicService topics, CoachMemory memoryService) {
+        this.store = store;
+        this.topics = topics;
+        this.memoryService = memoryService;
+    }
 
     public static int trainingLevel(Workspace workspace) {
         return !workspace.profile.manualLevel && hasSyncedRating(workspace)
@@ -26,6 +33,10 @@ public class Planner {
     }
 
     public List<Problem> candidates(long userId, Workspace workspace) {
+        return candidates(userId, workspace, workspace.profile.topics);
+    }
+
+    List<Problem> candidates(long userId, Workspace workspace, List<String> requested) {
         Set<String> excluded = store.excluded(userId, workspace);
         if (workspace.assessment != null) excluded.addAll(workspace.assessment.problemIds);
         workspace.assessmentHistory.forEach(test -> excluded.addAll(test.problemIds));
@@ -33,17 +44,139 @@ public class Planner {
         Map<String, double[]> topicStats = topicStats(workspace);
         return store.problems().stream()
                 .filter(problem -> !problem.historicalOnly && !excluded.contains(problem.id))
-                .filter(problem -> workspace.profile.topics.stream().anyMatch(topic -> topics.matches(problem, topic)))
+                .filter(problem -> requested.stream().anyMatch(topic -> topics.matches(problem, topic)))
                 .filter(problem -> {
                     if (problem.rating != null) {
                         int[] band = zpdBand(problem, topicStats, target);
                         return problem.rating >= band[0] && problem.rating <= band[1];
                     }
-                    if (target >= problem.minLevel && target <= problem.maxLevel) return true;
-                    return target < 1600 || "计算几何".equals(String.join("", workspace.profile.topics));
+                    return target >= problem.minLevel && target <= problem.maxLevel;
                 })
-                .sorted(Comparator.comparingInt((Problem problem) -> problem.minutes).thenComparing(problem -> problem.id))
+                .sorted(Comparator.comparingLong((Problem p) -> distance(p, target))
+                        .thenComparingInt(p -> p.minutes).thenComparing(p -> p.id))
                 .toList();
+    }
+
+    record RetestSlot(String problemId, String code, String title, Integer rating, int minutes,
+                      int day, String date, int available, int extraMinutes, String topic, String cause) {}
+
+    /** Prefer a free slot. Offer a single-day extension only when no suitable problem fits.
+     * A preview never writes the workspace. Zero-minute days remain rest days. */
+    RetestSlot retestSlot(long user, Workspace w, Observation claim) {
+        if (w.plan == null || !claim.active || claim.dueOn.isBlank() || claim.topic.isBlank())
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "该记忆暂时没有可复测的专题");
+        LocalDate today = LocalDate.now(Nlp.ZONE);
+        LocalDate monday = LocalDate.parse(w.plan.weekStart);
+        LocalDate due = LocalDate.parse(claim.dueOn);
+        if (due.isAfter(monday.plusDays(6))) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                "建议从 " + due + " 开始换题验证，下周可在待复测中安排。");
+        Set<String> seen = new HashSet<>(store.attempted(user, w.profile.handle));
+        claim.evidence.forEach(e -> seen.add(e.problemId()));
+        w.feedback.forEach(row -> seen.add(row.problemId));
+        w.plan.tasks.forEach(t -> seen.add(t.problemId));
+        w.practices.values().forEach(p -> seen.add(p.problemId));
+        List<Problem> choices = candidates(user, w, List.of(claim.topic)).stream()
+                .filter(p -> !seen.contains(p.id)).toList();
+        if (choices.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                "「" + claim.topic + "」在当前训练起点附近没有合适的新题，复测会保留。");
+        Map<String, Double> calibration = calibration(w);
+        RetestSlot best = null;
+        for (int d = 0; d < 7; d++) {
+            LocalDate date = monday.plusDays(d);
+            int limit = w.plan.dailyMinutes.get(d);
+            if (date.isBefore(today) || date.isBefore(due) || limit <= 0) continue;
+            final int day = d;
+            int left = limit - w.plan.tasks.stream().filter(t -> t.day == day).mapToInt(t -> t.minutes).sum();
+            for (Problem p : choices) {
+                int minutes = estimate(p, calibration);
+                int extra = Math.max(0, minutes - left);
+                if (limit + extra > 480 || best != null && extra >= best.extraMinutes()) continue;
+                best = new RetestSlot(p.id, p.code, p.title, p.rating, minutes, d, date.toString(),
+                        Math.max(0, left), extra, claim.topic, claim.cause);
+                if (extra == 0) return best;
+            }
+        }
+        if (best == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                "从 " + (due.isBefore(today) ? today : due) + " 到周日没有可排的训练日。可先调整时间，复测会保留。");
+        return best;
+    }
+
+    static Task scheduleRetest(Plan plan, String claimId, RetestSlot slot) {
+        if (slot.extraMinutes() > 0) {
+            plan.dailyMinutes.set(slot.day(), plan.dailyMinutes.get(slot.day()) + slot.extraMinutes());
+            plan.temporaryBudget = true;
+        }
+        Task task = new Task();
+        task.id = UUID.randomUUID().toString();
+        task.day = slot.day();
+        task.problemId = slot.problemId();
+        task.minutes = slot.minutes();
+        task.reviewClaimId = claimId;
+        task.reason = "换题复测 · " + slot.topic() + " / " + slot.cause() + "。先独立作答，复盘时再核对检查项。";
+        plan.tasks.add(task);
+        plan.tasks.sort(Comparator.comparingInt(row -> row.day));
+        return task;
+    }
+
+    private static long distance(Problem problem, int level) {
+        return problem.rating == null ? Long.MAX_VALUE : Math.abs((long) problem.rating - level);
+    }
+
+    /** One rule for the baseline, model and accept paths. An open attempt or a planned
+     * verification keeps its original ID, day and budget even if it is still marked todo. */
+    static boolean retained(Workspace w, Task t) {
+        return !"todo".equals(t.status) || t.reviewClaimId != null || w.practices.containsKey(t.practiceKey());
+    }
+
+    /** Only eligible baseline IDs are pinned. Reserve adjacent difficulty bands before filling by distance. */
+    static List<Problem> modelPool(Workspace workspace, Plan plan, List<Problem> candidates) {
+        int firstDay = LocalDate.now(Nlp.ZONE).getDayOfWeek().getValue() - 1;
+        int[] remaining = plan.dailyMinutes.stream().mapToInt(Integer::intValue).toArray();
+        Map<String, Integer> baseline = new LinkedHashMap<>();
+        Set<String> done = new HashSet<>();
+        for (Task task : plan.tasks) {
+            if (!retained(workspace, task)) baseline.put(task.problemId, task.minutes);
+            else {
+                remaining[task.day] -= task.minutes;
+                done.add(task.problemId);
+            }
+        }
+        int maxSlot = Arrays.stream(remaining, firstDay, 7).max().orElse(0);
+        Map<String, Problem> eligible = new LinkedHashMap<>();
+        for (Problem p : candidates) {
+            if (!done.contains(p.id) && baseline.getOrDefault(p.id, p.minutes) <= maxSlot) eligible.put(p.id, p);
+        }
+        Map<String, Problem> pool = new LinkedHashMap<>();
+        for (String id : baseline.keySet()) if (eligible.containsKey(id)) pool.put(id, eligible.get(id));
+        int target = trainingLevel(workspace);
+        for (int band : new int[]{0, -1, 1}) {
+            eligible.values().stream().filter(p -> p.rating != null && Integer.compare(p.rating, target) == band)
+                    .limit(band == 0 ? 20 : 12).forEach(p -> pool.putIfAbsent(p.id, p));
+        }
+        for (Problem p : eligible.values()) {
+            if (pool.size() >= 60) break;
+            pool.putIfAbsent(p.id, p);
+        }
+        return pool.values().stream().limit(60).toList();
+    }
+
+    /** Restrict only explicitly requested topics. A passing mention or an exclusion must not narrow a plan silently. */
+    private List<String> requestedTopics(String text) {
+        if (text == null) return List.of();
+        String compact = text.replace(" ", "").replaceAll("(?i)(?<![a-zA-Z])dp(?![a-zA-Z])", "动态规划");
+        Set<String> found = new LinkedHashSet<>();
+        for (String clause : compact.split("[，。；,;！!\n]")) {
+            if (!clause.matches(".*(只做|只要|只练|只安排|仅练|只想练|专练|专攻|集中练|重点练|改练|换成|只学|专项|专门练|只训练|只刷|只出).*")) continue;
+            if (clause.matches(".*(不练|不做|不要|除了|排除|别练|不只|取消).*")) continue;
+            String remaining = clause;
+            for (String name : topics.names().stream().sorted(Comparator.comparingInt(String::length).reversed()).toList()) {
+                if (remaining.contains(name)) {
+                    found.add(name);
+                    remaining = remaining.replace(name, "");
+                }
+            }
+        }
+        return List.copyOf(found);
     }
 
     /**
@@ -53,6 +186,7 @@ public class Planner {
     private Map<String, double[]> topicStats(Workspace workspace) {
         Map<String, double[]> stats = new HashMap<>(); // [independent, samples]
         for (Feedback feedback : workspace.feedback) {
+            if ("unverified".equals(feedback.outcome)) continue;
             Problem problem = store.problem(feedback.problemId);
             if (problem == null) continue;
             for (String tag : problem.tags) {
@@ -98,10 +232,25 @@ public class Planner {
         plan.dailyMinutes = new ArrayList<>(workspace.profile.dailyMinutes);
         plan.version = workspace.plan == null ? 1 : workspace.plan.version + 1;
         if (workspace.plan != null && workspace.plan.weekStart.equals(monday)) {
-            plan.tasks = workspace.plan.tasks.stream().filter(task -> !task.status.equals("todo"))
+            plan.tasks = workspace.plan.tasks.stream().filter(task -> retained(workspace, task))
                     .map(task -> store.copy(task, Task.class)).collect(java.util.stream.Collectors.toCollection(ArrayList::new));
         }
+        if (workspace.plan != null && monday.equals(workspace.plan.weekStart) && workspace.plan.temporaryBudget) {
+            plan.dailyMinutes = new ArrayList<>(workspace.plan.dailyMinutes);
+            plan.temporaryBudget = true;
+        }
         plan.timeEcho = applyTimeInstruction(plan.dailyMinutes, instruction);
+        plan.temporaryBudget |= !plan.timeEcho.isEmpty();
+        List<String> specific = requestedTopics(instruction);
+        plan.requestedTopics = specific.isEmpty() ? new ArrayList<>(workspace.profile.topics) : specific;
+        if (!specific.isEmpty()) {
+            plan.timeEcho += (plan.timeEcho.isBlank() ? "" : " · ") + "本次限定 " + String.join("、", specific);
+        }
+        if (instruction != null && !instruction.isBlank() && (plan.timeEcho.isBlank()
+                || (specific.isEmpty() && instruction.matches("(?s).*(只做|只练|不练|不要|排除|专项|只刷|只安排).*")))) {
+            plan.constraintNotice = "部分要求无法自动核实，请逐项检查专题、难度和时间后再应用。";
+        }
+        plan.context = new ArrayList<>(memory);
 
         Map<String, Double> calibration = calibration(workspace);
         Set<String> used = new HashSet<>();
@@ -110,17 +259,18 @@ public class Planner {
         store.problems().forEach(problem -> catalog.put(problem.id, problem));
         var assessment = workspace.assessment != null && !workspace.assessment.results.isEmpty()
                 ? workspace.assessment : workspace.assessmentHistory.stream().filter(test -> !test.results.isEmpty()).findFirst().orElse(null);
+        List<Feedback> usableFeedback = memoryService.visibleFeedback(userId, workspace);
         String assessmentFocus = assessment == null ? "" : assessment.results.stream()
                 .filter(result -> "attempted".equals(result.status()))
                 .map(result -> catalog.get(result.problemId())).filter(Objects::nonNull)
-                .flatMap(problem -> problem.tags.stream()).filter(workspace.profile.topics::contains)
+                .flatMap(problem -> problem.tags.stream()).filter(plan.requestedTopics::contains)
                 .findFirst().orElse("");
-        String focus = !assessmentFocus.isEmpty() ? assessmentFocus : workspace.feedback.stream()
-                .filter(feedback -> !feedback.outcome.equals("independent"))
-                .reduce((first, second) -> second)
-                .map(feedback -> catalog.get(feedback.problemId))
-                .map(problem -> problem.tags.isEmpty() ? "" : problem.tags.get(0)).orElse("");
-        List<Problem> ranked = new ArrayList<>(candidates(userId, workspace));
+        String focus = !assessmentFocus.isEmpty() ? assessmentFocus : usableFeedback.stream()
+                .filter(feedback -> !"independent".equals(feedback.outcome) && !"unverified".equals(feedback.outcome))
+                .sorted(Comparator.comparing((Feedback f) -> Objects.toString(f.createdAt, "")).reversed())
+                .map(feedback -> catalog.get(feedback.problemId)).filter(Objects::nonNull)
+                .flatMap(p -> p.tags.stream()).filter(plan.requestedTopics::contains).findFirst().orElse("");
+        List<Problem> ranked = new ArrayList<>(candidates(userId, workspace, plan.requestedTopics));
         ranked.sort(Comparator.comparingInt((Problem problem) -> problem.tags.contains(focus) ? 0 : 1)
                 .thenComparingLong(problem -> problem.rating == null ? Long.MAX_VALUE
                         : Math.abs((long) problem.rating - trainingLevel(workspace)))
@@ -138,6 +288,10 @@ public class Planner {
         }
         Collections.shuffle(focusPool, new Random(seed));
         Collections.shuffle(normalPool, new Random(seed + 1));
+        // Only shuffle within equal difficulty tiers, so unrated tasks cannot displace available target tasks.
+        Comparator<Problem> distanceOrder = Comparator.comparingLong(p -> distance(p, trainingLevel(workspace)));
+        focusPool.sort(distanceOrder);
+        normalPool.sort(distanceOrder);
         List<Problem> available = new ArrayList<>(focusPool);
         available.addAll(normalPool);
         if (poolSize < ranked.size()) available.addAll(ranked.subList(poolSize, ranked.size()));
@@ -160,7 +314,7 @@ public class Planner {
                 task.reason = problem.tags.contains(focus)
                         ? (!assessmentFocus.isEmpty() ? "最近短测中该专题有尝试但未通过，安排一道不同题目复核。"
                             : "针对最近参考题解或卡住的专题，再安排一次独立练习。")
-                        : "符合你选择的" + String.join("、", problem.tags.stream().filter(workspace.profile.topics::contains).toList()) + "专题，预计用时适合当天安排。";
+                        : "符合你选择的" + String.join("、", plan.requestedTopics.stream().filter(topic -> topics.matches(problem, topic)).toList()) + "专题，预计用时适合当天安排。";
                 if (minutes != problem.minutes) {
                     task.reason += "用时按你在这个专题的实际记录校准为 " + minutes + " 分钟。";
                 }
@@ -181,13 +335,36 @@ public class Planner {
             }
         }
         plan.tasks.sort(Comparator.comparingInt(task -> task.day));
+        boolean focused = !focus.isBlank() && plan.tasks.stream().filter(t -> !retained(workspace, t))
+                .map(t -> catalog.get(t.problemId)).filter(Objects::nonNull).anyMatch(p -> p.tags.contains(focus));
         plan.explanation = added == 0
                 ? "当前难度带内没有能排入本周的候选题，请检查题库覆盖、训练专题与剩余时间。"
-                : "已保留有训练记录的任务，从符合条件的前 " + poolSize + " 道候选中轮换安排 " + added + " 道新题（每次生成换一批）。"
-                + (focus.isEmpty() ? "" : "优先巩固近期需要帮助的" + focus + "专题。");
-        plan.basis = new ArrayList<>(memory.stream().limit(2).toList());
-        AbilityDetails.mistakes(workspace.feedback).stream().filter(item -> item.count() >= 2).limit(2)
-                .forEach(item -> plan.basis.add("训练前检查 · " + item.name() + "：" + item.reminder()));
+                : "本周安排 " + added + " 道新题，按 " + trainingLevel(workspace) + " 分附近的难度和每天可用时间筛选。"
+                + (focused ? "结合近期记录，优先巩固" + focus + "。" : "")
+                + (plan.tasks.size() > added ? "已保留有训练记录的任务。" : "");
+        plan.basis = new ArrayList<>(List.of("训练起点 " + trainingLevel(workspace) + " · " + String.join("、", plan.requestedTopics)));
+        if (plan.dailyMinutes.stream().allMatch(m -> m == 0) && explicitPause(instruction)) {
+            plan.explanation = "本周暂停新练习，已有训练记录全部保留。";
+        } else if (added == 0) {
+            plan.constraintNotice = "本周没有能排入的候选题。可放宽专题、增加可用时间或保留原计划。";
+        }
+        var kept = plan.tasks.stream().filter(t -> "todo".equals(t.status) && retained(workspace, t)).toList();
+        if (!kept.isEmpty()) {
+            int reserved = kept.stream().mapToInt(t -> t.minutes).sum();
+            boolean overflow = kept.stream().anyMatch(t -> plan.tasks.stream().filter(other -> other.day == t.day)
+                    .mapToInt(other -> other.minutes).sum() > plan.dailyMinutes.get(t.day));
+            plan.constraintNotice = (plan.constraintNotice + " 已保留进行中或已约复测的 " + kept.size()
+                    + " 题，共 " + reserved + " 分钟。新要求只作用于新增题。"
+                    + (overflow ? "保留任务超出新预算，请调整当天时间或移除尚未开始的复测。" : "")).strip();
+        }
+        // A general check can still help on another topic. Do not promote repeats of one problem
+        // into a cross-problem claim, even when those were separate real practice sessions.
+        Set<String> crossProblem = new HashSet<>();
+        AbilityDetails.mistakes(distinctProblems(usableFeedback)).stream().filter(item -> item.count() >= 2)
+                .forEach(item -> crossProblem.add(item.name()));
+        AbilityDetails.mistakes(usableFeedback).stream().filter(item -> item.count() >= 2).limit(2)
+                .forEach(item -> plan.basis.add("训练前检查 · " + item.name()
+                        + (crossProblem.contains(item.name()) ? "（多道题）" : "（来自复练记录）") + item.reminder()));
         if (usedAssessment) {
             plan.basis.add(0, "最近限时短测中，" + assessmentFocus + "有提交但未通过");
             String reflection = Objects.toString(assessment.reflection, "").strip();
@@ -258,8 +435,16 @@ public class Planner {
         catch (java.time.format.DateTimeParseException ex) { return null; }
     }
 
+    static List<Feedback> distinctProblems(List<Feedback> feedback) {
+        Map<String,Feedback> byProblem = new LinkedHashMap<>();
+        feedback.stream().sorted(Comparator.comparing(f -> Objects.toString(f.createdAt, "")))
+                .forEach(f -> byProblem.put(f.problemId, f));
+        return byProblem.values().stream().sorted(Comparator.comparing(f -> Objects.toString(f.createdAt, ""))).toList();
+    }
+
     /** 同一专题的历史「实际用时 / 估计用时」中位数，用于把排期从拍脑袋变成按证据估算。 */
-    private Map<String, Double> calibration(Workspace workspace) {        Map<String, List<Double>> ratios = new HashMap<>();
+    private Map<String, Double> calibration(Workspace workspace) {
+        Map<String, List<Double>> ratios = new HashMap<>();
         Map<String, Problem> byId = new HashMap<>();
         store.problems().forEach(problem -> byId.put(problem.id, problem));
         for (Feedback feedback : workspace.feedback) {
@@ -284,6 +469,21 @@ public class Planner {
         double ratio = problem.tags.stream().map(calibration::get).filter(Objects::nonNull)
                 .findFirst().orElse(1.0);
         return (int) Math.max(10, Math.min(240, Math.round(problem.minutes * ratio)));
+    }
+
+    private static boolean explicitPause(String instruction) {
+        var requested = Nlp.timeIntent(instruction).overrides();
+        return requested.size() == 7 && requested.values().stream().allMatch(m -> m == 0);
+    }
+
+    /** An unsuccessful search may be inspected, but must never erase a week of work. */
+    static String applyBlockedReason(Workspace workspace, Plan plan, String instruction) {
+        if (plan.tasks.stream().anyMatch(task -> !retained(workspace, task)) || explicitPause(instruction)) return "";
+        boolean losesTasks = workspace.plan != null && workspace.plan.tasks.stream()
+                .anyMatch(task -> !retained(workspace, task));
+        if (plan.tasks.isEmpty() || losesTasks)
+            return "未排入新题，无法应用。请增加时间或放宽专题，原计划会保留。";
+        return "";
     }
 
     private String applyTimeInstruction(List<Integer> budgets, String instruction) {

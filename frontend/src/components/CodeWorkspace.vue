@@ -1,10 +1,44 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { FolderOpen, LoaderCircle, Send } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { CalendarDays, FolderOpen, LoaderCircle, Send, Sparkles } from 'lucide-vue-next'
 import { api, ApiError } from '../api'
 
-const props = defineProps<{ aiConfigured: boolean }>()
-const emit = defineEmits<{ notify: [text: string, error?: boolean]; refresh: [] }>()
+const props = defineProps<{
+  aiConfigured: boolean
+  demo: boolean
+  level: number
+  reviewCount: number
+  memoryCount: number
+  previewing: boolean
+  planReply: string
+  focusId?: string
+  focusCode?: string
+}>()
+const emit = defineEmits<{
+  notify: [text: string, error?: boolean]
+  refresh: []
+  preview: []
+  settings: []
+  memory: []
+}>()
+const question = defineModel<string>('instruction', { required: true })
+const associate = ref(false)
+const recallQuestion = ref<string | null>(null)
+const input = ref<HTMLTextAreaElement>()
+const composer = computed({
+  get: () => recallQuestion.value ?? question.value,
+  set: (text: string) => {
+    if (recallQuestion.value === null) question.value = text
+    else recallQuestion.value = text
+  },
+})
+function discussRecall(topic: string, cause: string) {
+  const subject = topic ? topic + '的' + cause : cause
+  recallQuestion.value = '关于' + subject + '，我真的记住了吗？请对照我的回想首答和换题记录，给我一个下次能执行的检查动作。'
+  void nextTick(() => input.value?.focus())
+}
+defineExpose({ discussRecall })
+const draftHints = ['我的最近几次失误有什么共性？', '哪些我以为会了，换题还会再犯？', '根据我的 CF 记录，我该从多少分练起？', '这周只练字符串，每天 60 分钟']
 
 interface WorkspaceReport {
   id: string
@@ -40,7 +74,6 @@ const job = ref<Job | null>(null)
 let mounted = true
 const report = ref<WorkspaceReport | null>(null)
 const busy = ref('')
-const question = ref('')
 const useModel = ref(true)
 const attachSource = ref(false)
 const remember = ref(false)
@@ -116,27 +149,36 @@ function analyze() {
   })
 }
 
+function seeDraft() {
+  document.querySelector('.plan-sheet')?.scrollIntoView({block: 'start'})
+}
 function ask() {
   void run('chat', async () => {
-    if (!question.value.trim()) return
-    const note = question.value.trim()
-    if (remember.value && note.length > 300) throw new Error('加入教练记忆的自述最多 300 字')
-    report.value = await api<WorkspaceReport>('/code/workspace/chat', 'POST', {
+    if (!composer.value.trim()) return
+    const note = composer.value.trim()
+    const recall = recallQuestion.value !== null
+    const keep = !recall && remember.value
+    if (keep && note.length > 300) throw new Error('加入教练记忆的自述最多 300 字')
+    const result = await api<WorkspaceReport>('/code/workspace/chat', 'POST', {
+      problemId: !recall && associate.value ? props.focusId : undefined,
       workspaceId: report.value?.id,
       revision: report.value?.revision ?? 0,
-      sourceFile: attachSource.value ? source.value?.file : undefined,
-      sourceLine: attachSource.value ? source.value?.firstLine : undefined,
+      sourceFile: !recall && attachSource.value ? source.value?.file : undefined,
+      sourceLine: !recall && attachSource.value ? source.value?.firstLine : undefined,
       question: note,
       useModel: props.aiConfigured && useModel.value,
-      remember: remember.value,
+      remember: keep,
     })
-    question.value = ''
-    attachSource.value = false
+    if (props.demo && report.value) result.messages = [...report.value.messages, ...result.messages.slice(-2)].slice(-30)
+    report.value = result
+    if (recall && recallQuestion.value?.trim() === note) recallQuestion.value = null
+    if (!recall && question.value.trim() === note) question.value = ''
+    if (!recall) attachSource.value = false
     await nextTick()
     const messages = document.querySelector('.workspace-messages')
     if (messages) messages.scrollTop = messages.scrollHeight
-    if (remember.value) emit('refresh')
-    remember.value = false
+    if (keep) emit('refresh')
+    if (!recall) remember.value = false
   })
 }
 
@@ -154,6 +196,7 @@ onBeforeUnmount(() => { mounted = false })
 onMounted(() => run('load', async () => {
   const saved = await api<{ report: WorkspaceReport | null }>('/code/workspace')
   report.value = saved.report
+  if (props.demo) return
   folder.value = (await api<{ folder: Folder | null }>('/code/local')).folder
   if (folder.value) {
     path.value = folder.value.path
@@ -166,12 +209,17 @@ onMounted(() => run('load', async () => {
 
 <template>
   <section class="panel workspace">
-    <div class="workspace-header">
-      <div>
-        <h2>ACM 教练</h2>
-        <p>询问 CF 表现、近期训练和下一步。也可以添加本地目录，补充代码证据。</p>
-      </div>
+    <div class="workspace-header chat-head">
+      <h2><Sparkles :size="18" /> 教练对话</h2>
+      <button class="model-indicator" type="button" @click="emit('settings')">
+        {{ demo ? '演示 · 本地教练' : aiConfigured && useModel ? '已配置 AI' : '本地规则 · 模型设置' }}
+      </button>
     </div>
+    <div class="context-strip">
+      <span>训练起点 {{ level }}</span><span>{{ reviewCount }} 份复盘</span>
+      <button type="button" @click="emit('memory')">{{ memoryCount }} 条有效记忆 →</button>
+    </div>
+    <p v-if="demo" class="workspace-hint">演示对话使用示例记录，离开后清空。登录个人空间后可记住自述、分析本机目录。</p>
     <details v-if="report?.folder" class="workspace-report">
       <summary>目录分析报告 · {{ report.folder }}</summary>
       <div class="workspace-header">
@@ -181,7 +229,7 @@ onMounted(() => run('load', async () => {
             <template v-if="report.skippedFiles"> · 跳过 {{ report.skippedFiles }} 个</template>
           </p>
         </div>
-        <button class="button outline" type="button" :disabled="!!busy" @click="clear">清除报告</button>
+        <button v-if="!demo" class="button outline" type="button" :disabled="!!busy" @click="clear">清除报告</button>
       </div>
       <p>{{ report.summary }}</p>
       <div v-if="report.topics?.length" class="workspace-topics">
@@ -215,12 +263,17 @@ onMounted(() => run('load', async () => {
     </details>
 
       <div class="workspace-chat">
-        <p v-if="report?.nextQuestion">{{ report.nextQuestion }}</p>
-        <p v-if="!report?.messages.length">试试问：根据我的 CF Rating 和最近的提交，我该从多少分开始练？</p>
+        <div v-if="!report?.messages.length && !planReply" class="chat-welcome">
+          <strong>今天想从哪里开始？</strong>
+          <p>可以先聊一个卡点，或告诉我这周有几天能练。改计划会先给你看草稿。</p>
+          <div class="ask-suggestions">
+            <button v-for="hint in draftHints" :key="hint" type="button" @click="composer = hint">{{ hint }}</button>
+          </div>
+        </div>
         <ol v-if="report?.messages.length" class="workspace-messages" aria-live="polite">
           <li v-for="(message, index) in report.messages" :key="index" :class="message.role">
             <strong>{{ message.role === 'user' ? '你' : '教练' }}</strong>
-            <small v-if="message.remembered"> · 已加入记忆</small>
+            <small v-if="message.remembered"> · 发送时记入教练记忆</small>
             <small v-else-if="message.engine && message.engine !== 'model'"> · {{ engineName[message.engine] }}</small>
             <details v-if="message.evidenceUsed?.length">
               <summary>分析记录 · {{ message.evidenceUsed.length }} 项</summary>
@@ -230,7 +283,12 @@ onMounted(() => run('load', async () => {
           </li>
         </ol>
         <p v-if="busy === 'chat'" role="status">正在查阅 CF、训练记录、教练记忆与可用的代码证据…</p>
-    <details class="workspace-tools">
+        <div v-if="planReply || previewing" class="plan-reply" role="status">
+          <strong>{{ previewing ? '正在制定计划' : '教练 · 计划草稿' }}</strong>
+          <button v-if="!previewing" type="button" class="text-button inspect-draft" @click="seeDraft">查看变动 ↓</button>
+          <p>{{ previewing ? '正在核对可用时间、已做题和专题范围…' : planReply }}</p>
+        </div>
+    <details v-if="!demo" class="workspace-tools">
       <summary>{{ folder ? folder.path : '本地目录与源码' }}</summary>
     <form class="workspace-actions" @submit.prevent="openFolder">
       <input v-model="path" class="workspace-path" aria-label="本机目录路径" placeholder="例如 D:\\ACM\\solutions" />
@@ -288,14 +346,26 @@ onMounted(() => run('load', async () => {
     </details>
 
         <form class="workspace-compose" @submit.prevent="ask">
-          <textarea v-model="question" rows="2" maxlength="1000" aria-label="回复教练"
-            placeholder="补充哪些代码是你写的，或问下一步该练什么" />
-          <div class="workspace-actions">
-            <button v-if="!report?.folder && report?.messages.length" class="button outline" type="button" :disabled="!!busy" @click="clear">清除对话</button>
-            <label v-if="source && aiConfigured"><input v-model="attachSource" type="checkbox" />附上当前预览的源码片段</label>
-            <label><input v-model="remember" type="checkbox" :disabled="!!busy" />把这条自述加入教练记忆</label>
-            <button class="button primary" :disabled="!!busy || !question.trim()" type="submit">
-              <Send :size="15" />{{ busy === 'chat' ? '教练正在回复' : '发送' }}
+          <div v-if="recallQuestion !== null" class="recall-consult">
+            <span>追问回想 · 保留原草稿，不附带自检句、反例或源码</span>
+            <button type="button" class="text-button" :disabled="!!busy" @click="recallQuestion = null">返回原草稿</button>
+          </div>
+          <textarea ref="input" v-model="composer" rows="3" maxlength="1000" aria-label="回复教练"
+            placeholder="说说哪里卡住了，或写下排期要求，例如「周六 90 分钟，这周只练二分」"
+            @keydown.ctrl.enter.prevent="ask" />
+          <div v-if="recallQuestion === null" class="workspace-actions options">
+            <label v-if="!demo"><input v-model="remember" type="checkbox" :disabled="!!busy" />记住这句话</label>
+            <label v-if="focusId && focusCode"><input v-model="associate" type="checkbox" :disabled="!!busy" />问 {{ focusCode }} 思路</label>
+            <label v-if="source && aiConfigured"><input v-model="attachSource" type="checkbox" />附上预览片段</label>
+            <button v-if="!demo && !report?.folder && report?.messages.length" class="text-button" type="button" :disabled="!!busy" @click="clear">清空对话</button>
+          </div>
+          <p v-if="associate && recallQuestion === null" class="workspace-hint">本题通过前的解法提示会记为有帮助。投喂奖励照常发放。</p>
+          <div class="workspace-actions send-actions">
+            <button v-if="recallQuestion === null" type="button" class="button outline" :disabled="!!busy || previewing" @click="emit('preview')">
+              <CalendarDays :size="15" />预览计划
+            </button>
+            <button class="button primary" :disabled="!!busy || previewing || !composer.trim()" type="submit">
+              <Send :size="15" />{{ busy === 'chat' ? '正在回复' : '发送' }}
             </button>
           </div>
         </form>
@@ -304,43 +374,70 @@ onMounted(() => run('load', async () => {
 </template>
 
 <style scoped>
-.workspace-path { flex: 1 1 220px; width: auto; min-width: 0; }
-.workspace-link { text-align: left; color: #3159d9; overflow-wrap: anywhere; padding: 4px 0; }
-.workspace-source { max-height: 420px; overflow: auto; padding: 12px; background: #fff; }
-.workspace { margin-bottom: 22px; padding: clamp(16px, 3vw, 26px); display: grid; gap: 15px; min-width: 0; }
-.workspace-header, .workspace-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
-.workspace h2 { font-size: 19px; }
-.workspace h3 { font-size: 15px; }
-.workspace h4 { font-size: 13px; margin-bottom: 8px; }
-.workspace-header p, .workspace-hint, .workspace-actions p { color: #68788e; font-size: 12px; margin-top: 5px; }
-.workspace-picker { cursor: pointer; position: relative; overflow: hidden; }
-.workspace-picker input { position: absolute; inset: 0; cursor: pointer; opacity: 0; }
-.workspace-picker:focus-within { outline: 2px solid #3159d9; }
-.workspace-selection { background: #f6f8fc; border: 1px solid #e8eef7; border-radius: 8px; padding: 12px; }
-.workspace-selection p { margin-bottom: 6px; overflow-wrap: anywhere; }
-.workspace summary { cursor: pointer; font-weight: 600; color: #405985; }
-.workspace-files { max-height: 210px; overflow: auto; margin: 8px 0 0; padding-left: 20px; overflow-wrap: anywhere; }
-.workspace-progress progress { width: 100%; accent-color: #3159d9; }
-.workspace-progress p { display: flex; align-items: center; gap: 8px; color: #53688c; font-size: 12px; }
-.workspace-topics { display: flex; flex-wrap: wrap; gap: 6px; }
-.workspace-topics span { padding: 3px 9px; border-radius: 5px; background: #eef3ff; color: #405985; font-size: 12px; }
-.workspace-actions label { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; color: #465570; }
-.workspace input[type='checkbox'] { flex: 0 0 auto; width: auto; padding: 0; }
-.workspace-report { display: grid; gap: 14px; border-top: 1px solid #e9edf5; padding-top: 16px; line-height: 1.55; overflow-wrap: anywhere; }
-.workspace-assessment { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
-.workspace-assessment > div { padding: 13px; background: #f6f8fc; border-radius: 8px; }
-.workspace-assessment ul { padding-left: 18px; margin: 0; }
-.workspace-evidence, .workspace-messages { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
-.workspace-evidence li { border-bottom: 1px solid #edf0f6; padding: 6px 0; }
-.workspace-evidence code { color: #53688c; font-size: 12px; }
-.workspace-chat { display: grid; gap: 10px; }
-.workspace-tools { background: #f6f8fc; border: 1px solid #e8eef7; border-radius: 8px; padding: 10px; }
-.workspace-tools > summary { overflow-wrap: anywhere; }
-.workspace-tools[open] > summary { margin-bottom: 10px; }
-.workspace-messages { max-height: 360px; overflow: auto; }
-.workspace-messages li { background: #f5f7fc; padding: 8px 12px; border-radius: 8px; }
-.workspace-messages li.user { background: #eef3ff; }
-.workspace-messages p { white-space: pre-wrap; }
-.workspace-compose { display: grid; gap: 8px; }
-.workspace-compose textarea { min-height: 62px; }
+.recall-consult { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; color:var(--ink-soft); font-size:12px; }
+.workspace { display:grid; min-width:0; gap:12px; padding:20px; align-content:start; margin:0; grid-template-columns:minmax(0,1fr); }
+.workspace h2 {font-size:17px;}
+.workspace h3 {font-size:15px;}
+.workspace h4 {font-size:13px;margin-bottom:8px;}
+.workspace-header,.workspace-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+.workspace-header p,.workspace-hint,.workspace-actions p {color:var(--ink-soft);font-size:12px;margin-top:5px;}
+.workspace summary {cursor:pointer;font-weight:600;color:var(--ink-soft);font-size:14px;}
+.workspace-report,.workspace-tools,.workspace-selection {padding:12px 14px; border-radius:10px; background:var(--surface-subtle); border:1px solid var(--border);min-width:0;color:var(--ink-soft);}
+.workspace-report {line-height:1.55;overflow-wrap:anywhere;}
+.workspace-report[open] > summary,.workspace-tools[open] > summary {margin-bottom:10px;}
+.workspace-report > :not(summary) + * {margin-top:14px;}
+.workspace-assessment {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:12px;}
+.workspace-assessment > div {padding:13px;border-radius:8px;background:var(--bg);min-width:0;}
+.workspace-assessment ul {padding-left:18px;margin:0;}
+.workspace-path {flex:1 1 220px;width:auto;min-width:0;}
+.workspace-actions {margin-top:10px;}
+.workspace-actions label {display:flex;align-items:center;gap:8px;margin:0;font-size:13px;color:var(--ink-soft);}
+.workspace input[type='checkbox'] {flex:0 0 auto;width:auto;padding:0;}
+.workspace-link {text-align:left;color:var(--ink-soft);overflow-wrap:anywhere;padding:4px 0;text-decoration:underline;}
+.workspace-source {max-height:420px;overflow:auto;padding:12px;background:var(--bg);min-width:0;}
+.workspace-selection p {margin-bottom:6px;overflow-wrap:anywhere;}
+.workspace-progress progress {width:100%;accent-color:#0f927d;}
+.workspace-progress p {display:flex;align-items:center;gap:8px;color:var(--muted);font-size:12px;}
+.workspace-topics {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;}
+.workspace-topics span {padding:3px 9px;border-radius:5px;background:var(--bg);border:1px solid var(--border);color:var(--ink-soft);font-size:12px;}
+.workspace-files,.workspace-evidence,.workspace-messages {list-style:none;padding:0;margin:8px 0 0;display:grid;gap:6px;font-size:13.5px;}
+.workspace-files {max-height:210px;overflow:auto;overflow-wrap:anywhere;}
+.workspace-evidence li {border-bottom:1px solid var(--border);padding:6px 0;}
+.workspace-evidence code {color:var(--muted);font-size:12px;}
+.chat-head h2,.context-strip,.ask-suggestions {display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
+.model-indicator {font-size:12px;font-weight:650;color:var(--ink);background:var(--bg);padding:6px 9px;border-radius:9px;}
+.context-strip span,.context-strip button {font-size:12px;color:var(--muted);}
+.context-strip span {padding-right:10px;border-right:1px solid var(--border-strong);}
+.context-strip button {color:var(--ink-soft);text-decoration:underline;text-underline-offset:3px;}
+.chat-welcome {padding:18px;background:linear-gradient(115deg,#0ab18011,#2685d909);border-radius:14px;}
+.chat-welcome strong {font-size:17px;}
+.chat-welcome p,.plan-reply p,.workspace-messages p {font-size:14px;color:var(--ink-soft);line-height:1.75;padding-top:5px;}
+.ask-suggestions {margin-top:14px;}
+.ask-suggestions button {padding:7px 10px;border-radius:9px;background:var(--surface);color:var(--ink-soft);border:1px solid var(--border);font-size:12px;text-align:left;}
+.ask-suggestions button:hover,.model-indicator:hover {box-shadow:0 0 0 1px #10b981;}
+.workspace-chat {display:grid;grid-template-columns:minmax(0,1fr);gap:14px;}
+.workspace-messages {overflow-y:auto;min-height:160px;gap:14px;overscroll-behavior:contain;}
+.workspace-messages>li {max-width:95%;width:fit-content;border:1px solid var(--border);border-radius:14px 14px 14px 4px;background:var(--bg);padding:13px 16px;font-size:13px;overflow-wrap:anywhere;}
+.workspace-messages>li.user {justify-self:end;border-radius:14px 14px 4px 14px;background:#10b98116;}
+.workspace-messages p {white-space:pre-wrap;}
+.workspace-messages details {margin-top:4px;font-size:12px;color:var(--muted);}
+.plan-reply {border-left:3px solid #16a37a;padding:9px 13px;background:#10b98110;border-radius:4px 12px 12px 4px;font-size:13px;}
+.workspace-compose {display:grid;gap:8px;padding:12px;border:1px solid var(--border-strong);border-radius:16px;}
+.workspace-compose:focus-within { border-color:#139e80; box-shadow:0 0 0 3px #0ca58110; }
+.workspace-compose textarea { padding:5px; border:0; color:var(--ink); line-height:1.6; background:transparent; min-height:68px; resize:vertical; box-shadow:none; }
+.workspace-compose textarea:focus { outline:none; box-shadow:none; }
+.options { justify-content:flex-start; }
+.options label { font-size:12px; }
+.send-actions { justify-content:flex-end; }
+.workspace-actions button { white-space:normal; }
+@media (max-width:560px) { .workspace {padding:14px;} .chat-welcome {padding:13px;} .workspace-compose {padding:10px;} .workspace-actions {gap:7px;} }
+.inspect-draft {margin-left:10px;color:var(--ink);}
+@media(min-width:941px) {
+  .inspect-draft {display:none;}
+  .workspace-messages {max-height:clamp(165px,calc(100vh - 535px),430px);}
+}
+@media(max-width:940px) { .workspace-messages {max-height:270px;} }
+.workspace div.plan-reply p {max-height:115px;overflow:auto;overflow-wrap:anywhere;}
+.workspace-messages details li {padding:4px 8px;overflow-wrap:anywhere;}
+.workspace p,.workspace span,.workspace summary { overflow-wrap:anywhere; }
 </style>

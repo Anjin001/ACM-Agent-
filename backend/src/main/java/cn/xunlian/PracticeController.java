@@ -17,13 +17,17 @@ public class PracticeController {
     private static final int REPORT_HISTORY_LIMIT = 10;
     private final CoachStore store;
     private final CoachMemory memory;
+    private final RecallCoach recall;
+    private final PetStore pets;
     private final CodeReviewer reviewer;
     private final AiCoach ai;
     private final PracticeProblemContext problemContext;
 
-    public PracticeController(CoachStore store, CoachMemory memory, CodeReviewer reviewer, AiCoach ai, PracticeProblemContext problemContext) {
+    public PracticeController(CoachStore store, CoachMemory memory, RecallCoach recall, CodeReviewer reviewer, AiCoach ai, PracticeProblemContext problemContext, PetStore pets) {
         this.store = store;
         this.memory = memory;
+        this.recall = recall;
+        this.pets = pets;
         this.reviewer = reviewer;
         this.ai = ai;
         this.problemContext = problemContext;
@@ -32,6 +36,7 @@ public class PracticeController {
     public static class Practice {
         public String taskId, problemId, title, reason, handle, feedbackId, verdict, source, assistance;
         public int plannedMinutes;
+        public String reviewClaimId, shownRecallKey;
         public boolean analysisUsed;
         public long startedAt;
         public Long finishedAt, reviewAdviceAt;
@@ -44,7 +49,7 @@ public class PracticeController {
     public record Start(String taskId) {}
     public record Hint(String text, long at) {}
     public record HintRequest(String kind, int shown) {}
-    public record Finish(String result, String externalHelp, Integer minutes, String note, String mistakeNote, String confirmedCause) {}
+    public record Finish(String result, String externalHelp, Integer minutes, String note, String mistakeNote, String confirmedCause, boolean checkedTarget) {}
     public record Snippet(String code) {}
     public record AnalysisRequest(String code, String obstacle, String kind, boolean useModel, String parentReportId) {}
     public record AnalysisFinding(int line, String observation, String nextCheck) {}
@@ -55,7 +60,8 @@ public class PracticeController {
                            String nextCheck, List<AnalysisFinding> findings, String reportId, View view,
                            PracticeVerification.Check verification) {}
     public record SavedReview(String mistakeNote, String nextCheck, String confirmedCause) {}
-    public record View(Practice practice, Problem problem, List<Submission> submissions, boolean canSync, SavedReview savedReview) {}
+    public record View(Practice practice, Problem problem, List<Submission> submissions, boolean canSync, SavedReview savedReview,
+                       RecallCoach.Moment moment) {}
 
     @PostMapping
     @Transactional
@@ -86,6 +92,7 @@ public class PracticeController {
         p.title = store.problem(task.problemId).title;
         p.reason = task.reason;
         p.plannedMinutes = task.minutes;
+        p.reviewClaimId = task.reviewClaimId;
         p.handle = w.profile.handle;
         p.startedAt = Instant.now().toEpochMilli();
         w.practices.put(task.id, p);
@@ -124,6 +131,27 @@ public class PracticeController {
         long user = user(session);
         Workspace w = store.snapshot(user).workspace();
         return view(user, w, require(w, id));
+    }
+
+    public record Reveal(String key) {}
+
+    @PostMapping("/{id}/recall")
+    @Transactional
+    public View reveal(@PathVariable String id, @RequestBody Reveal input, HttpSession session) {
+        long user = user(session);
+        Snapshot snap = store.snapshot(user);
+        Workspace w = snap.workspace();
+        Practice p = require(w, id);
+        if (p.finishedAt != null) throw error(HttpStatus.CONFLICT, "练习已结束");
+        Problem problem = store.problem(p.problemId);
+        RecallCoach.Moment moment = recall.practice(user, problem, p);
+        if (moment == null || !moment.key().equals(input.key())) throw error(HttpStatus.CONFLICT, "自检项已变化，请刷新陪练");
+        if (!moment.key().equals(p.shownRecallKey)) {
+            p.shownRecallKey = moment.key();
+            memory.recordHelp(user, w, problem, "recall");
+            store.save(user, snap.revision(), w);
+        }
+        return view(user, w, p);
     }
 
     @PostMapping("/{id}/hints")
@@ -227,6 +255,7 @@ public class PracticeController {
             Map<String, Object> context = new LinkedHashMap<>();
             context.put("title", problem == null ? "" : Objects.toString(problem.title, ""));
             context.put("kind", kind);
+            context.put("memory", memory.context(user, problem == null ? "" : String.join(" ", problem.tags), 4));
             context.put("obstacle", explain ? "" : obstacle);
             context.put("snippet", explain ? "" : code);
             if (statement != null) context.put("problemStatement", statement);
@@ -368,7 +397,7 @@ public class PracticeController {
             throw error(HttpStatus.BAD_REQUEST, "请选择训练结果和是否获得帮助");
         String note = limited(body.note(), 1500), mistake = limited(body.mistakeNote(), 400);
         String cause = limited(body.confirmedCause(), 400);
-        String intent = finishIntent(result, help, String.valueOf(body.minutes()), note, mistake, cause);
+        String intent = finishIntent(result, help, String.valueOf(body.minutes()), note, mistake, cause) + (body.checkedTarget() ? "-checked" : "");
         if (p.finishedAt != null) {
             if (intent.equals(p.finishIntent)) return view(user, w, p);
             throw error(HttpStatus.CONFLICT, "这次练习已有复盘，刚才填写的修改没有保存");
@@ -382,7 +411,9 @@ public class PracticeController {
         long firstAc = rows.stream().filter(row -> "OK".equals(row.verdict()))
                 .mapToLong(Submission::createdAt).min().orElse(Long.MAX_VALUE);
         boolean coachingBeforePass = p.reviewAdviceAt != null && p.reviewAdviceAt / 1000 <= firstAc;
-        p.assistance = p.analysisUsed || !p.hints.isEmpty() || help.equals("used") || coachingBeforePass ? "used" : help;
+        long firstHelpAt = memory.firstHelp(user, p.taskId, p.problemId);
+        boolean externalHint = firstHelpAt > 0 && firstHelpAt / 1000 <= firstAc;
+        p.assistance = p.analysisUsed || !p.hints.isEmpty() || externalHint || help.equals("used") || coachingBeforePass ? "used" : help;
         p.finishIntent = intent;
         p.submissions = new ArrayList<>(rows);
         p.finishedAt = Instant.now().toEpochMilli();
@@ -390,6 +421,9 @@ public class PracticeController {
         Feedback f = new Feedback();
         f.id = UUID.randomUUID().toString();
         f.taskId = id;
+        f.reviewClaimId = p.reviewClaimId;
+        f.firstHelpAt = firstHelpAt;
+        f.checkedTarget = body.checkedTarget();
         f.problemId = p.problemId;
         f.outcome = p.verdict.equals("accepted")
                 ? (p.assistance.equals("used") ? "assisted" : !ambiguous && p.assistance.equals("none") ? "independent" : "unverified")
@@ -411,9 +445,8 @@ public class PracticeController {
         f.causes = memory.observeFeedback(user, f, solvedProblem);
         w.feedback.add(f);
         w.proposal = null;
-        boolean passed = "accepted".equals(p.verdict);
-        boolean hasNotes = !note.isBlank() || !mistake.isBlank() || !cause.isBlank();
-        PetService.rewardForSolve(w, solvedProblem, p.problemId, "单题陪练通过", passed, hasNotes);
+        boolean verified = memory.recordValidation(user, f, solvedProblem);
+        pets.review(user, solvedProblem, f, verified);
         store.save(user, snap.revision(), w);
         memory.event(user, "feedback", "完成单题陪练复盘");
         return view(user, w, p);
@@ -423,7 +456,8 @@ public class PracticeController {
         SavedReview saved = p.feedbackId == null ? null : w.feedback.stream()
                 .filter(f -> p.feedbackId.equals(f.id)).findFirst()
                 .map(f -> new SavedReview(f.mistakeNote, f.note, f.confirmedCause)).orElse(null);
-        return new View(p, store.problem(p.problemId), submissions(user, w, p), canSync(w, p), saved);
+        Problem problem = store.problem(p.problemId);
+        return new View(p, problem, submissions(user, w, p), canSync(w, p), saved, recall.practice(user, problem, p));
     }
 
     private boolean canSync(Workspace w, Practice p) {

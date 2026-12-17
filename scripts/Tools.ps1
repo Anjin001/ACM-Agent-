@@ -67,8 +67,13 @@ function Test-Npm {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     # npm.cmd relies on a node.exe next to it; verify both are usable.
     $dir = Split-Path $Path -Parent
-    if (-not (Test-Path -LiteralPath (Join-Path $dir 'node.exe'))) { return $false }
-    return $true
+    $node = Join-Path $dir 'node.exe'
+    if (-not (Test-Path -LiteralPath $node -PathType Leaf)) { return $false }
+    $version = (Get-Item -LiteralPath $node).VersionInfo.ProductVersion
+    if ($version -notmatch '^(\d+)\.(\d+)') { return $false }
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    return ($major -eq 20 -and $minor -ge 19) -or ($major -eq 22 -and $minor -ge 12) -or $major -gt 22
 }
 
 function Find-Npm {
@@ -84,10 +89,11 @@ function Find-Npm {
     # Common Node for Windows layouts.
     foreach ($base in @(
         (Join-Path $env:ProgramFiles 'nodejs'),
-        (Join-Path ${env:ProgramFiles(x86)} 'nodejs'),
+        "${env:ProgramFiles(x86)}/nodejs",
         (Join-Path $env:LOCALAPPDATA 'Programs/nodejs'),
         (Join-Path $env:APPDATA 'nvm'),
-        'C:/nodejs', 'D:/nodejs'
+        $env:NVM_HOME, $env:NVM_SYMLINK,
+        'C:/nodejs', 'D:/nodejs', 'E:/nodejs', 'F:/nodejs'
     )) {
         if (-not $base) { continue }
         $root = [System.IO.Path]::GetPathRoot($base)
@@ -103,22 +109,27 @@ function Find-Npm {
         if (Test-Npm $candidate) { return (Resolve-Path -LiteralPath $candidate).Path }
     }
 
-    # Last resort: download a portable Node LTS to the user cache.
-    Write-Host 'Node/npm not found. Downloading portable Node 22 to the user cache...'
+    # Only a missing toolchain needs a download. Validate the file before expanding it.
+    Write-Host 'No compatible Node installation found. Downloading portable Node 22...'
     New-Item -ItemType Directory -Force -Path $cache | Out-Null
-    $archive = Join-Path $cache 'node22.zip'
-    if (-not (Test-Path -LiteralPath $archive) -or (Get-Item -LiteralPath $archive).Length -lt 1MB) {
-        & curl.exe -L --fail --max-time 600 --silent --show-error 'https://nodejs.org/dist/latest-v22.x/' -o (Join-Path $cache 'node22-index.html')
-        $version = [regex]::Match((Get-Content -LiteralPath (Join-Path $cache 'node22-index.html') -Raw), 'node-v(22\.\d+\.\d+)-win-x64\.zip').Groups[1].Value
-        if (-not $version) { throw 'Could not determine the latest Node 22 version. Install Node.js manually and retry.' }
-        & curl.exe -L --fail --max-time 600 --silent --show-error "https://nodejs.org/dist/v$version/node-v$version-win-x64.zip" -o $archive
-        if ($LASTEXITCODE -ne 0) { throw 'Node download failed. Install Node.js 20+ manually and retry.' }
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $sums = & curl.exe --fail --silent --show-error --max-time 45 'https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt'
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot check the Node release. Install Node.js 22.12+ with npm and retry.' }
+    $pattern = '^([0-9a-fA-F]{64})\s+\*?(node-v(22\.\d+\.\d+)-win-' + $arch + '\.zip)$'
+    $line = $sums | Where-Object { $_ -match $pattern } | Select-Object -First 1
+    if (-not $line -or $line -notmatch $pattern) { throw 'Node release not found. Install Node.js 22.12+ with npm and retry.' }
+    $checksum = $Matches[1]
+    $filename = $Matches[2]
+    $release = $Matches[3]
+    $archive = Join-Path $cache $filename
+    & curl.exe --fail --silent --show-error --max-time 600 "https://nodejs.org/dist/v$release/$filename" -o $archive
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $checksum) {
+        throw 'Cannot verify the Node archive. Install Node.js 22.12+ with npm and retry.'
     }
     Expand-Archive -LiteralPath $archive -DestinationPath $cache -Force
-    $portable = Get-ChildItem -Path (Join-Path $cache 'node-v*-win-x64/npm.cmd') -ErrorAction SilentlyContinue |
-        Where-Object { Test-Npm $_.FullName } | Select-Object -First 1
-    if ($portable) { return (Resolve-Path -LiteralPath $portable.FullName).Path }
-    throw 'Node.js 20+ with npm is required. Install it manually or add it to PATH, then retry.'
+    $portable = Join-Path $cache "node-v$release-win-$arch/npm.cmd"
+    if (Test-Npm $portable) { return $portable }
+    throw 'Node.js 22.12+ with npm is recommended. Install it manually or add it to PATH, then retry.'
 }
 
 function Find-Maven {
@@ -135,4 +146,22 @@ function Find-Maven {
     if ($LASTEXITCODE -ne 0) { throw 'Maven download failed. Install Maven manually and retry.' }
     Expand-Archive -LiteralPath $archive -DestinationPath $cache -Force
     return (Join-Path $cache 'apache-maven-3.9.11/bin/mvn.cmd')
+}
+
+# A git pull can change either half of the packaged application. Ignore generated assets.
+function Test-CoachBuildNeeded {
+    param([string]$ProjectRoot, [string]$Jar)
+    if (-not (Test-Path -LiteralPath $Jar -PathType Leaf)) { return $true }
+    $built = (Get-Item -LiteralPath $Jar).LastWriteTimeUtc
+    foreach ($relative in @('backend/pom.xml', 'backend/src/main/java', 'backend/src/main/resources',
+                             'frontend/index.html', 'frontend/package.json', 'frontend/package-lock.json',
+                             'frontend/src', 'frontend/public', 'frontend/vite.config.ts')) {
+        $source = Join-Path $ProjectRoot $relative
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $newer = Get-ChildItem -LiteralPath $source -Recurse -File |
+            Where-Object { $_.FullName -notmatch '[\\/]resources[\\/]static[\\/]' -and $_.LastWriteTimeUtc -gt $built } |
+            Select-Object -First 1
+        if ($newer) { return $true }
+    }
+    return $false
 }

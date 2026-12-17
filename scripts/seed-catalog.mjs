@@ -16,7 +16,8 @@ const problems = data.result.problems
     code: `${p.contestId}${p.index}`,
     title: p.name,
     url: `https://codeforces.com/problemset/problem/${p.contestId}/${p.index}`,
-    tags: [...new Set(p.tags.map((tag) => cfTagMap[tag]).filter(Boolean))],
+    tags: [...new Set(p.tags.map((tag) =>
+      tag === 'hashing' && p.tags.includes('strings') ? '字符串哈希' : cfTagMap[tag]).filter(Boolean))],
     sourceTags: p.tags,
     rating: p.rating ?? null,
     difficulty: p.rating ? `${p.rating}` : '暂无评分',

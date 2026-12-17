@@ -28,6 +28,7 @@ export interface Task {
   id: string
   problemId: string
   resumedPracticeId?: string | null
+  reviewClaimId?: string | null
   day: number
   minutes: number
   status: string
@@ -44,9 +45,17 @@ export interface Plan {
   modelMessage?: string
   basis?: string[]
   timeEcho?: string
+  requestedTopics?: string[]
+  context?: string[]
+  constraintNotice?: string
+  temporaryBudget?: boolean
   tasks: Task[]
 }
 export interface Feedback {
+  confirmedCause?: string | null
+  checkedTarget?: boolean
+  firstHelpAt?: number
+  reviewClaimId?: string | null
   id: string
   taskId: string
   problemId: string
@@ -59,6 +68,8 @@ export interface Feedback {
   mistakeNote?: string
 }
 export interface Proposal {
+  applyBlockedReason?: string
+  instruction: string
   id: string
   baseVersion: number
   plan: Plan
@@ -107,6 +118,8 @@ export interface Workspace {
     syncedAt: string | null
     submissionCount: number
     solvedCount: number
+    newAcceptedCount?: number
+    fishEarned?: number
     truncated: boolean
     rating: number | null
     fullHistory: boolean
@@ -165,11 +178,15 @@ export interface PetStageInfo {
 export interface PetLog {
   action: 'earn' | 'feed' | string
   deltaFish: number
+  deltaSnacks: number
+  deltaStars: number
   deltaExp: number
   reason: string
   createdAt: string
 }
 export interface PetView {
+  snacks: number
+  stars: number
   fish: number
   totalFishEarned: number
   totalFishFed: number
@@ -192,6 +209,7 @@ export interface PetView {
   recentLogs: PetLog[]
 }
 export interface AppState {
+  todayAc: number
   revision: number
   workspace: Workspace
   username: string
@@ -231,6 +249,16 @@ export interface ProblemPage {
 }
 
 export interface Observation {
+  topic: string
+  cause: string
+  status: 'observing' | 'recurring' | 'improving' | 'stable' | 'recorded'
+  reminder: string
+  dueOn: string
+  due: boolean
+  problemCount: number
+  practiceCount: number
+  validations: number
+  evidence: { feedbackId: string; problemId: string; code: string; createdAt: string; role: string; detail: string }[]
   id: string
   kind: 'goal' | 'error_pattern' | 'code_issue' | 'strength' | 'constraint' | string
   statement: string
@@ -250,7 +278,84 @@ export interface MemoryEvent {
   createdAt: string
 }
 
+export interface RecallExample {
+  id: string
+  code: string
+  createdOn: string
+}
+export interface ExampleSeed {
+  input: string
+  expected: string
+  source: string
+}
+export interface RecallCard {
+  input: string
+  key: string
+  token: string
+  skill: string
+  prompt: string
+  options: string[]
+  reason: string
+}
+
+export interface RecallResult {
+  exampleId?: string
+  input?: string
+  key: string
+  token: string
+  day: string
+  skill: string
+  prompt: string
+  picked: string
+  answer: string
+  explanation: string
+  confident: boolean
+  correct: boolean
+}
+
+export interface RecallTrack {
+  feedbackId: string
+  example: RecallExample | null
+  key: string
+  topic: string
+  cause: string
+  code: string
+  problemId: string
+  sourceDay: string
+  diagnostic: boolean
+  cue: string
+  suggested: string
+  paused: boolean
+  retired: boolean
+  dueOn: string
+  lastDay: string
+  lastState: 'sureRight' | 'unsureRight' | 'sureWrong' | 'unsureWrong' | ''
+  streak: number
+  validations: number
+  transfer: 'verified' | 'repeated' | 'assisted' | ''
+  transferCode: string
+}
+
+export interface RecallDeck {
+  day: string
+  done: number
+  limit: number
+  due: number
+  cards: RecallCard[]
+  recent: RecallResult[]
+  tracks: RecallTrack[]
+  stats: {
+    count: number
+    correct: number
+    confidentWrong: number
+    unsureRight: number
+    transferred: number
+    repeated: number
+  }
+}
+
 export interface MemoryPayload {
+  recall?: RecallDeck
   observations: Observation[]
   events: MemoryEvent[]
 }
@@ -347,6 +452,8 @@ export interface RatingBucket {
 }
 
 export interface DifficultyCell {
+  independent: number
+  assisted: number
   band: string
   minRating: number
   solved: number
@@ -376,6 +483,7 @@ export interface UpsolvingItem {
 }
 
 export interface ProfileModel {
+  pendingConfirmation: number
   abilityAreas: AbilityArea[]
   skillGroups: { name: string; skills: { name: string; recent: number; recentIndependent: number; previous: number; previousIndependent: number; accepted: number; source: string }[] }[]
   recurringMistakes: { name: string; count: number; lastProblem: string; lastNote: string; reminder: string }[]

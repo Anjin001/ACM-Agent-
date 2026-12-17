@@ -91,6 +91,7 @@ final class AbilityDetails {
                 for (Sample sample : samples) {
                     if (!sample.skills().contains(skill.name())) continue;
                     Feedback row = sample.feedback();
+                    if ("unverified".equals(row.outcome)) continue;
                     editorial |= !tagged.getOrDefault(row.problemId, Set.of()).contains(skill.name());
                     var when = timestamp(row);
                     boolean independent = "independent".equals(row.outcome);

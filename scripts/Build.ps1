@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $env:JAVA_HOME = Find-JavaHome
 $maven = Find-Maven
-# Resolve npm to a full path: a fresh double-click does not inherit WorkBuddy's private Node PATH.
+# A double-click can have a different PATH from an interactive shell.
 $npm = Find-Npm
 $nodeBin = Split-Path $npm -Parent
 $env:PATH = "$nodeBin;$env:PATH"
@@ -30,9 +30,6 @@ try {
     }
     & $npm run build
     if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
-    $static = "$projectRoot/backend/src/main/resources/static"
-    New-Item -ItemType Directory -Force -Path $static | Out-Null
-    Copy-Item -Path "$projectRoot/frontend/dist/*" -Destination $static -Recurse -Force
 } finally { Pop-Location }
 
 Push-Location "$projectRoot/backend"

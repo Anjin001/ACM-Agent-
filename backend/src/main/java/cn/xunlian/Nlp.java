@@ -35,12 +35,33 @@ public final class Nlp {
         Map<Integer, Integer> overrides = new LinkedHashMap<>();
         List<String> notes = new ArrayList<>();
 
-        boolean daily = s.matches("(?s).*(每天|天天|每日).*");
-        int dailyMinutes = duration(s);
-        if (daily && dailyMinutes > 0) {
-            for (int day = 0; day < 7; day++) overrides.put(day, dailyMinutes);
-            notes.add("每天 " + dailyMinutes + " 分钟");
-            return new TimeIntent(overrides, notes, true);
+        if (s.matches("(?s).*(本周|这周|这星期|整周)(?:剩下的?|所有|全部|的|都|训练|计划|先|暂停|暂时|想|要|只|安排|一律|直接)*?(?:休息|取消|不练|暂停)(?:训练|计划|了|吧|一周|[，。,.!！\\s]|$).*")) {
+            for (int day = 0; day < 7; day++) overrides.put(day, 0);
+            return new TimeIntent(overrides, List.of("本周暂停训练"), true);
+        }
+        // Apply defaults first, date-specific exceptions last, independently of sentence order.
+        s = s.replaceAll("(周末|双休|工作日)\\s*(?:每天|天天|每日)", "$1");
+        Matcher defaults = Pattern.compile("每天|天天|每日|隔日|隔天").matcher(s);
+        while (defaults.find()) {
+            String part = segment(s, defaults.end());
+            int minutes = duration(part);
+            if (minutes <= 0 && !isRest(part)) continue;
+            boolean alternate = defaults.group().startsWith("隔");
+            int start = today.getDayOfWeek().getValue() - 1;
+            for (int day = 0; day < 7; day++) {
+                overrides.put(day, alternate && (day - start) % 2 != 0 ? 0 : minutes);
+            }
+            notes.add(minutes == 0 ? "本周暂停训练" : (alternate ? "隔天 " : "每天 ") + minutes + " 分钟");
+        }
+
+        Matcher groups = Pattern.compile("周末|双休|工作日").matcher(s);
+        while (groups.find()) {
+            String part = segment(s, groups.end());
+            int minutes = duration(part);
+            if (minutes <= 0 && !isRest(part)) continue;
+            boolean weekday = groups.group().equals("工作日");
+            for (int day = weekday ? 0 : 5; day < (weekday ? 5 : 7); day++) overrides.put(day, minutes);
+            notes.add((weekday ? "工作日" : "周末") + (minutes == 0 ? "休息" : "各 " + minutes + " 分钟"));
         }
 
         // “只有周三有空” → 其余日期让出时间
@@ -51,10 +72,8 @@ public final class Nlp {
             notes.add("只保留" + WEEKDAY_LABELS[keep]);
         }
 
-        Matcher matcher = Pattern.compile("(?:周|星期|礼拜)([一二三四五六日天])").matcher(s);
-        boolean anyWeekday = false;
+        Matcher matcher = Pattern.compile("(?:周|星期|礼拜)([一二三四五六日天])(?!分)").matcher(s);
         while (matcher.find()) {
-            anyWeekday = true;
             int day = weekdayIndex(matcher.group(1));
             String tail = segment(s, matcher.end());
             if (isRest(tail)) {
@@ -69,37 +88,26 @@ public final class Nlp {
             }
         }
 
-        int weekend = duration(windowOf(s, "周末"));
-        if (weekend > 0 && !anyWeekday && (s.contains("周末") || s.contains("双休"))) {
-            overrides.put(5, weekend);
-            overrides.put(6, weekend);
-            notes.add("周末各 " + weekend + " 分钟");
-        }
-
-        Matcher relative = Pattern.compile("(今天|今晚|明天|明晚|后天|大后天)").matcher(s);
-        if (relative.find()) {
+        Matcher relative = Pattern.compile("(今天|今晚|明天|明晚|大后天|后天)").matcher(s);
+        while (relative.find()) {
             int day = today.getDayOfWeek().getValue() - 1;
-            if (relative.group(1).startsWith("明")) day = (day + 1) % 7;
-            else if (relative.group(1).startsWith("后")) day = (day + 2) % 7;
-            else if (relative.group(1).startsWith("大后")) day = (day + 3) % 7;
-            int minutes = duration(window(s, relative.start(), relative.end()));
-            if (minutes > 0) {
+            if (relative.group(1).startsWith("明")) day++;
+            else if (relative.group(1).startsWith("后")) day += 2;
+            else if (relative.group(1).startsWith("大后")) day += 3;
+            if (day >= 7) continue;
+            String tail = segment(s, relative.end());
+            int minutes = duration(tail);
+            if (isRest(tail)) {
+                overrides.put(day, 0);
+                notes.add(WEEKDAY_LABELS[day] + "休息");
+            } else if (minutes > 0) {
                 overrides.put(day, minutes);
                 notes.add(WEEKDAY_LABELS[day] + " " + minutes + " 分钟");
             }
         }
 
-        if ((s.contains("隔天") || s.contains("隔日")) && !overrides.isEmpty()) {
-            int minutes = duration(s);
-            if (minutes > 0) {
-                for (int day = 0; day < 7; day += 2) overrides.put(day, minutes);
-                notes.clear();
-                notes.add("隔天一次，每次 " + minutes + " 分钟");
-            }
-        }
-
-        // 整周否定：这周没时间 / 本周不能练
-        if (overrides.isEmpty() && s.matches("(?s).*(这周|本周|这星期).*(没时间|没空|不能|不练|考试|忙).*")) {
+        if (overrides.isEmpty() && s.matches("(?s).*(这周|本周|这星期)[^，。,;；\\n]{0,16}"
+                + "(没时间|没空|不能训练|不能练|要考试|很忙)(?:了|训练|刷题|[，。,;；！!\\s]|$).*")) {
             for (int day = 0; day < 7; day++) overrides.put(day, 0);
             notes.add("本周暂停训练");
         }
@@ -117,9 +125,9 @@ public final class Nlp {
     static {
         CAUSE_LEXICON.put("边界", List.of("边界", "越界", "开区间", "闭区间", "端点", "等号", "最后一组", "多组数据", "off-by-one"));
         CAUSE_LEXICON.put("复杂度", List.of("超时", "tle", "复杂度", "剪枝", "常数", "卡时限", "跑不过", "n方"));
-        CAUSE_LEXICON.put("审题", List.of("题意", "读错", "看漏", "没看清", "范围", "输入格式", "理解偏"));
-        CAUSE_LEXICON.put("实现", List.of("手误", "初始化", "未初始化", "打错", "写错", "变量名", "细节", "下标"));
-        CAUSE_LEXICON.put("算法", List.of("不会", "没思路", "想不到", "没见过", "模板", "题解", "正解"));
+        CAUSE_LEXICON.put("审题", List.of("题意", "读错", "看漏", "漏看", "没看清", "范围", "输入格式", "理解偏"));
+        CAUSE_LEXICON.put("实现", List.of("手误", "初始化", "未初始化", "打错", "写错", "变量名", "细节", "下标", "未清空", "没清空", "溢出", "未开 long long"));
+        CAUSE_LEXICON.put("算法", List.of("不会", "没思路", "想不到", "没见过", "模板", "题解", "状态转移卡壳", "正解"));
         CAUSE_LEXICON.put("时间", List.of("时间不够", "来不及", "赶时间", "太慢", "没时间写"));
     }
 
@@ -178,61 +186,53 @@ public final class Nlp {
     }
 
     private static int weekdayIndex(String ch) {
+        if ("天".equals(ch)) return 6;
         int index = WEEKDAY_CHARS.indexOf(ch);
         return index < 0 ? 0 : index;
     }
 
-    private static String window(String s, int start, int end) {
-        int from = Math.max(0, start - 8);
-        int to = Math.min(s.length(), end + 16);
-        return s.substring(from, to);
-    }
+    private static final Pattern NEXT_TIME = Pattern.compile(
+            "每天|天天|每日|隔日|隔天|周末|双休|工作日|今天|今晚|明天|明晚|大后天|后天|(?:周|星期|礼拜)[一二三四五六日天]|[，。；,;！!\\n]");
 
-    /** 取星期词之后、到标点或下一个星期词为止的片段，避免把相邻日期的安排算进来。 */
     private static String segment(String s, int from) {
-        String tail = s.substring(from, Math.min(s.length(), from + 16));
-        int cut = -1;
-        for (char stop : new char[]{'，', '。', '；', ',', ';', '、', '！', '!'}) {
-            int at = tail.indexOf(stop);
-            if (at >= 0 && (cut < 0 || at < cut)) cut = at;
-        }
-        Matcher next = Pattern.compile("(?:周|星期|礼拜)[一二三四五六日天]").matcher(tail);
-        if (next.find() && (cut < 0 || next.start() < cut)) cut = next.start();
-        return cut >= 0 ? tail.substring(0, cut) : tail;
-    }
-
-    private static String windowOf(String s, String keyword) {
-        int at = s.indexOf(keyword);
-        return at < 0 ? s : window(s, at, at + keyword.length());
+        Matcher next = NEXT_TIME.matcher(s).region(from, s.length());
+        return s.substring(from, next.find() ? next.start() : s.length());
     }
 
     private static boolean isRest(String window) {
-        return window.matches("(?s).*(没时间|没空|不能|不练|不训|考试|加班|有课|外出|忙|休).*") && duration(window) <= 0;
+        return window.matches("(?s).*(没时间|没空|不能练|不练(?:了|习了|训练|题|\\s*$|$)|不训|考试|加班|有课|外出|忙|休息|休假|放假|休$).*")
+                && duration(window) <= 0;
     }
 
-    /** 从文本里解析一段时长，返回分钟；解析不到返回 0。 */
+    private static final String NUM = "([0-9]{1,3}|[一二三四五六七八九十两]{1,3})";
+    private static final Pattern HOURS = Pattern.compile("(?i)(?<![0-9.])" + NUM
+            + "(?:\\.([0-9]{1,2}))?\\s*个?\\s*(半)?\\s*(?:小时|钟头|h(?![a-z]))"
+            + "(?:\\s*(半)|\\s*" + NUM + "\\s*(?:分钟|min(?![a-z])))?");
+    private static final Pattern MINUTES = Pattern.compile("(?i)(?<![0-9.])" + NUM + "\\s*(?:分钟|min(?:utes?)?s?(?![a-z]))");
+    // A bare 二分/三分 is an algorithm. Never take the trailing digits of a CF rating as minutes.
+    private static final Pattern SHORT_MINUTES = Pattern.compile(
+            "(?<![0-9.])([0-9]{1,3}|[一二三四五六七八九]?十[一二三四五六七八九]?|两)\\s*分(?![析数值配差段类解题治组布钟])");
+
+    /** Duration in minutes. Match the same eight-hour daily limit as the settings form. */
     public static int duration(String text) {
         if (text == null) return 0;
         String s = normalize(text);
-        Matcher special = Pattern.compile("(一个半|一个半小时|一个半钟头|半小时|半个钟头|半个小时|一刻钟|两刻钟)").matcher(s);
-        if (special.find()) {
-            String hit = special.group(1);
-            if (hit.startsWith("一个半") || hit.startsWith("一小")) return 90;
-            if (hit.equals("一刻钟")) return 15;
-            if (hit.equals("两刻钟")) return 30;
-            return 30;
-        }
-        Matcher hours = Pattern.compile("([0-9]{1,2}|[一二三四五六七八九十两]{1,3})\\s*(?:个)?\\s*(?:小时|钟头|h)").matcher(s);
+        Matcher hours = HOURS.matcher(s);
         if (hours.find()) {
-            int value = number(hours.group(1));
-            if (value > 0) return Math.min(600, value * 60);
+            int total = number(hours.group(1)) * 60;
+            if (hours.group(2) != null) total += (int) Math.round(Double.parseDouble("0." + hours.group(2)) * 60);
+            if (hours.group(3) != null || hours.group(4) != null) total += 30;
+            if (hours.group(5) != null) total += number(hours.group(5));
+            return Math.min(480, total);
         }
-        Matcher minutes = Pattern.compile("([0-9]{1,3}|[一二三四五六七八九十两]{1,3})\\s*(?:分钟|分)").matcher(s);
-        if (minutes.find()) {
-            int value = number(minutes.group(1));
-            if (value > 0) return Math.min(600, value);
+        if (s.contains("半小时") || s.contains("半个小时") || s.contains("半个钟头") || s.contains("两刻钟")) return 30;
+        if (s.contains("一刻钟")) return 15;
+        Matcher minutes = MINUTES.matcher(s);
+        if (!minutes.find()) {
+            minutes = SHORT_MINUTES.matcher(s);
+            if (!minutes.find()) return 0;
         }
-        return 0;
+        return Math.min(480, number(minutes.group(1)));
     }
 
     private static int number(String token) {

@@ -49,6 +49,42 @@ let profileModel = null
 let activeIdeContext = null
 let submittingNow = false
 let feedingNow = false
+let retryFeed = null
+let accountEpoch = 0
+let refreshId = 0
+const foodButtons = document.querySelectorAll('#pet-bag [data-food]')
+for (const button of foodButtons) {
+  button.addEventListener('click', () => void feedTreat(button.dataset.food))
+}
+function updateFoodButtons() {
+  const stock = { fish: petState?.fish, snack: petState?.snacks, star: petState?.stars }
+  for (const button of foodButtons) {
+    const amount = stock[button.dataset.food] || 0
+    button.querySelector('b').textContent = String(amount)
+    button.disabled = feedingNow || !amount
+  }
+  mpQuickFeed.disabled = feedingNow || !stock.fish
+}
+function resetAccount() {
+  accountEpoch++
+  refreshId++
+  retryFeed = null
+  feedingNow = false
+  currentState = null
+  profileModel = null
+  upsolving = []
+  askInput.value = ''
+  askAnswer.textContent = ''
+  speechText.textContent = ''
+  speechActions.replaceChildren()
+  speechBubble.classList.add('hidden')
+  clearTimeout(bubbleTimer)
+  todayListEl.replaceChildren()
+  upsolvingListEl.replaceChildren()
+  renderIdePill(null)
+  applyPetState({})
+  mpStatusEl.textContent = '正在切换训练空间…'
+}
 let activeTab = 'today'
 let panelOpen = false
 let bubbleTimer = null
@@ -57,8 +93,6 @@ let dragging = false
 let pointerDown = false
 let downX = 0
 let downY = 0
-let lastSolvedCount = null
-let lastUsername = null
 let pokeIdx = 0
 let rapidPokes = []
 
@@ -200,7 +234,7 @@ function bounceAndSpark(label = 'AC!', burstCount = 1, tone = '') {
   }
 }
 
-function launchFlyingFish() {
+function launchFlyingFood(item) {
   const svgNS = 'http://www.w3.org/2000/svg'
   const svg = document.createElementNS(svgNS, 'svg')
   svg.setAttribute('viewBox', '0 0 32 20')
@@ -210,6 +244,13 @@ function launchFlyingFish() {
     <path d="M14 6.5 L12.5 13.5 M18 6.8 L16.8 13.2" stroke="#B45309" stroke-width="1.3" stroke-linecap="round"/>
     <circle cx="20.5" cy="8.8" r="1.4" fill="#2D160B"/>
   `
+  if (item !== 'fish') {
+    const glyph = document.createElementNS(svgNS, 'text')
+    glyph.textContent = item === 'snack' ? '🍪' : '⭐'
+    glyph.setAttribute('x', '5')
+    glyph.setAttribute('y', '16')
+    svg.replaceChildren(glyph)
+  }
   mascotZone.appendChild(svg)
   setTimeout(() => svg.remove(), 580)
 }
@@ -236,6 +277,7 @@ function celebrateAc(text, fishEarned = 0) {
 function applyPetState(pet) {
   if (!pet) return
   petState = pet
+  updateFoodButtons()
 
   mascotZone.classList.remove('stage-1', 'stage-2', 'stage-3', 'stage-4')
   const stage = Math.max(1, Math.min(4, Number(pet.stage || 1)))
@@ -267,7 +309,7 @@ function applyPetState(pet) {
   mpQuickFeed.classList.toggle('empty', fish <= 0)
 
   petNextEvo.textContent = pet.nextStageLevel ? `Lv.${pet.nextStageLevel} 进化下一形态` : '已达最高形态 👑'
-  petTotalStat.textContent = `累计投喂 ${pet.totalFishFed ?? 0} 条`
+  petTotalStat.textContent = '累计 ' + (pet.exp ?? 0) + ' 经验'
 
   renderPetStages(pet)
   renderBalloonSkins(pet)
@@ -326,20 +368,19 @@ function renderPetLogs(pet) {
     reason.textContent = row.reason || '日常互动'
     const delta = document.createElement('span')
     delta.className = 'pet-log-delta mono ' + (row.action === 'earn' ? 'earn' : 'feed')
-    if (row.action === 'earn') {
-      delta.textContent = `+${row.deltaFish} 🐟`
-    } else {
-      delta.textContent = `+${row.deltaExp} EXP`
-    }
+    const items = [[row.deltaFish, '🐟'], [row.deltaSnacks, '🍪'], [row.deltaStars, '⭐'], [row.deltaExp, 'EXP']]
+    delta.textContent = items.filter(([n]) => n).map(([n, what]) => (n > 0 ? '+' : '') + n + ' ' + what).join(' ')
     el.append(reason, delta)
     petLogsList.appendChild(el)
   })
 }
 
 async function equipBalloon(colorId) {
+  const owner = accountEpoch
   try {
     const res = await bridge.api('/pet/customize', 'POST', { balloonColor: colorId })
-    if (res?.pet) {
+    if (res?.pet && owner === accountEpoch) {
+      refreshId++
       applyPetState(res.pet)
       bounceAndSpark('🎈', 2)
     }
@@ -348,12 +389,18 @@ async function equipBalloon(colorId) {
   }
 }
 
-async function feedTreat(count = 1) {
-  if (feedingNow) return
+async function feedTreat(item = 'fish') {
+  if (feedingNow || !currentState) return
+  const owner = accountEpoch
+  if (retryFeed?.item !== item) retryFeed = { item, requestId: crypto.randomUUID(), count: 1 }
   feedingNow = true
+  updateFoodButtons()
   rapidPokes = []
   try {
-    const res = await bridge.api('/pet/feed', 'POST', { count })
+    const res = await bridge.api('/pet/feed', 'POST', retryFeed)
+    if (owner !== accountEpoch) return
+    retryFeed = null
+    refreshId++
     if (res?.pet) applyPetState(res.pet)
     if (!res?.ok) {
       setMood('hungry', 3800)
@@ -371,8 +418,9 @@ async function feedTreat(count = 1) {
       return
     }
 
-    launchFlyingFish()
+    launchFlyingFood(item)
     setTimeout(() => {
+      if (owner !== accountEpoch) return
       if (res.evolved || res.leveledUp) {
         triggerLevelupShockwave()
         setMood('levelup', 4800)
@@ -388,10 +436,12 @@ async function feedTreat(count = 1) {
       }
     }, 340)
   } catch {
-    showBubble('刚才没连上服务，小鱼干还在罐头里没丢哦～', 3800)
+    if (owner === accountEpoch) showBubble('还没收到结果，再点同一种食物重试。', 3800)
   } finally {
     setTimeout(() => {
+      if (owner !== accountEpoch) return
       feedingNow = false
+      updateFoodButtons()
     }, 420)
   }
 }
@@ -622,15 +672,13 @@ async function handleLaunchOjSubmit(silent = false) {
 async function handleRecordLocalComplete() {
   if (!activeIdeContext) return
   try {
-    const res = await bridge.recordLocalComplete({ markCompleted: true })
+    const label = activeIdeContext.platform + ' ' + activeIdeContext.code
+    const owner = accountEpoch
+    const res = await bridge.recordLocalComplete({ markCompleted: false })
+    if (owner !== accountEpoch) return
     if (res?.ok) {
       if (res.pet) applyPetState(res.pet)
-      const bonus = Number(res.petReward || 0)
-      const fishMsg = bonus > 0 ? `\n🐟 做题奖励：获得 +${bonus} 条小鱼干！` : ''
-      celebrateAc(
-        `已将 ${activeIdeContext.platform} ${activeIdeContext.code} 记为本地通过并同步到本周训练计划！${fishMsg}`,
-        bonus,
-      )
+      showBubble(label + (res.taskUpdated ? ' 已更新计划。' : ' 已保存本地记录。原站通过后再更新计划和奖励。'), 5000)
       void refreshData()
     } else {
       showBubble(res?.error || '记录训练状态失败', 4500)
@@ -731,7 +779,9 @@ function renderToday() {
   const pending = tasks.filter((t) => t.status === 'todo')
   todayListEl.innerHTML = ''
   if (!pending.length) {
-    todayListEl.innerHTML = '<div class="mp-empty">本周计划任务已全部完成！毛怪为你鼓掌！</div>'
+    todayListEl.innerHTML = tasks.length
+      ? '<div class="mp-empty">本周暂无待练题目。</div>'
+      : '<div class="mp-empty">还没有本周任务，去教练页预览计划吧。</div>'
     return
   }
   pending.slice(0, 4).forEach((task) => {
@@ -745,8 +795,7 @@ function renderToday() {
     title.textContent = p ? `${p.code} ${p.title}` : task.problemId
     const meta = document.createElement('div')
     meta.className = 'mp-row-meta mono'
-    const rewardEst = p?.rating && p.rating >= 1600 ? 3 : p?.rating && p.rating >= 1200 ? 2 : 1
-    meta.textContent = `${p?.rating ? 'CF ' + p.rating + ' · ' : ''}估 ${task.minutes}m · +${rewardEst}🐟`
+    meta.textContent = (p?.rating ? 'CF ' + p.rating + ' · ' : '') + '预计 ' + task.minutes + ' 分钟' + (task.reviewClaimId ? ' · 复测' : '')
     main.append(title, meta)
 
     const actions = document.createElement('div')
@@ -820,49 +869,47 @@ function renderUpsolving() {
 }
 
 async function refreshData() {
+  const id = ++refreshId
   try {
     const st = await bridge.api('/bootstrap')
     const [up, mod] = await Promise.all([
       bridge.api('/cf/upsolving').catch(() => []),
       bridge.api('/profile/model').catch(() => null),
     ])
-    const prevFish = petState?.fish ?? null
+    if (id !== refreshId) return
+    if (currentState && st?.username !== currentState.username) resetAccount()
     if (st?.pet) applyPetState(st.pet)
-
-    // 账号切换（登录/退出/换号）时不把 AC 数量差误判成“新 AC”。
-    if (lastUsername !== null && (st?.username ?? null) !== lastUsername) {
-      lastSolvedCount = null
+    const previous = currentState?.workspace?.sync
+    const sync = st?.workspace?.sync
+    if (previous?.syncedAt && sync?.syncedAt && sync.syncedAt !== previous.syncedAt
+        && sync.handle?.toLowerCase() === previous.handle?.toLowerCase() && sync.newAcceptedCount > 0) {
+      const gained = sync.fishEarned || 0
+      const food = gained > 0 ? '，小鱼干 +' + gained : ''
+      celebrateAc('CF 新通过 ' + sync.newAcceptedCount + ' 题' + food + '！', gained)
     }
-    lastUsername = st?.username ?? null
-
-    const solved = st?.workspace?.sync?.solvedCount ?? 0
-    if (lastSolvedCount !== null && solved > lastSolvedCount) {
-      const gained = prevFish !== null && st?.pet ? Math.max(0, st.pet.fish - prevFish) : 0
-      const fishPart = gained > 0 ? `，小鱼干 +${gained}！` : '，AC 气球亮度 +1！'
-      celebrateAc(`检测到新 AC！已通过 ${solved} 题${fishPart}`, gained)
-    }
-    lastSolvedCount = solved
     currentState = st
     upsolving = Array.isArray(up) ? up : []
     profileModel = mod
 
     const streak = mod?.currentStreak ?? 0
-    mpStatusEl.textContent = `连击 ${streak} 天 · CF ${solved} AC`
+    mpStatusEl.textContent = `连击 ${streak} 天 · 已完成同步`
     renderToday()
     renderUpsolving()
     if (!moodTimer) applyAutoMood()
   } catch {
-    mpStatusEl.textContent = '等待连接本地服务…'
+    if (id === refreshId) mpStatusEl.textContent = '等待连接本地服务…'
   }
 }
 
 /* ==================== Ask Non-Spoiler Hint ==================== */
 async function submitHintQuery(q) {
   if (!q) return
+  const owner = accountEpoch
   askAnswer.textContent = '毛怪戴上眼镜帮你看切入点…'
   setMood('thinking')
   try {
     const res = await bridge.api('/pet/hint', 'POST', { question: q })
+    if (owner !== accountEpoch) return
     askAnswer.innerHTML = ''
     const p = document.createElement('div')
     p.textContent = res.reply || '试着先手推一个小样例吧！'
@@ -874,7 +921,7 @@ async function submitHintQuery(q) {
     }
     askInput.value = ''
   } catch {
-    askAnswer.textContent = '刚才没连上服务，请稍后再试。'
+    if (owner === accountEpoch) askAnswer.textContent = '刚才没连上服务，请稍后再试。'
   }
 }
 
@@ -886,9 +933,11 @@ askForm.addEventListener('submit', async (event) => {
 /* ==================== Listen to Main Window / Clipboard / Companion Events ==================== */
 bridge.onCoachEvent((payload) => {
   if (!payload) return
-  if (payload.type === 'pet-sync') {
-    if (payload.pet) applyPetState(payload.pet)
-    else void refreshData()
+  if (payload.type === 'account-changed') {
+    resetAccount()
+    void refreshData()
+  } else if (payload.type === 'pet-sync') {
+    void refreshData()
   } else if (payload.type === 'celebrate') {
     celebrateAc(payload.text, Number(payload.fishEarned || 0))
     void refreshData()
@@ -985,6 +1034,13 @@ bridge.onOjStatus((status) => {
 bridge.onOjVerdict((verdict) => {
   if (!verdict) return
   const code = verdict.problem?.code || ''
+  const syncNote = !verdict.saved ? '本地记录保存失败，请到原站核对。'
+    : verdict.taskUpdated ? '计划已更新，独立性待确认。' : '已保存判题记录，计划未更改。'
+  if (verdict.problem?.id && activeIdeContext?.problemId !== verdict.problem.id) {
+    showBubble(code + ' · ' + verdict.verdict + '。' + syncNote, 8000)
+    void refreshData()
+    return
+  }
   if (verdict.accepted) {
     idePill.classList.remove('verdict-fail')
     idePill.classList.add('verdict-ac')
@@ -994,7 +1050,7 @@ bridge.onOjVerdict((verdict) => {
     const fishLine = reward > 0 ? `\n🐟 奖励 +${reward} 条小鱼干已入罐！` : ''
     setMood('happy', 8500)
     bounceAndSpark(reward > 0 ? `+${reward} 🐟` : '🎈AC', 7, reward > 0 ? 'gold' : '')
-    showBubble(`🎉 ${verdict.platform} ${code} Accepted！${stats}${fishLine}`, 12000, [
+    showBubble(`🎉 ${verdict.platform} ${code} Accepted！${stats}${fishLine}\n${syncNote}`, 12000, [
       { label: '🐟 立刻投喂毛怪', variant: 'fish', onClick: () => void feedTreat() },
       { label: '查看训练计划 ↗', onClick: () => bridge.openMain('plan') },
       ...(verdict.submissionUrl
@@ -1008,7 +1064,7 @@ bridge.onOjVerdict((verdict) => {
     idePillMeta.textContent = `${verdict.platform} ${verdict.verdict}`
     setMood('puffed', 7000)
     bounceAndSpark('💢', 2, 'pink')
-    showBubble(`${verdict.platform} ${code} 判题结果：${verdict.verdict}。别灰心，毛怪陪你一起找卡点！`, 12000, [
+    showBubble(`${verdict.platform} ${code} 判题结果：${verdict.verdict}。${syncNote}`, 12000, [
       {
         label: '💬 问毛怪思路',
         accent: true,
@@ -1041,6 +1097,6 @@ void refreshData().then(() => {
     fish > 0
       ? `毛怪 Lv.${lv} 回来啦！罐头里有 ${fish} 条小鱼干，点我脚边徽章就能投喂升级哦～`
       : '毛怪回来啦！过一道题就能赚小鱼干喂我进化，右键面板可看成长路线和换气球～'
-  showBubble(greet, 6500)
+  if (currentState && new Date().getHours() >= 7 && new Date().getHours() < 23) showBubble(greet, 6500)
 })
 setInterval(refreshData, 45000)

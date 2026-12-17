@@ -43,6 +43,35 @@ class NlpTest {
     }
 
     @Test
+    void algorithmsAndRatingNumbersAreNotDurations() {
+        assertThat(Nlp.duration("二分、三分和二分图匹配，练 1900 分题")).isZero();
+        assertThat(Nlp.duration("1900分")).isZero();
+        assertThat(Nlp.duration("二分钟")).isEqualTo(2);
+        assertThat(Nlp.duration("30分")).isEqualTo(30);
+        assertThat(Nlp.duration("1.5h")).isEqualTo(90);
+        assertThat(Nlp.duration("一个小时三十分钟")).isEqualTo(90);
+        assertThat(Nlp.duration("2个半小时")).isEqualTo(150);
+        assertThat(Nlp.duration("9小时")).isEqualTo(480);
+        assertThat(Nlp.timeIntent("本周不练二分，只练图论").overrides()).isEmpty();
+        assertThat(Nlp.timeIntent("每天只练二分和三分").overrides()).isEmpty();
+        for (String request : List.of("本周只练二分和搜索，每天训练 90 分钟。",
+                "每天训练 90 分钟，本周只练二分和搜索。", "每天只练二分、搜索 90 分钟", "CF 1900分，每日 90min"))
+            assertThat(Nlp.timeIntent(request).overrides().values()).as(request).hasSize(7).containsOnly(90);
+    }
+
+    @Test
+    void dailyScheduleCanHaveExceptionsInEitherOrder() {
+        LocalDate tuesday = LocalDate.of(2026, 11, 10);
+        for (String request : List.of("周日休息，每天90分钟，周六2小时", "每天 90 分钟周六两小时周日休息"))
+            assertThat(Nlp.timeIntent(request,tuesday).overrides()).hasSize(7)
+                    .containsEntry(0,90).containsEntry(4,90).containsEntry(5,120).containsEntry(6,0);
+        assertThat(Nlp.timeIntent("工作日 45 分钟，周末每天一个半小时，明天休息",tuesday).overrides())
+                .hasSize(7).containsEntry(0,45).containsEntry(2,0).containsEntry(4,45)
+                .containsEntry(5,90).containsEntry(6,90);
+        assertThat(Nlp.timeIntent("隔天 60 分钟",tuesday).overrides()).containsEntry(1,60).containsEntry(2,0);
+    }
+
+    @Test
     void extractsCausesAndRespectsNegation() {
         List<String> tags = Nlp.causes("又是二分边界写错，最后还超时了").stream().map(Nlp.Cause::tag).toList();
         assertThat(tags).contains("边界", "复杂度");

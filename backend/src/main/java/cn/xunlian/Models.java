@@ -42,6 +42,7 @@ public final class Models {
         public String problemId;
         /** 换计划后从此任务续练时，保留原练习的链接和复盘归属。 */
         public String resumedPracticeId;
+        public String reviewClaimId;
         public String practiceKey() { return resumedPracticeId == null ? id : resumedPracticeId; }
         public int day;
         public int minutes;
@@ -62,6 +63,10 @@ public final class Models {
         public List<String> basis = new ArrayList<>();
         /** 本次对自然语言时间要求的解析回显，例如「周六 30 分钟；周四休息」。 */
         public String timeEcho = "";
+        public List<String> requestedTopics = new ArrayList<>();
+        public List<String> context = new ArrayList<>();
+        public String constraintNotice = "";
+        public boolean temporaryBudget;
         public List<Task> tasks = new ArrayList<>();
     }
 
@@ -76,6 +81,9 @@ public final class Models {
         public String mistakeNote;
         /** 单题陪练：仅学员已核实的错因；空串表示未确认，null 表示旧版反馈。 */
         public String confirmedCause;
+        public String reviewClaimId;
+        public boolean checkedTarget;
+        public long firstHelpAt;
         public String createdAt;
         /** 由复盘文字抽取出的错因标签，用于画像与记忆。 */
         public List<String> causes = new ArrayList<>();
@@ -84,6 +92,9 @@ public final class Models {
     public static class Proposal {
         public String id;
         public int baseVersion;
+        public String instruction = "";
+        public String memoryVersion = "";
+        public String applyBlockedReason = "";
         public Plan plan;
         public String reason;
         public String engine;
@@ -123,6 +134,8 @@ public final class Models {
         public String syncedAt;
         public int submissionCount;
         public int solvedCount;
+        public int newAcceptedCount;
+        public int fishEarned;
         public boolean truncated;
         public Long coverageStartsAt;
         public Long fetchStartedAt;
@@ -135,6 +148,8 @@ public final class Models {
     public static class PetLog {
         public String action;
         public int deltaFish;
+        public int deltaSnacks;
+        public int deltaStars;
         public int deltaExp;
         public String reason;
         public String createdAt;
@@ -161,7 +176,9 @@ public final class Models {
         public String theme = "light";
         public String balloonColor = "green";
         public String lastFedAt = "";
-        public List<String> rewardedProblemIds = new ArrayList<>();
+        public int snacks, stars;
+        public java.util.Set<String> rewardedProblemIds = new java.util.LinkedHashSet<>();
+        public java.util.Set<String> bonusKeys = new java.util.LinkedHashSet<>();
         public List<PetLog> recentLogs = new ArrayList<>();
     }
 
@@ -178,7 +195,7 @@ public final class Models {
         public Map<String, Integer> learningHints = new java.util.HashMap<>();
         public List<Assessment> assessments = new ArrayList<>();
         public List<ChallengeResult> challenges = new ArrayList<>();
-        public PetState pet = new PetState();
+        @com.fasterxml.jackson.annotation.JsonIgnore public PetState pet = new PetState();
     }
 
     // ---------------------------------------------------------------- 教练记忆
@@ -196,7 +213,14 @@ public final class Models {
         public boolean active = true;
         public String createdAt;
         public String updatedAt;
+        public String topic = "", cause = "", status = "recorded", dueOn = "", reminder = "";
+        public int practiceCount, problemCount, validations;
+        public boolean due;
+        public List<MemoryEvidence> evidence = new ArrayList<>();
     }
+
+    public record MemoryEvidence(String feedbackId, String problemId, String code, String createdAt,
+                                 String role, String detail) {}
 
     public static class Event {
         public String id;
@@ -248,7 +272,7 @@ public final class Models {
 
     public record RatingBucket(int rating, int accepted, int attempted) {}
 
-    public record DifficultyCell(String band, int minRating, int solved, int attempted) {}
+    public record DifficultyCell(String band, int minRating, int solved, int attempted, int independent, int assisted) {}
 
     public record AreaDifficultyRow(String area, List<DifficultyCell> cells, int totalSolved) {}
 
@@ -308,6 +332,7 @@ public final class Models {
         public List<BucketStat> buckets = new ArrayList<>();
         public int samples;
         public double independentRate;
+        public int pendingConfirmation;
         public int trainedMinutes;
         public List<String> strengths = new ArrayList<>();
         public List<String> weaknesses = new ArrayList<>();
@@ -383,14 +408,14 @@ public final class Models {
 
     public record Account(long id, String username, String passwordHash, boolean demo) {}
     public record Snapshot(long revision, Workspace workspace) {}
-    public record Credentials(String username, String password) {}
+    public record Credentials(String username, String password, boolean remember) {}
     public record ProfileRequest(long revision, Profile profile) {}
     public record RevisionRequest(long revision) {}
-    public record AddTaskRequest(long revision, String problemId, Integer day, Integer minutes, String reason) {}
+    public record AddTaskRequest(long revision, String problemId, Integer day, Integer minutes, String reason, boolean allowOvertime) {}
     public record RestoreRequest(long revision, int version) {}
-    public record FeedbackRequest(long revision, String taskId, String outcome, int minutes, String note, String editorialNotes, String mistakeNote) {}
+    public record FeedbackRequest(long revision, String taskId, String outcome, int minutes, String note, String editorialNotes, String mistakeNote, boolean checkedTarget) {}
     public record AdjustRequest(long revision, String instruction) {}
-    public record AcceptRequest(long revision, String proposalId) {}
+    public record AcceptRequest(long revision, String proposalId, String instruction, boolean updateDefaults) {}
     public record TemplateSaveRequest(String title, String description) {}
     public record TemplateUseRequest(long revision) {}
     public record Submission(long id, String problemId, String verdict, long createdAt) {}

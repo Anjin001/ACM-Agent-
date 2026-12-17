@@ -19,7 +19,7 @@ public class TopicService {
         family("动态规划", "线性DP", "背包DP", "区间DP", "树形DP", "状压DP", "数位DP", "概率与期望DP");
         family("搜索", "深度优先搜索", "广度优先搜索", "回溯与剪枝", "记忆化搜索", "双向搜索");
         family("二分", "二分答案");
-        family("数据结构", "栈与队列", "堆与优先队列", "并查集", "树状数组", "线段树", "ST表", "单调栈", "单调队列", "平衡树", "可持久化数据结构");
+        family("数据结构", "哈希与映射", "栈与队列", "堆与优先队列", "并查集", "树状数组", "线段树", "ST表", "单调栈", "单调队列", "平衡树", "可持久化数据结构");
         family("图论", "最短路", "Dijkstra", "Bellman-Ford与SPFA", "Floyd", "最小生成树", "拓扑排序", "强连通分量", "桥与割点", "二分图匹配", "网络流", "最小费用流", "2-SAT", "欧拉路");
         family("最短路", "Dijkstra", "Bellman-Ford与SPFA", "Floyd");
         family("网络流", "最小费用流");
@@ -47,10 +47,26 @@ public class TopicService {
 
     public List<Topic> topics() { return topics; }
     public Set<String> names() { return Collections.unmodifiableSet(byName.keySet()); }
+    public boolean includes(String family, String tag) {
+        return included.getOrDefault(family, Set.of(family)).contains(tag);
+    }
     public boolean matches(Problem problem, String topic) {
         return problem.tags.stream().anyMatch(included.getOrDefault(topic, Set.of(topic))::contains);
     }
+    public boolean covers(Problem problem, Collection<String> topics) {
+        return topics.stream().anyMatch(name -> matches(problem, name));
+    }
+
+    /** Generic CF hashing also covers maps on numbers. Only string problems imply string hashing. */
+    static void correctLegacyTags(Problem p) {
+        if ("CF".equals(p.platform) && p.sourceTags.contains("hashing") && !p.sourceTags.contains("strings")
+                && p.tags.contains("字符串哈希")) {
+            p.tags = p.tags.stream().map(tag -> "字符串哈希".equals(tag) ? "哈希与映射" : tag).distinct().toList();
+        }
+    }
+
     public List<String> fromSourceTags(List<String> tags) {
-        return topics.stream().filter(topic -> topic.cfTag != null && !topic.cfTag.isBlank() && tags.contains(topic.cfTag)).map(topic -> topic.name).toList();
+        return topics.stream().filter(topic -> topic.cfTag != null && !topic.cfTag.isBlank() && tags.contains(topic.cfTag))
+                .map(topic -> "hashing".equals(topic.cfTag) && tags.contains("strings") ? "字符串哈希" : topic.name).toList();
     }
 }

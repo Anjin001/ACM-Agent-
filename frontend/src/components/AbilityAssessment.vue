@@ -19,7 +19,7 @@ const emit = defineEmits<{
   refresh: []
   openPlan: []
   openSettings: []
-  'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; label: string }]
+  'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; completion?: string; label: string }]
 }>()
 
 const activeTab = ref<'diagnosis' | 'learning' | 'timed'>(props.initialTab || 'diagnosis')
@@ -42,24 +42,14 @@ const matrixRows = computed(() => props.model?.areaDifficultyMatrix ?? [])
 const totalCfAc = computed(() => ratingBuckets.value.reduce((sum, b) => sum + b.accepted, 0))
 const isColdStart = computed(() => !!props.model && props.model.samples === 0 && totalCfAc.value === 0)
 
-const areaPrimaryTopic: Record<string, string> = {
-  基础实现: '模拟',
-  查找与决策: '二分',
-  搜索与图论: '图论',
-  动态规划: '动态规划',
-  数据结构: '数据结构',
-  数学: '数学',
-  字符串: '字符串',
-  计算几何: '计算几何',
-}
-
-function handleMatrixDrill(payload: { area: string; minRating: number; maxRating: number }) {
-  const topic = areaPrimaryTopic[payload.area] || 'all'
+function handleMatrixDrill(payload: { area: string; minRating: number; maxRating: number; completion: string }) {
+  const topic = 'area:' + payload.area
   const bandLabel = payload.maxRating > 0 ? `${payload.minRating}–${payload.maxRating}` : `${payload.minRating}+`
   emit('drill-problems', {
     topic,
     minRating: payload.minRating,
     maxRating: payload.maxRating,
+    completion: payload.completion,
     label: `${payload.area} · CF ${bandLabel}`,
   })
 }
@@ -75,12 +65,12 @@ function handleRatingSelect(rating: number) {
 }
 
 function handleAreaSelect(areaName: string) {
-  const topic = areaPrimaryTopic[areaName] || 'all'
+  const topic = 'area:' + areaName
   emit('drill-problems', {
     topic,
     minRating: 0,
     maxRating: 0,
-    label: `${areaName}（专题：${topic}）`,
+    label: `${areaName} · 全部子类`,
   })
 }
 
@@ -89,6 +79,8 @@ function toggleEvidence(name: string) { openEvidence.value = openEvidence.value 
 function pct(value: number) { return `${Math.round(value * 100)}%` }
 function fmt(value: number) { return `${value >= 0 ? '+' : ''}${value.toFixed(2)}` }
 function outcomeLabel(outcome: string) {
+  if (outcome === 'assisted') return '使用提示'
+  if (outcome === 'unverified') return '通过待确认'
   return outcome === 'independent' ? '独立完成' : outcome === 'editorial' ? '参考题解' : '仍在探索'
 }
 function biasText(bias: number) {
@@ -162,7 +154,7 @@ function biasText(bias: number) {
     <section v-if="isColdStart" class="panel cold-start-banner">
       <div>
         <strong>你的能力雷达正在等待第一批真实训练证据</strong>
-        <p class="muted small-text">绑定 Codeforces 即可秒级回填全量历史提交；也可以先做 6 道「概念快诊」或生成本周计划。</p>
+        <p class="muted small-text">可以绑定 Codeforces 同步历史提交，也可以先做概念快诊或生成本周计划。</p>
       </div>
       <div class="cold-start-actions">
         <button type="button" class="button primary compact-btn" @click="$emit('openSettings')">绑定 CF Handle</button>
@@ -175,12 +167,12 @@ function biasText(bias: number) {
       <div class="hairline-cell">
         <span class="hairline-label">已定级领域</span>
         <strong class="mono">{{ rated }}<em> / {{ areas.length }}</em></strong>
-        <small>复盘 ≥3 题或 CF AC ≥3 题</small>
+        <small>同领域至少 3 题有有效复盘或评分</small>
       </div>
       <div class="hairline-cell">
         <span class="hairline-label">独立解决率</span>
         <strong class="mono">{{ model.samples ? pct(model.independentRate) : '—' }}</strong>
-        <small>{{ model.samples }} 条复盘 · {{ model.trainedMinutes }}m</small>
+        <small>{{ model.samples }} 条有效复盘 · {{ model.trainedMinutes }}m<span v-if="model.pendingConfirmation"> · {{ model.pendingConfirmation }} 条待确认</span></small>
       </div>
       <div class="hairline-cell">
         <span class="hairline-label">CF 匹配通过</span>
@@ -228,7 +220,7 @@ function biasText(bias: number) {
       <div class="diag-sec-head">
         <div>
           <h2>八大算法领域定级</h2>
-          <p>优先以站内独立复盘定级（Lv.1–5），样本不足时回退至 CF 同类通过题参考；点击卡片可去刷该领域题目。</p>
+          <p>按最新复盘定级。样本不足时，展示同领域 CF 通过题的难度参考。点击卡片可以查看该领域题目。</p>
         </div>
         <div class="diag-sec-actions">
           <button type="button" class="text-button" @click="showFormula = !showFormula">
@@ -241,7 +233,7 @@ function biasText(bias: number) {
       </div>
 
       <p v-if="showFormula" class="formula-box">
-        每题取最新复盘：独立完成比例占 70%，独立完成题的 CF 难度贡献占 30%。复盘不足 3 题但 CF 同类 AC ≥ 3 题时，给出「CF 参考」等级。
+        每题取最新复盘。独立完成比例占 70%，独立完成题的难度贡献占 30%。有效复盘不足 3 题时，如有 3 道已评分的 CF 通过题，按其中位难度显示参考等级。
       </p>
 
       <div class="area-hairline-grid">
@@ -416,10 +408,10 @@ function biasText(bias: number) {
 .diag-sec-head h2 { font-size: 17px; font-weight: 650; color: var(--ink); }
 .diag-sec-head p { margin-top: 4px; font-size: 13.5px; color: var(--muted); }
 .diag-sec-actions { display: flex; align-items: center; gap: 10px; }
-.formula-box { padding: 12px 14px; border-radius: 8px; background: #f9fafb; border: 1px solid var(--border); font-size: 13.5px; color: var(--ink-soft); }
+.formula-box { padding: 12px 14px; border-radius: 8px; background: var(--surface-subtle); border: 1px solid var(--border); font-size: 13.5px; color: var(--ink-soft); }
 .area-hairline-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--border); gap: 1px; }
-.area-cell { background: #ffffff; padding: 16px 18px; display: grid; gap: 10px; text-align: left; }
-.area-cell:hover { background: #f9fafb; }
+.area-cell { background: var(--surface); padding: 16px 18px; display: grid; gap: 10px; text-align: left; }
+.area-cell:hover { background: var(--surface-subtle); }
 .area-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .area-top strong { display: block; font-size: 15px; color: var(--ink); }
 .area-tags { display: block; margin-top: 3px; font-size: 12.5px; color: var(--muted); }
@@ -434,12 +426,12 @@ function biasText(bias: number) {
 
 .diag-split-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .diag-split-grid .diag-section { margin-bottom: 18px; align-content: start; }
-.empty-inline { display: flex; align-items: center; gap: 8px; padding: 14px; border-radius: 8px; background: #f9fafb; border: 1px dashed var(--border-strong); font-size: 13.5px; color: var(--muted); }
+.empty-inline { display: flex; align-items: center; gap: 8px; padding: 14px; border-radius: 8px; background: var(--surface-subtle); border: 1px dashed var(--border-strong); font-size: 13.5px; color: var(--muted); }
 .utility-chips { display: flex; flex-wrap: wrap; gap: 7px; }
-.utility-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 4px 10px; border-radius: 6px; background: #f9fafb; border: 1px solid var(--border); color: var(--ink-soft); }
+.utility-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; padding: 4px 10px; border-radius: 6px; background: var(--surface-subtle); border: 1px solid var(--border); color: var(--ink-soft); }
 .utility-chip strong { color: var(--ink); }
 .mistake-list { display: grid; gap: 10px; }
-.mistake-card { padding: 13px 15px; border-radius: 9px; border: 1px solid var(--border); background: #f9fafb; display: grid; gap: 6px; }
+.mistake-card { padding: 13px 15px; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-subtle); display: grid; gap: 6px; }
 .mistake-top { display: flex; justify-content: space-between; align-items: center; }
 .mistake-name { display: inline-flex; align-items: center; gap: 7px; font-size: 14.5px; font-weight: 650; color: var(--ink); }
 .mistake-name svg { color: #d97706; }
@@ -451,25 +443,25 @@ function biasText(bias: number) {
 
 .topic-evidence-list { display: grid; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .te-row + .te-row { border-top: 1px solid var(--border); }
-.te-summary { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; background: #ffffff; text-align: left; }
-.te-summary:hover { background: #f9fafb; }
+.te-summary { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; background: var(--surface); text-align: left; }
+.te-summary:hover { background: var(--surface-subtle); }
 .te-name { display: inline-flex; align-items: center; gap: 9px; }
 .te-name strong { font-size: 15px; color: var(--ink); }
 .te-metrics { display: inline-flex; align-items: center; gap: 12px; font-size: 13px; }
 .te-dots { display: inline-flex; gap: 4px; }
 .te-dots i { width: 8px; height: 8px; border-radius: 2px; background: #e5e7eb; }
 .te-dots i.on { background: #16a34a; }
-.te-detail { border-top: 1px solid var(--border); background: #f9fafb; padding: 10px 16px; display: grid; gap: 8px; }
+.te-detail { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 10px 16px; display: grid; gap: 8px; }
 .te-ev-row { display: grid; grid-template-columns: 82px minmax(0, 1fr) auto auto; gap: 12px; align-items: center; font-size: 13.5px; }
 .te-ev-title { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .accordion-list { display: grid; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
 .acc-item + .acc-item { border-top: 1px solid var(--border); }
-.acc-trigger { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 13px 16px; background: #ffffff; }
-.acc-trigger:hover { background: #f9fafb; }
+.acc-trigger { width: 100%; display: flex; justify-content: space-between; align-items: center; padding: 13px 16px; background: var(--surface); }
+.acc-trigger:hover { background: var(--surface-subtle); }
 .acc-trigger span { display: inline-flex; align-items: center; gap: 10px; }
 .acc-trigger strong { font-size: 15px; color: var(--ink); }
-.acc-body { border-top: 1px solid var(--border); background: #f9fafb; padding: 10px 16px; display: grid; gap: 6px; }
+.acc-body { border-top: 1px solid var(--border); background: var(--surface-subtle); padding: 10px 16px; display: grid; gap: 6px; }
 .skill-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto auto; gap: 14px; align-items: center; font-size: 13.5px; padding: 5px 0; border-bottom: 1px solid var(--border); }
 .skill-grid-row:last-child { border-bottom: 0; }
 

@@ -13,29 +13,57 @@ import java.io.IOException;
 
 import static cn.xunlian.Models.Account;
 
-/**
- * 记住登录：会话 Cookie 在客户端重启后丢失时，用长期令牌恢复当前账号，
- * 避免桌面客户端/浏览器刷新后回落成演示账号导致数据（如鱼干）看起来不一致。
- */
+/** Opt-in logins share the same session initialization as a password login. */
 @Component
 public class RememberMeFilter extends OncePerRequestFilter {
-    public static final String COOKIE = "XL_REMEMBER";
-
     private final CoachStore store;
+    private final CoachMemory memory;
 
-    public RememberMeFilter(CoachStore store) {
+    public RememberMeFilter(CoachStore store, CoachMemory memory) {
         this.store = store;
+        this.memory = memory;
     }
 
-    public static String readToken(HttpServletRequest request) {
+    // A local preview and the desktop app may both run on 127.0.0.1.
+    static String cookieName(HttpServletRequest request) {
+        return "XL_REMEMBER_" + request.getLocalPort();
+    }
+
+    private String readToken(HttpServletRequest request) {
         Cookie[] cookies = request.getCookies();
         if (cookies == null) return null;
         for (Cookie cookie : cookies) {
-            if (COOKIE.equals(cookie.getName()) && cookie.getValue() != null && !cookie.getValue().isBlank()) {
-                return cookie.getValue();
-            }
+            if (cookieName(request).equals(cookie.getName())) return cookie.getValue();
         }
         return null;
+    }
+
+    void authenticate(HttpServletRequest request, Account account) {
+        memory.initialize(account.id());
+        HttpSession session = request.getSession(true);
+        request.changeSessionId();
+        session.setAttribute("userId", account.id());
+    }
+
+    void signIn(HttpServletRequest request, HttpServletResponse response, Account account, boolean remember) {
+        String previous = readToken(request);
+        authenticate(request, account);
+        if (previous != null) store.revokeAuthToken(previous);
+        boolean keep = remember && !account.demo();
+        if (!keep && previous == null) return;
+        Cookie cookie = new Cookie(cookieName(request), keep ? store.issueAuthToken(account.id()) : "");
+        cookie.setPath(request.getContextPath() + "/api");
+        cookie.setMaxAge(keep ? CoachStore.REMEMBER_SECONDS : 0);
+        cookie.setHttpOnly(true);
+        cookie.setSecure(request.isSecure());
+        cookie.setAttribute("SameSite", "Strict");
+        response.addCookie(cookie);
+    }
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        String path = request.getRequestURI().substring(request.getContextPath().length());
+        return !path.startsWith("/api/") || path.startsWith("/api/auth/") || path.equals("/api/health");
     }
 
     @Override
@@ -44,13 +72,8 @@ public class RememberMeFilter extends OncePerRequestFilter {
         HttpSession session = request.getSession(false);
         boolean loggedIn = session != null && session.getAttribute("userId") instanceof Long;
         if (!loggedIn) {
-            String token = readToken(request);
-            if (token != null) {
-                Account account = store.accountByAuthToken(token);
-                if (account != null) {
-                    request.getSession(true).setAttribute("userId", account.id());
-                }
-            }
+            Account account = store.accountByAuthToken(readToken(request));
+            if (account != null) authenticate(request, account);
         }
         chain.doFilter(request, response);
     }

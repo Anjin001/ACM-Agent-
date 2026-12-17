@@ -10,6 +10,7 @@ const props = defineProps<{
   revision: number
   acceptedOnly?: boolean
   initialTopic?: string
+  initialCompletion?: string
   initialMinRating?: number
   initialMaxRating?: number
   drillLabel?: string
@@ -24,7 +25,7 @@ const emit = defineEmits<{
 const query = ref('')
 const platform = ref('all')
 const topic = ref(props.initialTopic || 'all')
-const completion = ref('all')
+const completion = ref(props.initialCompletion || 'all')
 const minRating = ref(props.initialMinRating || 0)
 const maxRating = ref(props.initialMaxRating || 0)
 const page = ref(1)
@@ -67,12 +68,14 @@ async function fetchProblems() {
 }
 watch([query, platform, topic, completion, minRating, maxRating], () => {
   page.value = 1
+  serial++
   clearTimeout(timer)
   timer = setTimeout(fetchProblems, 200)
 })
 watch(
-  () => [props.initialTopic, props.initialMinRating, props.initialMaxRating] as const,
-  ([nextTopic, nextMin, nextMax]) => {
+  () => [props.initialTopic, props.initialMinRating, props.initialMaxRating, props.initialCompletion] as const,
+  ([nextTopic, nextMin, nextMax, nextCompletion]) => {
+    completion.value = nextCompletion || 'all'
     topic.value = nextTopic || 'all'
     if (typeof nextMin === 'number') minRating.value = nextMin
     if (typeof nextMax === 'number') maxRating.value = nextMax
@@ -112,8 +115,11 @@ function acceptedDate(seconds: number) {
 <template>
   <section class="panel library-panel">
     <div v-if="drillLabel && !acceptedOnly" class="active-drill-banner">
-      <span>来自能力画像下钻：<strong>{{ drillLabel }}</strong></span>
-      <button type="button" @click="resetAllFilters">清除下钻筛选</button>
+      <span>来自能力画像 · <strong>{{ drillLabel }}</strong></span>
+      <button type="button" v-if="initialCompletion !== 'all'" @click="completion = completion === 'unsolved' ? (initialCompletion === 'unsolved' ? 'all' : initialCompletion || 'all') : 'unsolved'">
+        {{ completion === 'unsolved' ? (initialCompletion === 'unsolved' ? '查看同类题' : '返回画像记录') : '找同难度新题' }}
+      </button>
+      <button type="button" @click="resetAllFilters">重置筛选</button>
     </div>
     <div class="library-filters extended-filters">
       <label class="search-box">
@@ -127,6 +133,7 @@ function acceptedDate(seconds: number) {
       </select>
       <select v-model="topic" aria-label="筛选专题">
         <option value="all">全部专题</option>
+        <option v-if="initialTopic?.startsWith('area:')" :value="initialTopic">{{ initialTopic.slice(5) }} · 全部子类</option>
         <optgroup v-for="group in groups" :key="group" :label="group">
           <option
             v-for="item in topics.filter((t) => t.category === group)"
@@ -139,6 +146,9 @@ function acceptedDate(seconds: number) {
       </select>
       <select v-if="!acceptedOnly" v-model="completion" aria-label="筛选完成状态">
         <option value="all">全部状态</option>
+        <option value="independent">独立完成</option>
+        <option value="assisted">借助提示或题解</option>
+        <option value="unverified">独立性待确认</option>
         <option value="unsolved">未完成</option>
         <option value="solved">已完成</option>
         <option value="attempted">尝试中</option>

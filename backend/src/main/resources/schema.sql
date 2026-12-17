@@ -98,7 +98,86 @@ CREATE TABLE IF NOT EXISTS transfer_study (
   FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 
--- 记住登录：浏览器/桌面客户端重启后仍保持同一账号，便于多端共享同一账号数据。
+-- Stable claim identities survive wording edits. Evidence links, rather than saves, count as practice.
+CREATE TABLE IF NOT EXISTS memory_imports (
+    user_id BIGINT PRIMARY KEY,
+    imported_at VARCHAR(40) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS coach_claims (
+    observation_id VARCHAR(40) PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    claim_key VARCHAR(180) NOT NULL,
+    topic VARCHAR(80) NOT NULL,
+    cause VARCHAR(80) NOT NULL,
+    UNIQUE(user_id, claim_key),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS coach_evidence (
+    user_id BIGINT NOT NULL,
+    observation_id VARCHAR(40) NOT NULL,
+    feedback_id VARCHAR(60) NOT NULL,
+    problem_id VARCHAR(80) NOT NULL,
+    code VARCHAR(80) NOT NULL,
+    occurred_at VARCHAR(40) NOT NULL,
+    evidence_role VARCHAR(30) NOT NULL,
+    detail VARCHAR(420) NOT NULL,
+    PRIMARY KEY(user_id, feedback_id, observation_id),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+-- One first answer per local day. Sources are observation IDs or diagnostic question IDs.
+CREATE TABLE IF NOT EXISTS recall_attempts (
+    user_id BIGINT NOT NULL,
+    item_key VARCHAR(100) NOT NULL,
+    attempt_day VARCHAR(10) NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(user_id, item_key, attempt_day),
+    FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+-- Only the learner can confirm an example. Do not copy its payload into plans or model prompts.
+CREATE TABLE IF NOT EXISTS recall_examples (
+    user_id BIGINT NOT NULL,
+    observation_id VARCHAR(40) NOT NULL,
+    id VARCHAR(40) NOT NULL,
+    feedback_id VARCHAR(60) NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(user_id, observation_id),
+    UNIQUE(user_id, id),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS recall_preferences (
+    user_id BIGINT NOT NULL,
+    item_key VARCHAR(100) NOT NULL,
+    cue VARCHAR(120) NOT NULL,
+    paused INTEGER NOT NULL,
+    PRIMARY KEY(user_id, item_key),
+    FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS coaching_help (
+    user_id BIGINT NOT NULL,
+    task_id VARCHAR(60) NOT NULL,
+    problem_id VARCHAR(80) NOT NULL,
+    channel VARCHAR(30) NOT NULL,
+    first_at BIGINT NOT NULL,
+    PRIMARY KEY(user_id, task_id, problem_id, channel)
+);
+
+-- One inventory for the webpage and Electron. Its version is independent of the timetable revision.
+CREATE TABLE IF NOT EXISTS pet_accounts (
+    user_id BIGINT PRIMARY KEY,
+    revision BIGINT NOT NULL,
+    payload LONGTEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES accounts(id)
+);
+CREATE TABLE IF NOT EXISTS pet_receipts (
+    user_id BIGINT NOT NULL,
+    request_id VARCHAR(80) NOT NULL,
+    item VARCHAR(20) NOT NULL,
+    quantity INTEGER NOT NULL,
+    result_json LONGTEXT NOT NULL,
+    PRIMARY KEY(user_id, request_id)
+);
+
+-- The token column contains a versioned SHA-256 digest, never the cookie value.
 CREATE TABLE IF NOT EXISTS auth_tokens (
   token TEXT PRIMARY KEY,
   user_id INTEGER NOT NULL,
@@ -107,3 +186,4 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
   FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_expiry ON auth_tokens(expires_at);

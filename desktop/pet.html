@@ -2,6 +2,7 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'none'" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>毛怪 · 循练桌面伴侣</title>
     <link rel="stylesheet" href="./pet.css" />
@@ -58,6 +59,17 @@
 
         <!-- Tab: Pet Growth & Balloons -->
         <div id="tab-pet" class="mp-body hidden">
+          <div class="pet-card-section">
+            <div class="pet-section-head">
+              <span>投喂背包</span>
+              <span class="pet-section-hint">道具永久保留</span>
+            </div>
+            <div id="pet-bag" class="pet-foods">
+              <button type="button" data-food="fish" title="首次完成新题，投喂 +20 经验" disabled>🐟 小鱼干 ×<b>0</b><small>新题 +20</small></button>
+              <button type="button" data-food="snack" title="记录错因和自检，投喂 +10 经验" disabled>🍪 点心 ×<b>0</b><small>复盘 +10</small></button>
+              <button type="button" data-food="star" title="独立完成到期复测，投喂 +40 经验" disabled>⭐ 星果 ×<b>0</b><small>复测 +40</small></button>
+            </div>
+          </div>
           <div class="pet-card-section">
             <div class="pet-section-head">
               <span>进化路线</span>

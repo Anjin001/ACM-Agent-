@@ -9,9 +9,13 @@ import static cn.xunlian.Models.*;
 /** 能力画像：按专题与难度分桶统计等级、样本数、用时偏差和证据链。 */
 @Service
 public class ProfileModeler {
-    private record Area(String name, List<String> tags) {}
+    private final TopicService topics;
 
-    private static final List<Area> AREAS = List.of(
+    public ProfileModeler(TopicService topics) { this.topics = topics; }
+
+    record Area(String name, List<String> tags) {}
+
+    static final List<Area> AREAS = List.of(
             new Area("基础实现", List.of("模拟")),
             new Area("查找与决策", List.of("二分", "双指针", "贪心")),
             new Area("搜索与图论", List.of("搜索", "图论")),
@@ -21,14 +25,23 @@ public class ProfileModeler {
             new Area("字符串", List.of("字符串")),
             new Area("计算几何", List.of("计算几何")));
 
+    static List<String> areaTags(String name) {
+        return AREAS.stream().filter(a -> a.name().equals(name)).findFirst().map(Area::tags).orElse(List.of());
+    }
+
+    private Map<String,Feedback> latestFeedback(Workspace workspace) {
+        Map<String,Feedback> latest = new HashMap<>();
+        workspace.feedback.stream().sorted(Comparator.comparing(row -> Objects.toString(row.createdAt, "")))
+                .forEach(row -> latest.put(row.problemId, row));
+        return latest;
+    }
+
     public List<AbilityArea> abilityAreas(Workspace workspace, List<Problem> problems, Set<String> attempted,
                                           Set<String> accepted) {
-        Map<String, Feedback> latestByProblem = new HashMap<>();
-        workspace.feedback.stream().sorted(Comparator.comparing(row -> Objects.toString(row.createdAt, "")))
-                .forEach(row -> latestByProblem.put(row.problemId, row));
+        Map<String, Feedback> latestByProblem = latestFeedback(workspace);
         List<AbilityArea> result = new ArrayList<>();
         for (Area area : AREAS) {
-            List<Problem> matches = problems.stream().filter(problem -> !Collections.disjoint(area.tags(), problem.tags)).toList();
+            List<Problem> matches = problems.stream().filter(problem -> topics.covers(problem, area.tags())).toList();
             int samples = 0;
             int independent = 0;
             int cfAttempted = 0;
@@ -36,7 +49,7 @@ public class ProfileModeler {
             double difficultySum = 0;
             for (Problem problem : matches) {
                 Feedback latest = latestByProblem.get(problem.id);
-                if (latest != null) {
+                if (latest != null && !"unverified".equals(latest.outcome)) {
                     samples++;
                     if ("independent".equals(latest.outcome)) {
                         independent++;
@@ -49,17 +62,16 @@ public class ProfileModeler {
                 }
             }
             Integer level = samples < 3 ? null : 1 + (int) Math.round(4 * (0.7 * independent + 0.3 * difficultySum) / samples);
-            // 站内复盘不足 3 道时，若 CF 通过题达到 3 道，则用 CF 通过题给出参考等级（视为已掌握，难度按题目 rating 计）。
+            // CF only proves a submission passed. Show the typical rated band separately from independent mastery.
             Integer cfReferenceLevel = null;
             if (level == null && cfAccepted >= 3) {
-                double cfDifficultySum = 0;
-                for (Problem problem : matches) {
-                    if ("CF".equals(problem.platform) && accepted.contains(problem.id)) {
-                        cfDifficultySum += problem.rating == null ? 0 : difficultyContribution(problem.rating);
-                    }
+                List<Integer> ratings = matches.stream()
+                        .filter(p -> "CF".equals(p.platform) && accepted.contains(p.id) && p.rating != null)
+                        .map(p -> p.rating).sorted().toList();
+                if (ratings.size() >= 3) {
+                    int median = ratings.get((ratings.size() - 1) / 2);
+                    cfReferenceLevel = Math.max(1, Math.min(5, 1 + (median - 800) / 400));
                 }
-                cfReferenceLevel = 1 + (int) Math.round(4 * (0.7 * cfAccepted + 0.3 * cfDifficultySum) / cfAccepted);
-                cfReferenceLevel = Math.min(5, Math.max(1, cfReferenceLevel));
             }
             result.add(new AbilityArea(area.name(), area.tags(), level, samples, independent, cfAttempted, cfAccepted, cfReferenceLevel));
         }
@@ -108,22 +120,23 @@ public class ProfileModeler {
                 new Band("2000–2100", 2000, 2199),
                 new Band("2200+", 2200, 9999));
 
+        Map<String,Feedback> latest = latestFeedback(workspace);
         Set<String> solvedAny = new HashSet<>(accepted);
         Set<String> attemptedAny = new HashSet<>(attempted);
         for (Feedback fb : workspace.feedback) {
             attemptedAny.add(fb.problemId);
-            if ("independent".equals(fb.outcome) || "editorial".equals(fb.outcome) || "assisted".equals(fb.outcome)) {
+            if ("independent".equals(fb.outcome) || "editorial".equals(fb.outcome) || "assisted".equals(fb.outcome) || "unverified".equals(fb.outcome)) {
                 solvedAny.add(fb.problemId);
             }
         }
 
         List<AreaDifficultyRow> rows = new ArrayList<>();
         for (Area area : AREAS) {
-            int[][] counts = new int[bands.size()][2]; // [solved, attempted]
+            int[][] counts = new int[bands.size()][4]; // solved, attempted, independent and assisted
             int totalSolved = 0;
             for (Problem p : problems) {
-                if (p.rating == null || !attemptedAny.contains(p.id)) continue;
-                if (Collections.disjoint(area.tags(), p.tags)) continue;
+                if (!"CF".equals(p.platform) || p.rating == null || !attemptedAny.contains(p.id)) continue;
+                if (!topics.covers(p, area.tags())) continue;
                 int bIdx = -1;
                 for (int i = 0; i < bands.size(); i++) {
                     if (p.rating >= bands.get(i).min() && p.rating <= bands.get(i).max()) {
@@ -135,12 +148,15 @@ public class ProfileModeler {
                 counts[bIdx][1]++;
                 if (solvedAny.contains(p.id)) {
                     counts[bIdx][0]++;
+                    Feedback checked = latest.get(p.id);
+                    if (checked != null && "independent".equals(checked.outcome)) counts[bIdx][2]++;
+                    if (checked != null && ("editorial".equals(checked.outcome) || "assisted".equals(checked.outcome))) counts[bIdx][3]++;
                     totalSolved++;
                 }
             }
             List<DifficultyCell> cells = new ArrayList<>(bands.size());
             for (int i = 0; i < bands.size(); i++) {
-                cells.add(new DifficultyCell(bands.get(i).label(), bands.get(i).min(), counts[i][0], counts[i][1]));
+                cells.add(new DifficultyCell(bands.get(i).label(), bands.get(i).min(), counts[i][0], counts[i][1], counts[i][2], counts[i][3]));
             }
             rows.add(new AreaDifficultyRow(area.name(), cells, totalSolved));
         }
@@ -170,8 +186,10 @@ public class ProfileModeler {
         feedback.sort(Comparator.comparing(item -> Objects.toString(item.createdAt, "")));
 
         ProfileModel model = new ProfileModel();
-        model.samples = feedback.size();
         model.trainedMinutes = feedback.stream().mapToInt(item -> item.minutes).sum();
+        feedback.removeIf(item -> "unverified".equals(item.outcome));
+        model.samples = feedback.size();
+        model.pendingConfirmation = workspace.feedback.size() - feedback.size();
         long independent = feedback.stream().filter(item -> "independent".equals(item.outcome)).count();
         model.independentRate = feedback.isEmpty() ? 0 : (double) independent / feedback.size();
 
@@ -299,6 +317,7 @@ public class ProfileModeler {
 
     private String summary(ProfileModel model) {
         if (model.samples == 0) {
+            if (model.pendingConfirmation > 0) return "已通过 " + model.pendingConfirmation + " 道题，独立性尚未确认，暂不计算独立完成率。";
             return "还没有训练记录。完成一次练习并在任务里写下复盘，这里会按专题给出等级、样本数和证据。";
         }
         StringBuilder text = new StringBuilder();
