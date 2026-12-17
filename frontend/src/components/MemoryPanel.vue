@@ -128,7 +128,8 @@ function formatDate(value: string) {
     <div class="mem-head">
       <div>
         <h2>教练记忆<span class="count-label">{{ observations.filter((item) => item.active).length }}</span></h2>
-        <p class="mem-sub">最近一次失误 3 天后换题验证。独立通过并确认检查项后，间隔 4 天再验证一次。两次都通过，教练就会暂停提醒。</p>
+        <p v-if="tracks && !observations.some(o => o.active && o.cause)" class="mem-sub">还没有已确认的易错点。在复盘里确认错因后，这里会显示出现次数和对应题目。</p>
+        <p v-else class="mem-sub">最近一次失误 3 天后换题验证。独立通过并确认检查项后，间隔 4 天再验证一次。两次都通过，教练就会暂停提醒。</p>
       </div>
       <button class="mem-refresh" :disabled="busy === 'memory'" @click="emit('refresh')">
         刷新

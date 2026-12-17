@@ -1517,15 +1517,6 @@ tbody tr:hover { background: #f8fafc; }
   border: 1px solid var(--border-strong);
   color: var(--ink-soft);
 }
-.learning-embedded-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 15px 18px;
-  margin-bottom: 14px;
-}
 
 /* ==================== Skeleton Loading Shimmer ==================== */
 .skeleton-box {

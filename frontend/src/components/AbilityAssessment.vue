@@ -23,10 +23,11 @@ const emit = defineEmits<{
   'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; completion?: string; label: string }]
 }>()
 
-const activeTab = defineModel<'practice' | 'diagnosis' | 'timed'>('activeTab', { default: 'practice' })
+const activeTab = defineModel<'practice' | 'diagnosis' | 'learning' | 'timed'>('activeTab', { default: 'practice' })
 const sections = [
   { key: 'practice', name: '实战复盘' },
   { key: 'diagnosis', name: '专题能力' },
+  { key: 'learning', name: '概念快诊' },
   { key: 'timed', name: '限时实战' },
 ] as const
 function moveTab(event: KeyboardEvent, offset: number) {
@@ -101,6 +102,7 @@ function biasText(bias: number) {
       <h1>能力画像</h1>
       <p v-if="activeTab === 'practice'">回看提交和调试过程，找到下一次要检查的地方。</p>
       <p v-else-if="activeTab === 'diagnosis'">查看专题覆盖和独立完成情况，点击图表筛选题目。</p>
+      <p v-else-if="activeTab === 'learning'">错题和用过提示的题会进入「今日回想」。</p>
       <p v-else>用 60 分钟独立做题，结束后结合 CF 提交复盘。</p>
     </div>
     <div class="profile-tools">
@@ -112,7 +114,7 @@ function biasText(bias: number) {
           {{ section.name }}
         </button>
       </div>
-      <button v-if="activeTab !== 'timed'" class="button outline pp-refresh" type="button" aria-label="刷新画像" title="刷新画像"
+      <button v-if="activeTab === 'practice' || activeTab === 'diagnosis'" class="button outline pp-refresh" type="button" aria-label="刷新画像" title="刷新画像"
         :disabled="loading" @click="$emit('refresh')">
         <RefreshCw :size="14" :class="{ spinning: loading }" /><span>刷新</span>
       </button>
@@ -131,6 +133,10 @@ function biasText(bias: number) {
 
   <template v-if="activeTab === 'practice'">
     <slot name="practice" />
+  </template>
+
+  <template v-else-if="activeTab === 'learning'">
+    <slot name="learning" />
   </template>
 
   <template v-else-if="activeTab === 'timed'">
@@ -382,7 +388,8 @@ function biasText(bias: number) {
 
 <style scoped>
 .profile-heading { align-items: center; gap: 12px; }
-.profile-tools { display: flex; gap: 10px; align-items: center; }
+.profile-tools { display: flex; gap: 10px; align-items: center; max-width: 100%; }
+.profile-tools .subtab-bar button { white-space: nowrap; }
 .profile-heading p { font-size: 13.5px; }
 .pp-origin { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; }
 .pp-origin:hover { text-decoration: underline; }
@@ -391,6 +398,9 @@ function biasText(bias: number) {
   .profile-heading ~ .hairline-strip { grid-template-columns: repeat(4,minmax(0,1fr)); }
   .hairline-cell { gap: 4px; padding: 14px; }
   .hairline-cell strong { font-size: 24px; }
+}
+@media (max-width: 380px) {
+  .profile-tools .subtab-bar { display: grid; grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 660px) {
   .profile-tools { width: 100%; gap: 5px; }

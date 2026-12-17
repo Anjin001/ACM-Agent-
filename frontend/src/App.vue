@@ -163,12 +163,12 @@ const coachTabs = [
   { key: 'journal', name: '复盘记录' },
 ] as const
 const templateTab = ref<TemplateDrawerTab>('templates')
-const abilityTab = ref<'practice' | 'diagnosis' | 'timed'>('practice')
+type AbilityTab = 'practice' | 'diagnosis' | 'learning' | 'timed'
+const abilityTab = ref<AbilityTab>('practice')
+const learningQuestion = ref('')
 const profileSelection = ref('')
 const profileReload = ref(0)
 const practiceOrigin = ref<'home' | 'ability' | 'library'>('home')
-const legacyLearning = ref(false)
-const showRecall = ref(false)
 const practiceTaskId = ref('')
 const showStressOnEnter = ref(false)
 const focusedTaskId = ref('')
@@ -185,6 +185,8 @@ function applyHash(rawHash: string) {
   practiceTaskId.value = ''
   showStressOnEnter.value = false
   const h = rawHash.replace('#', '')
+  const learning = h.match(/^learning(?:\/([a-zA-Z0-9-]+))?$/)
+  learningQuestion.value = learning?.[1] ?? ''
   if (h === 'plan') {
     view.value = 'home'
     scheduleExpanded.value = true
@@ -209,10 +211,9 @@ function applyHash(rawHash: string) {
   } else if (h === 'library') {
     view.value = 'library'
     drawer.value = null
-  } else if (h === 'learning') {
-    view.value = 'coach'
-    coachTab.value = 'memory'
-    legacyLearning.value = true
+  } else if (learning) {
+    view.value = 'ability'
+    abilityTab.value = 'learning'
     drawer.value = null
   } else if (h === 'ability') {
     view.value = 'ability'
@@ -304,8 +305,6 @@ watch(
       if (drawer.value === 'runner') drawer.value = null
     }
     practiceOrigin.value = 'home'
-    showRecall.value = false
-    legacyLearning.value = location.hash === '#learning'
     profileModel.value = null
     profileError.value = ''
     profileLoading.value = false
@@ -597,6 +596,17 @@ const drawerMeta = computed(() => {
   }
 })
 
+function openLearning(questionId = '') {
+  location.hash = questionId ? 'learning/' + questionId : 'learning'
+  window.scrollTo(0, 0)
+}
+function selectAbilityTab(tab: AbilityTab) {
+  if (abilityTab.value === tab) return
+  abilityTab.value = tab
+  learningQuestion.value = ''
+  // Keep a refresh on the quiz page without adding history entries for arrow-key tab changes.
+  history.replaceState(history.state, '', tab === 'learning' ? '#learning' : '#ability')
+}
 function switchView(next: MainView) {
   if (next === 'ability') abilityTab.value = 'practice'
   view.value = next
@@ -680,10 +690,6 @@ watch(view, (value, previous) => {
   if (previous === 'practice' && value !== 'library' && practiceOrigin.value === 'library') clearLibraryDrill()
   if (value === 'ability' || value === 'home') void loadProfileModel()
   if (value === 'coach' || value === 'home' || value === 'ability') void loadMemory()
-  if (value !== 'coach') {
-    showRecall.value = false
-    legacyLearning.value = false
-  }
   if (value === 'library' || value === 'home') void loadUpsolving()
 })
 watch(modal, async (value, oldValue) => {
@@ -1714,7 +1720,7 @@ onUnmounted(() => {
             <div class="onboarding-head">
               <div>
                 <strong>安排第一次训练</strong>
-                <span class="muted small-text ml-6">也可以直接体验下方微练习</span>
+                <button type="button" class="text-button ml-6" @click="openLearning()">试试微练习 <ArrowRight :size="13" /></button>
               </div>
               <button type="button" class="text-button" @click="onboardingDismissed = true">暂不需要</button>
             </div>
@@ -1874,12 +1880,16 @@ onUnmounted(() => {
           <section class="memory-ribbon" aria-label="教练提醒">
             <div><Sparkles :size="17" /><strong>{{ nextCheck ? '换题复测' : '教练记忆' }}</strong>
               <span v-if="nextCheck">{{ nextCheck.topic }} · {{ nextCheck.cause }}，已在 {{ nextCheck.problemCount }} 道题中出现</span>
+              <span v-else-if="memoryData.recall?.cards.length">{{ memoryData.recall.cards[0].reason }} · {{ memoryData.recall.cards[0].skill }}</span>
               <span v-else-if="topRecurringMistake">{{ topRecurringMistake.reminder }}</span>
               <span v-else>{{ activeMemories.length }} 条有效记录 · 完成复盘后，可以更正教练的判断。</span>
             </div>
             <div>
               <button v-if="nextCheck" class="text-button" :disabled="!!busy" @click="scheduleRetest(nextCheck.id)">安排复测</button>
-              <button class="text-button" @click="switchView('ability')">实战复盘 <ArrowRight :size="13" /></button>
+              <button class="text-button" @click="switchView('ability')">实战复盘</button>
+              <button class="text-button" @click="openCoach('memory')">
+                {{ memoryData.recall?.cards.length ? '今日回想 · ' + memoryData.recall.cards.length + ' 张' : '查看记忆' }} <ArrowRight :size="13" />
+              </button>
             </div>
           </section>
 
@@ -2235,7 +2245,8 @@ onUnmounted(() => {
             :loading="profileLoading"
             :error="profileError"
             :demo="state.demo"
-            v-model:active-tab="abilityTab"
+            :active-tab="abilityTab"
+            @update:active-tab="selectAbilityTab"
             @refresh="refreshProfile"
             @locate="openPracticeCase"
             @open-plan="switchView('home')"
@@ -2249,6 +2260,10 @@ onUnmounted(() => {
                 @login="modal = 'auth'" @journal="locateReview" @discuss="discussProblem" @code="inspectCode"
                 @settings="openCfBinding" @browse="practiceTopic" @practice="revisit" @replay="openRunnerWithProblem"
                 @memory="openCoach('memory')" @retest="scheduleRetest" @update="profileNoteSaved" @refresh="refreshProfile" @diagnosed="memoryChanged" />
+            </template>
+            <template #learning>
+              <LearningPage :key="state.username" :state="state" :initial-question="learningQuestion"
+                @update="handleLearningUpdate" @memory="openCoach('memory')" @route="setTopics" />
             </template>
             <TimedAssessment
               :key="state.username"
@@ -2286,26 +2301,16 @@ onUnmounted(() => {
               @preview="propose" @discard="dismissDraft" @accept="acceptProposal" @undo="undo" @practice="openPractice"
               @settings="openDrawer('settings')" />
           </div>
+          <RecallPanel v-if="coachTab === 'memory' && memoryData.recall" :key="'recall-' + state.username"
+            :feedback="workspace!.feedback" @ask="discussRecall"
+            :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
+            :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
+            @retest="scheduleRetest" @learn="openLearning" @practice="switchView('ability')" />
           <MemoryPanel v-if="coachTab === 'memory'" :key="state.username"
             :observations="memoryData.observations" :events="memoryData.events" :tracks="memoryData.recall?.tracks"
             :scheduled="scheduledChecks" :busy="memoryBusy || busy"
             @correct="correctMemory" @remove="removeMemory" @add="addMemory" @refresh="loadMemory"
             @retest="scheduleRetest" @locate="locateReview" />
-          <div v-if="coachTab === 'memory'" class="optional-recall">
-            <details :open="showRecall" @toggle="showRecall = ($event.target as HTMLDetailsElement).open">
-              <summary>回想与反例记录 · 选做</summary>
-              <RecallPanel v-if="showRecall && memoryData.recall" :key="'recall-' + state.username"
-            :feedback="workspace!.feedback" @ask="discussRecall"
-            :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
-            :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
-            @retest="scheduleRetest" @learn="switchView('ability')" />
-            </details>
-            <details :open="legacyLearning" @toggle="legacyLearning = ($event.target as HTMLDetailsElement).open">
-              <summary>概念自测与历史记录 · 选做</summary>
-              <LearningPage v-if="legacyLearning" embedded :state="state" @update="handleLearningUpdate"
-                @memory="legacyLearning = false; showRecall = true" @route="setTopics" />
-            </details>
-          </div>
           <template v-if="coachTab === 'journal'">
           <section class="panel review-panel">
             <div class="panel-heading">
@@ -2863,9 +2868,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.optional-recall { display: grid; gap: 10px; margin-top: 16px; }
-.optional-recall > details { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
-.optional-recall > details > summary, .optional-causes summary { cursor: pointer; color: var(--ink-soft); font-size: 13px; }
-.optional-recall > details > summary { padding: 14px 18px; }
+.optional-causes summary { cursor: pointer; color: var(--ink-soft); font-size: 13px; }
 .optional-causes[open] summary { margin-bottom: 8px; }
 </style>

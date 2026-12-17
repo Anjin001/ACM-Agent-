@@ -143,7 +143,8 @@ test('1251F 复盘选定专题，刷新后保留首答与独立复测的区别',
     assert.equal(res.status(), 200, path)
     return res.json()
   }
-  const user = await api('/auth/register', { username: 'recall_' + Date.now(), password: 'practice-test-only' })
+  const credentials = { username: 'recall_' + Date.now(), password: 'practice-test-only' }
+  const user = await api('/auth/register', credentials)
   const account = await api('/profile', {
     revision: user.revision,
     profile: { ...user.workspace.profile, level: 1900, manualLevel: true, dailyMinutes: Array(7).fill(135) },
@@ -170,12 +171,27 @@ test('1251F 复盘选定专题，刷新后保留首答与独立复测的区别',
   assert.equal(saved.savedReview.minutes, 27)
   assert.equal(saved.savedReview.confirmedTopic, '多项式与FFT')
 
-  await page.goto('/#memory')
-  const optional = page.getByText('回想与反例记录 · 选做', { exact: true })
+  const mistakes = (memory) => memory.observations.filter(o => o.kind === 'error_pattern' && o.active)
+  const [record] = mistakes(await api('/memory', undefined, 'GET'))
+  assert.equal(record.topic, '多项式与FFT')
+  assert.equal(record.problemCount, 1)
+  assert.equal(record.status, 'observing')
+  assert.equal(record.evidence[0].code, '1251F')
+  assert.ok(record.dueOn && record.reminder)
+  await api('/auth/logout')
+  await api('/auth/login', credentials)
+  await page.goto('/?relogin=1#memory')
   const panel = page.getByRole('region', { name: '今日回想' })
-  await optional.waitFor()
-  assert.equal(await panel.count(), 0, '回想默认折叠')
-  await optional.click()
+  await panel.waitFor()
+  const chart = page.getByRole('region', { name: '近 30 天易错点变化' })
+  const trend = chart.getByRole('button', { name: /边界.*近 30 天 1 题，前 30 天 0 题/ })
+  await trend.click()
+  assert.equal(await trend.getAttribute('aria-pressed'), 'true')
+  const row = page.locator('.mem-item').filter({ hasText: '多项式与FFT' })
+  await row.getByText(/换题验证 0\/2/).waitFor()
+  await row.getByText(/查看练习依据/).click()
+  await row.getByText('1251F', { exact: true }).waitFor()
+  assert.deepEqual(mistakes(await api('/memory', undefined, 'GET')).map(o => o.id), [record.id])
   await panel.getByText('卷积 · 补零长度', { exact: true }).waitFor()
   const question = await panel.locator('.question h3').innerText()
   const [n, m] = question.match(/\d+/g).map(Number)
@@ -202,7 +218,6 @@ test('1251F 复盘选定专题，刷新后保留首答与独立复测的区别',
   }
   await page.setViewportSize({ width: 390, height: 844 })
   await page.reload()
-  await optional.click()
   await panel.getByText(/今天已完成 1 张/).waitFor()
   await panel.getByText(/换题核对 0\/2/).waitFor()
   assert.equal(await panel.locator('.question').count(), 0)
@@ -259,6 +274,82 @@ async function profileFixture(t, demo = false) {
   return { page, api, button, tab, board, selected }
 }
 
+test('概念快诊与今日回想互通，诊断选项在手机、桌面和深色模式下对齐', async (t) => {
+  const { page, api, button, tab } = await profileFixture(t)
+  await page.goto('/#memory')
+  const recall = page.getByRole('region', { name: '今日回想' })
+  await recall.getByRole('button', { name: '去做理解诊断' }).click()
+  const questions = page.locator('.diagnostic-question')
+  await questions.nth(5).waitFor()
+  assert.match(page.url(), /#learning$/)
+  assert.equal(await tab('概念快诊').getAttribute('aria-selected'), 'true')
+  const choose = (i, j) => questions.nth(i).locator('label').nth(j).click()
+  await choose(0, 1)
+  await button('算法进阶').click()
+  await choose(1, 0)
+  await button('编程与基础算法').click()
+  assert.ok(await questions.first().getByRole('radio', { name: '6', exact: true }).isChecked())
+  await button('算法进阶').click()
+  assert.ok(await questions.nth(1).getByRole('radio', { name: '从大到小' }).isChecked())
+  await button('深色').click()
+  for (const width of [320, 360, 390, 768, 1024, 1060, 1280, 1600]) {
+    await page.setViewportSize({ width, height: 900 })
+    const layout = await page.locator('.learning-layout').evaluate(el => {
+      const labels = [...el.querySelectorAll('.diagnostic-options label')]
+      return {
+        overflow: el.scrollWidth > el.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth + 1,
+        count: labels.length,
+        aligned: labels.every(label => {
+          const box = label.getBoundingClientRect()
+          const radio = label.querySelector('input').getBoundingClientRect()
+          const text = label.querySelector('span').getBoundingClientRect()
+          return box.width >= 100 && box.height >= 40 && radio.width >= 12 && radio.width <= 22 &&
+            text.left > radio.right && text.left - radio.right < 18 && text.right <= box.right + 1 &&
+            Math.abs((radio.top + radio.bottom) - (text.top + text.bottom)) < 3
+        }),
+        stacked: labels[1].getBoundingClientRect().top > labels[0].getBoundingClientRect().top + 2,
+      }
+    })
+    assert.deepEqual(layout, { overflow: false, count: 24, aligned: true, stacked: width <= 660 }, '选择题布局 ' + width)
+  }
+  await button('浅色').click()
+  await questions.nth(0).getByRole('button', { name: '给我一级提示' }).click()
+  await questions.nth(0).locator('.knowledge-hint').waitFor()
+  // This route has six questions. Make only the hinted answer eligible for recall.
+  const complete = async () => {
+    for (const [i, k] of [1, 0, 1, 0, 1, 2].entries()) await choose(i, k)
+    await button('提交诊断并查看解释').click()
+    await page.getByText(/本次理解题答对 6 \/ 6/).waitFor()
+    assert.equal(await questions.locator('.answer-explanation').count(), 6)
+  }
+  await complete()
+  await button('去今日回想').click()
+  await recall.locator('.choices label').first().click()
+  await recall.getByText('有把握', { exact: true }).click()
+  await button('提交回想').click()
+  await button('重做理解诊断').click()
+  await page.locator('#question-a-dijkstra:focus').waitFor()
+  assert.equal(await button('算法进阶').getAttribute('aria-pressed'), 'true')
+  await complete()
+  assert.equal(await button('去今日回想').count(), 0)
+  const memory = await api('/memory')
+  assert.equal(memory.recall.tracks.find(t => t.key === 'diagnosis/a-dijkstra').retired, true)
+  assert.equal(memory.observations.some(o => o.kind === 'error_pattern'), false)
+  await page.reload()
+  await page.locator('.assessment-history').nth(1).waitFor()
+  assert.equal(await tab('概念快诊').getAttribute('aria-selected'), 'true')
+  await tab('实战复盘').click()
+  await page.getByText('从你写过的代码开始').waitFor()
+  assert.match(page.url(), /#ability$/)
+  await tab('概念快诊').click()
+  await page.getByLabel('选择反例挑战').selectOption('average')
+  await page.getByLabel('你认为应该怎样修复').selectOption('2')
+  await page.getByLabel('解释为什么这组输入能暴露问题').fill('1 与 2 的平均数是 1.5，整除后小数部分丢失。')
+  await button('验证反例并保存').click()
+  await page.getByText('反例已验证', { exact: true }).waitFor()
+  assert.equal((await api('/state')).workspace.challenges.length, 1)
+})
+
 test('实战画像能从空账号直接练习、归档原话、订正卡点并带题询问，不靠概念答题', async (t) => {
   const { page, api, button, tab, board, selected } = await profileFixture(t)
   let sent = 0
@@ -266,7 +357,7 @@ test('实战画像能从空账号直接练习、归档原话、订正卡点并�
   await page.goto('/#ability')
   await page.getByText('从你写过的代码开始').waitFor()
   assert.equal(await tab('实战复盘').getAttribute('aria-selected'), 'true')
-  assert.equal(await tab('概念快诊').count(), 0)
+  assert.equal(await tab('概念快诊').getAttribute('aria-selected'), 'false')
   assert.equal(await page.getByRole('radio').count(), 0)
   await button('去题库练习').click()
   await page.getByLabel('最低难度').waitFor()
@@ -690,6 +781,11 @@ test('自动错因 · DeepSeek 直接分析改动，不需复核，确认前没�
   await button('保存复盘并结束本次陪练').click()
   await page.getByText('复盘已归档',{exact:true}).waitFor()
   assert.equal((await api('/state')).workspace.feedback[0].outcome,'independent')
+  const after = (await api('/memory')).observations.filter(o => o.kind === 'error_pattern')
+  assert.deepEqual(after.map(o => o.id), [item.id], '归档保留已确认的分析，不重复生成错因')
+  assert.equal(after[0].problemCount, 1)
+  await page.goto('/#memory')
+  await page.getByRole('region', {name:'近 30 天易错点变化'}).getByRole('button', {name:/边界.*1 题/}).waitFor()
 })
 
 test('自动错因 · 顶部保存模型后立即生效，伪造引用明确回退，更新配置后自动恢复', async (t) => {

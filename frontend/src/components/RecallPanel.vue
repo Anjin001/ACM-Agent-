@@ -17,7 +17,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   updated: [deck: RecallDeck]
   refresh: []
-  learn: []
+  learn: [questionId?: string]
+  practice: []
   ask: [topic: string, cause: string]
   locate: [problemId: string]
   retest: [id: string]
@@ -165,6 +166,7 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
         <span v-if="card && !result" class="minor">约 30 秒</span>
       </div>
       <div v-if="deck.tracks.length" class="tools">
+        <button type="button" @click="emit('learn')">概念快诊 <ArrowRight :size="14" /></button>
         <button v-if="deck.recent.length" type="button" :aria-expanded="section === 'recent'" @click="toggle('recent')">
           <History :size="14" />首答记录 <ChevronDown :size="13" />
         </button>
@@ -257,15 +259,17 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
       <div v-else class="rest">
         <template v-if="!deck.tracks.length">
           <strong>从上次卡住的地方开始</strong>
-          <p>在实战复盘里记下具体卡点。以后可以回看错题、保存反例或换题验证。</p>
-          <button type="button" class="button outline" @click="emit('learn')">去实战复盘 <ArrowRight :size="14" /></button>
+          <p>做一组理解题，或在实战复盘中确认错因。教练每天最多安排 {{ deck.limit }} 张回想卡。</p>
+          <div class="actions">
+            <button type="button" class="button outline" @click="emit('learn')">去做理解诊断 <ArrowRight :size="14" /></button>
+            <button type="button" class="text-button" @click="emit('practice')">去实战复盘</button>
+          </div>
         </template>
         <template v-else>
           <strong>{{ deck.done ? '今天已完成 ' + deck.done + ' 张' : '今天没有到期的回想' }}</strong>
           <p v-if="deck.due && deck.done >= deck.limit">今天最多 3 张，还有 {{ deck.due }} 项将留到下次。</p>
           <p v-else-if="nextDate">下一次在 {{ nextDate.slice(5) }}。答错或不确定，次日再试。连续有把握地答对，间隔延长到 3、7、14 天。</p>
           <p v-else>出现新的复盘错因，或理解诊断需要提示时，教练会在这里出题。</p>
-          <button v-if="focus?.diagnostic && !focus.retired" type="button" class="text-button" @click="emit('learn')">去实战复盘 <ArrowRight :size="14" /></button>
         </template>
       </div>
 
@@ -285,6 +289,8 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
             换题核对 {{ focus.validations }}/2
           </li>
         </ol>
+        <button v-if="focus.diagnostic && !focus.retired && (result || !card)" type="button" class="under consult"
+          @click="emit('learn', focus.key.replace(/^diagnosis\//, ''))">重做理解诊断 <ArrowRight :size="14" /></button>
         <button v-if="focus.lastState || focus.diagnostic" type="button" class="under consult"
           @click="emit('ask', focus.topic, focus.cause)">问教练，换题还会再犯吗？ <ArrowRight :size="13" /></button>
         <template v-if="!focus.diagnostic && (result || !card)">
@@ -342,7 +348,6 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
   --recall-tint: color-mix(in srgb, var(--recall-color) 7%, var(--surface-subtle));
   --recall-line: color-mix(in srgb, var(--recall-color) 28%, var(--border));
   scroll-margin-top: 70px;
-  margin-bottom: 16px;
   min-width: 0;
   padding: 18px 22px;
   color: var(--ink);
@@ -355,6 +360,7 @@ pre, .blind textarea { display:block; width:100%; min-width:0; padding:10px 12px
 .manual-case pre { margin:4px 0 0; max-height:210px; overflow:auto; }
 .blind { display:flex; flex-direction:column; font-weight:600; }
 .blind textarea { border:1px solid var(--border-strong); resize:vertical; margin-top:4px; flex:1; font-weight:400; }
+:root[data-theme='dark'] .recall-panel { --recall-color: #6cdbc7; }
 .recall-panel:focus, h3:focus { outline: none; }
 .recall-head, .title, .tools, .line, .predict, .actions, .progress, .manage-row, .metrics, footer {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
@@ -380,7 +386,8 @@ pre, .blind textarea { display:block; width:100%; min-width:0; padding:10px 12px
 .question, .response, .rest, .custom { display: grid; align-content: center; gap: 12px; min-width: 0; }
 .rest { justify-items: start; gap: 6px; color: var(--ink-soft); }
 .rest strong { font-size: 16px; color: var(--ink); }
-.rest .button { margin-top: 6px; }
+.rest .actions { margin-top: 6px; }
+.rest .button { color: var(--ink); background: var(--surface-subtle); }
 .question h3 { line-height: 1.65; font-size: 16px; font-weight: 620; }
 .response { gap: 8px; }
 .response .line strong { font-size: 16px; }
@@ -395,9 +402,12 @@ fieldset label {
   font-size: 14px; font-weight: 600; border: 1px solid var(--border-strong); cursor: pointer;
 }
 fieldset label input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-fieldset label:focus-within { outline: 2px solid var(--recall-color); outline-offset: 2px; }
+fieldset label:has(input:focus-visible) { outline: 2px solid var(--recall-color); outline-offset: 2px; }
 fieldset label span { font-size: 12px; color: var(--muted); }
-fieldset label:hover, fieldset label.chosen { background: var(--recall-tint); color: var(--recall-color); border-color: var(--recall-color); }
+@media (hover: hover) {
+  fieldset label:hover { border-color: var(--recall-color); }
+}
+fieldset label.chosen { background: var(--recall-tint); color: var(--recall-color); border-color: var(--recall-color); }
 fieldset label.chosen span { color: inherit; }
 .confidence { display: flex; align-items: center; gap: 6px; }
 .confidence legend { float: left; margin-right: 6px; color: var(--muted); font-size: 13px; }
@@ -412,7 +422,7 @@ aside li:not(:last-child)::after { content: ''; position: absolute; top: 17px; b
 aside li.marked::before { background: var(--recall-color); }
 aside li button, .under { color: var(--recall-color); text-align: left; }
 aside button:hover, .under:hover { text-decoration: underline; }
-.consult { margin-top: 9px; }
+.consult { margin: 9px 12px 0 0; }
 .cue { margin: 10px 0 5px; border-top: 1px solid var(--recall-line); padding-top: 9px; font-size: 13.5px; }
 .fold, .custom { margin-top: 12px; padding: 12px 16px; background: var(--surface-subtle); border-radius: 12px; }
 .fold { max-height: 320px; overflow: auto; }
