@@ -304,7 +304,7 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
 
     <div v-if="caseTrack" ref="exampleHost">
       <RecallExampleForm :key="caseTrack.key" :memory-id="caseTrack.key" :feedback-id="caseTrack.feedbackId"
-        :code="caseTrack.code" :example="caseTrack.example" :busy="locked"
+        :code="caseTrack.code" :example="caseTrack.example" :retired="caseTrack.retired" :busy="locked"
         @updated="caseSaved" @close="caseKey = ''" />
     </div>
     <form v-if="editing" class="custom" @submit.prevent="configure(editing!.key, { cue: cue.trim() })">

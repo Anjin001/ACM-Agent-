@@ -131,6 +131,8 @@ public class MemoryStore {
     private static String checkFor(String topic, String cause, String detail) {
         if ("实现".equals(cause) && detail != null && detail.matches("(?s).*(溢出|long long|爆 int|整数范围).*"))
             return "先算最坏中间值，再检查乘法之前是否已转为足够宽的类型。";
+        if (detail != null && (detail.contains("数组越界") || detail.contains("下标越界")))
+            return "列出合法下标区间，分别试空输入、首项和最后一项。";
         if ("算法".equals(cause) || "边界".equals(cause) || "审题".equals(cause)) {
             String specific = switch (topic) {
                 case "二分", "二分答案" -> "列出左右端的含义，用重复值、全不满足、全满足各推一次。";
@@ -140,6 +142,8 @@ public class MemoryStore {
                 case "背包DP" -> "只留一件物品，把容量设为两倍，检查转移有没有重复取。";
                 case "并查集" -> "合并已经连通的两点，检查连通块数是否保持不变。";
                 case "最短路", "Dijkstra" -> "先查边权和不可达点，再考虑节点什么时候能定型。";
+                case "组合计数" -> "先写出每一类的可选数量和重数，再核对选满、选不够和恰好卡在端点的情况。";
+                case "多项式与FFT", "NTT" -> "先算卷积结果的项数，核对恰为 2 的幂和多一项时的补零长度。";
                 case "构造" -> "写出构造后一定成立的条件，再找一个最小的失败输入。";
                 default -> "";
             };

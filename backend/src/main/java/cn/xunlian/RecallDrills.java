@@ -58,6 +58,22 @@ final class RecallDrills {
                     + " 中，按下标选出子序列 wow 有多少种方法？", a * b * 2,
                     "固定中间的 o，左边 w 的个数与右边 w 的个数相乘，再对所有 o 求和。");
         }
+        // A generic "边界" label on a combinatorics or transform problem is not
+        // evidence of an array indexing error. Specific implementation notes still win.
+        if (evidence.contains("数组越界") || evidence.contains("下标越界") || origin.equals("f-empty"))
+            return indexing(rng, x);
+        if (topic.equals("组合计数")) return counting(rng, x, variant, advanced);
+        if (topic.equals("多项式与FFT") || topic.equals("NTT")) {
+            int base = 1 << (advanced ? x + 4 : x);
+            int left = base / 2 + 1, right = base / 2 + variant - 1;
+            int terms = left + right - 1;
+            int length = Integer.highestOneBit(terms - 1) << 1;
+            return choice(rng, "卷积 · 补零长度", "两个系数数组长度分别为 " + left + " 和 " + right
+                    + "。要算完整线性卷积，变换长度只能取 2 的幂。为避免循环回绕，最小长度是？",
+                    "" + length, "最高下标为 (" + left + " − 1) + (" + right + " − 1)，共 " + terms
+                    + " 项。取不小于项数的最小 2 的幂，刚好相等时不用再翻倍。",
+                    "" + length / 2, "" + length * 2, "" + length * 4);
+        }
         if (topic.equals("二分") || topic.equals("二分答案")) {
             int[] a = {x - 2, x, x, x, x + 1, x + 4};
             int target = switch (variant) {
@@ -142,18 +158,12 @@ final class RecallDrills {
             return number(rng, "模拟 · 右端点", "在 Python 里，sum(range(" + x + ", " + (x + 4) + ")) 等于多少？",
                     4*x+6, "range 包含起点，不包含终点。累加的是从 " + x + " 到 " + (x+3) + " 的四个数。");
         }
-        if (cause.equals("实现") || cause.equals("边界") || origin.equals("f-empty")) {
-            int count = x + 2;
-            return choice(rng, "下标 · 空输入", "数组长度可能是 0 到 " + count + "，下标从 0 开始。实际长度为 n 时，哪一项恰好判断 a["
-                    + x + "] 可以访问？", "n > " + x, "长度为 n 时合法下标在 [0, n) 内。下标和长度相等时依然越界。",
-                    "n ≥ " + x, "n > " + (x+1), "n > 0");
-        }
         if (topic.equals("贪心") || topic.equals("排序")) {
             return number(rng, "区间贪心 · 相接", "半开区间 [0," + x + ")、[1," + (x+2) + ")、[" + x + ","
                     + (x+1) + ")、[" + (x+1) + "," + (x+3) + ") 中，最多能选几个互不相交的区间？",
                     3, "按结束时间升序选。半开区间允许下一段从上一段的右端点开始，第 1、3、4 段可以相接。");
         }
-        if (topic.equals("数学") || topic.equals("组合计数") || topic.equals("数论")) {
+        if (topic.equals("数学") || topic.equals("数论")) {
             int mod = x + 1 + variant;
             return number(rng, "取模 · 负数", "令 M = " + mod + "。与 −" + x + " 同余且在 [0, M) 中的整数是多少？",
                     mod - x, "对负数先取余，再加 M 后重新取余，就能得到非负代表元。");
@@ -176,10 +186,61 @@ final class RecallDrills {
             return number(rng, "模运算 · 周期", "2 的 " + exp + " 次方除以 7 的余数是多少？",
                     1 << (exp % 3), "2³ ≡ 1 (mod 7)，把指数按 3 取余，再求对应幂。");
         }
+        if (cause.equals("实现") || cause.equals("边界")) return indexing(rng, x);
         // A generic reading check is deliberately labelled, never passed off as a test of this algorithm.
         return number(rng, "通用自检 · 读题", "输入首行是组数 T = " + x + "。每组先读一个 n = " + (variant + 2)
                 + "，再读 n 个数。包括首行，整个输入共有几个整数？", 1 + x * (variant + 3),
                 "把整份输入和单组输入分开。组数只读一次，每组还需读长度，所以共 1 + T × (1 + n) 个整数。");
+    }
+
+    private static Drill indexing(Random rng, int x) {
+        return choice(rng, "下标 · 空输入", "数组长度可能是 0 到 " + (x + 2) + "，下标从 0 开始。实际长度为 n 时，哪一项恰好判断 a["
+                + x + "] 可以访问？", "n > " + x, "长度为 n 时合法下标在 [0, n) 内。下标和长度相等时依然越界。",
+                "n ≥ " + x, "n > " + (x + 1), "n > 0");
+    }
+
+    private static Drill counting(Random rng, int x, int variant, boolean advanced) {
+        int a = 2 + x % 3, b = 2 + variant % 3;
+        int k = switch (variant) {
+            case 0 -> a + 1;
+            case 1 -> a;
+            case 2 -> a + b;
+            case 3 -> a + b + 1;
+            case 4 -> b;
+            default -> a + b - 1;
+        };
+        int lo = Math.max(0, k - a), hi = Math.min(b, k);
+        String bounds = "设取 j 个乙类位置，需同时满足 0 ≤ j ≤ " + b + " 和 0 ≤ " + k + " − j ≤ " + a
+                + "。合法范围是 [" + lo + ", " + hi + "]。";
+        if (!advanced) {
+            return number(rng, "组合计数 · 枚举边界", "甲类有 " + a + " 个位置，乙类有 " + b
+                    + " 个位置。每个位置最多选一次，恰选 " + k + " 个。所选乙类位置的数量有几种可能？",
+                    Math.max(0, hi - lo + 1), bounds + (lo > hi ? "区间为空，没有合法取法。" : "两端都能取，别漏掉加一。"));
+        }
+        int answer = 0;
+        var terms = new StringJoiner(" + ");
+        for (int j = lo; j <= hi; j++) {
+            int term = choose(b, j) * choose(a, k - j) * (1 << j);
+            terms.add(String.valueOf(term));
+            answer += term;
+        }
+        String why = bounds + (lo > hi ? "左端大于右端，取法为 0。"
+                : "每项为 C(" + b + ", j) × C(" + a + ", " + k + " − j) × 2^j。合计 " + terms + " = " + answer + "。");
+        Set<Integer> distractors = new LinkedHashSet<>();
+        for (int value : List.of(choose(a + b, k), 1 << b, answer / 2, answer + 1, answer + 2, answer + 3)) {
+            if (value != answer) distractors.add(value);
+            if (distractors.size() == 3) break;
+        }
+        return choice(rng, "组合计数 · 边界与重数", "有 " + a + " 个甲类位置和 " + b
+                + " 个乙类位置，各位置互异、至多选一次。恰选 " + k + " 个位置，每个选中的乙类位置还要涂红或白。共有几种方案？",
+                String.valueOf(answer), why, distractors.stream().map(String::valueOf).toArray(String[]::new));
+    }
+
+    private static int choose(int n, int k) {
+        if (k < 0 || k > n) return 0;
+        int count = 1;
+        for (int i = 1; i <= k; i++) count = count * (n - i + 1) / i;
+        return count;
     }
 
     private static String diff(int end, int before) { return "s[" + end + "] − s[" + before + "]"; }

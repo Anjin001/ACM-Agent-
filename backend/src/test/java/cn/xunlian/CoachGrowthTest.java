@@ -455,6 +455,131 @@ class CoachGrowthTest {
         request(u.session,post(submit),body,409);
     }
 
+
+    @Test
+    void retiredClaimWithoutAnyRecallStillExposesADeletablePrivateExample() throws Exception {
+        Student u = student();
+        evidence(u, "CF-706-B", 12, "stuck", "二分边界", null);
+        Observation o = claim(u, "边界");
+        String path = "/api/memory/recall/examples";
+        var saved = request(u.session, post(path), Map.of("key",o.id,"feedbackId",o.sourceId,
+                "question","求不超过预算的价格个数","input","2\n2 2\n1\n2",
+                "expected","2","reason","不要漏掉相等的价格","confirmed",true), 200);
+        String id = saved.at("/tracks/0/example/id").asText();
+        assertThat(id).isNotBlank();
+        var one = evidence(u, "CF-474-B", 8, "independent", "", o.id);
+        var two = evidence(u, "LG-P2249", 3, "independent", "", o.id);
+        assertThat(coach.recordValidation(u.id, one, store.problem(one.problemId))).isTrue();
+        assertThat(coach.recordValidation(u.id, two, store.problem(two.problemId))).isTrue();
+        assertThat(claim(u, "边界").status).isEqualTo("stable");
+        var retired = deck(u);
+        assertThat(retired.path("cards")).isEmpty();
+        assertThat(retired.path("recent")).isEmpty();
+        assertThat(retired.at("/tracks/0/example/id").asText()).isEqualTo(id);
+        assertThat(retired.at("/tracks/0/retired").asBoolean()).isTrue();
+        assertThat(retired.toString()).doesNotContain("不要漏掉相等的价格");
+        request(u.session, delete(path + "/" + id), null, 200);
+        assertThat(deck(u).path("tracks")).isEmpty();
+        assertThat(claim(u, "边界").validations).isEqualTo(2);
+    }
+
+    @Test
+    void changedSourceOrPauseRejectsStaleTokensAndResumingKeepsTheQuota() throws Exception {
+        Student u = student();
+        evidence(u, "CF-706-B", 3, "stuck", "二分边界", null);
+        var first = deck(u).at("/cards/0");
+        String key = first.path("key").asText();
+        String settings = "/api/memory/recall/settings";
+        String answer = "/api/memory/recall/answer";
+        var attempt = Map.of("token", first.path("token").asText(), "selected", 0, "confident", false);
+        request(u.session, patch(settings), Map.of("key", key, "paused", true), 200);
+        request(u.session, post(answer), attempt, 409);
+        request(u.session, patch(settings), Map.of("key", key, "paused", false), 200);
+        evidence(u, "CF-474-B", 1, "stuck", "二分边界", key);
+        request(u.session, post(answer), attempt, 409);
+        assertThat(deck(u).path("done").asInt()).isZero();
+        var next = deck(u).at("/cards/0");
+        assertThat(next.path("token")).isNotEqualTo(first.path("token"));
+        request(u.session, post(answer), Map.of("token", next.path("token").asText(), "selected", 0, "confident", false), 200);
+        var muted = request(u.session, patch(settings), Map.of("key", key, "paused", true), 200);
+        assertThat(muted.path("done").asInt()).isOne();
+        assertThat(muted.at("/stats/count").asInt()).isZero();
+        var again = request(u.session, patch(settings), Map.of("key", key, "paused", false), 200);
+        assertThat(again.path("cards")).isEmpty();
+        assertThat(again.at("/stats/count").asInt()).isOne();
+    }
+
+    @Test
+    void rollingMonthAndLateRecallRespectLocalCalendarAndDoNotCountOldAttempts() throws Exception {
+        Student u = student();
+        evidence(u, "CF-706-B", 50, "stuck", "二分边界", null);
+        Observation o = claim(u, "边界");
+        priorRecall(u, o, 30, false, true);
+        priorRecall(u, o, 29, true, false);
+        priorRecall(u, o, 14, true, true);
+        priorRecall(u, o, 11, true, true);
+        priorRecall(u, o, 4, true, true);
+        var deck = deck(u);
+        assertThat(deck.at("/stats/count").asInt()).isEqualTo(4);
+        assertThat(deck.at("/stats/correct").asInt()).isEqualTo(4);
+        assertThat(deck.at("/stats/confidentWrong").asInt()).isZero();
+        assertThat(deck.at("/stats/unsureRight").asInt()).isOne();
+        assertThat(deck.at("/tracks/0/streak").asInt()).isEqualTo(3);
+        assertThat(deck.at("/tracks/0/dueOn").asText()).isEqualTo(LocalDate.now(Nlp.ZONE).plusDays(10).toString());
+        assertThat(deck.path("cards")).isEmpty();
+        assertThat(claim(u, "边界").validations).isZero();
+    }
+
+    @Test
+    void privateCounterexampleRejectsBlankUnicodeAndSharesTheSameWhitespaceRulesAsTheComparison() throws Exception {
+        Student u = student();
+        evidence(u, "CF-706-B", 3, "stuck", "二分边界", null);
+        var o = claim(u, "边界");
+        assertThat(RecallExamples.matches("\u00a02\u30004\u00a0", "2\n4")).isTrue();
+        assertThat(RecallExamples.matches("\ufeff2 \t 4\r\n", "2 4")).isTrue();
+        assertThat(RecallExamples.matches("02\n4", "2 4")).isFalse();
+        assertThat(RecallExamples.matches("2\n4 0", "2 4")).isFalse();
+        for (String invalid : List.of("\u00a0", "\ufeff", "\t\n ", "\u3000\u00a0", "\u0000")) {
+            request(u.session, post("/api/memory/recall/examples"), Map.of("key",o.id,"feedbackId",o.sourceId,
+                    "question","个数","input","数据","expected", invalid, "reason","相等","confirmed",true), 400);
+        }
+        assertThat(deck(u).path("cards")).hasSize(1);
+    }
+
+
+    @Test
+    void practice1251FSeparatesCountingFromFftAndRejectsUnrelatedTags() throws Exception {
+        for (String chosen : List.of("", "多项式与FFT")) {
+            Student u = student();
+            settings(u, 1900, 120, "");
+            var task = add(u, "CF-1251-F");
+            request(u.session, post("/api/practice"), Map.of("taskId",task.id), 200);
+            String path = "/api/practice/" + task.id + "/finish";
+            var body = new HashMap<String,Object>(Map.of("result","not_passed","externalHelp","none","minutes",22,
+                    "confirmedCause","边界条件 / 特判遗漏","confirmedTopic","计算几何"));
+            request(u.session, post(path), body, 400);
+            assertThat(deck(u).get("tracks")).isEmpty();
+            body.put("confirmedTopic",chosen);
+            var saved = request(u.session, post(path), body, 200);
+            assertThat(saved.at("/savedReview/confirmedTopic").asText()).isEqualTo(chosen);
+            assertThat(saved.at("/savedReview/minutes").asInt()).isEqualTo(22);
+            var question = chosen.isEmpty() ? "我的组合记住了吗" : "我的 FFT 记住了吗";
+            var reply = request(u.session, post("/api/code/workspace/chat"), Map.of("question",question), 200);
+            assertThat(reply.toString()).contains("1251F", "还没有回想首答", "当前独立复测 0/2");
+            assertThat(deck(u).path("tracks")).hasSize(1);
+            var t = deck(u).at("/tracks/0");
+            assertThat(t.path("topic").asText()).isEqualTo(chosen.isEmpty() ? "组合计数" : chosen);
+            assertThat(t.path("suggested").asText()).contains(chosen.isEmpty() ? "重数" : "补零");
+            assertThat(deck(u).at("/cards/0/skill").asText()).isEqualTo(
+                    chosen.isEmpty() ? "组合计数 · 边界与重数" : "卷积 · 补零长度");
+            assertThat(request(u.session, post(path), body, 200).at("/practice/feedbackId"))
+                    .isEqualTo(saved.at("/practice/feedbackId"));
+            body.put("confirmedTopic",chosen.isEmpty() ? "多项式与FFT" : "组合计数");
+            request(u.session, post(path), body, 409);
+            assertThat(store.problem("CF-1251-F").tags).containsExactly("组合计数", "多项式与FFT");
+        }
+    }
+
     private void priorRecall(Student user, Observation o, int daysAgo, boolean correct, boolean confident) {
         LocalDate date = LocalDate.now(Nlp.ZONE).minusDays(daysAgo);
         var result = new RecallCoach.Result(o.id, o.sourceId, UUID.randomUUID().toString(),

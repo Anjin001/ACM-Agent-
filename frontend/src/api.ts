@@ -15,6 +15,14 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new ApiError(data.message || '请求未完成，请稍后重试', response.status)
+  if (!response.ok) {
+    const hint = response.status === 401 ? '登录已失效，请重新登录'
+      : response.status === 404 ? '未找到请求的资源，请刷新页面并确认前后端版本一致'
+        : response.status >= 500 ? '服务暂不可用，请稍后重试'
+          : '请求未完成，请检查输入后重试'
+    const message = typeof data?.message === 'string' && data.message.trim()
+      ? data.message : hint + '（HTTP ' + response.status + '）'
+    throw new ApiError(message, response.status)
+  }
   return data as T
 }

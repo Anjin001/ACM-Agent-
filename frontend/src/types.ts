@@ -53,6 +53,7 @@ export interface Plan {
 }
 export interface Feedback {
   confirmedCause?: string | null
+  confirmedTopic?: string | null
   checkedTarget?: boolean
   firstHelpAt?: number
   reviewClaimId?: string | null

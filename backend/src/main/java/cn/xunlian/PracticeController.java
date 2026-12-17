@@ -49,7 +49,7 @@ public class PracticeController {
     public record Start(String taskId) {}
     public record Hint(String text, long at) {}
     public record HintRequest(String kind, int shown) {}
-    public record Finish(String result, String externalHelp, Integer minutes, String note, String mistakeNote, String confirmedCause, boolean checkedTarget) {}
+    public record Finish(String result, String externalHelp, Integer minutes, String note, String mistakeNote, String confirmedCause, boolean checkedTarget, String confirmedTopic) {}
     public record Snippet(String code) {}
     public record AnalysisRequest(String code, String obstacle, String kind, boolean useModel, String parentReportId) {}
     public record AnalysisFinding(int line, String observation, String nextCheck) {}
@@ -59,7 +59,7 @@ public class PracticeController {
     public record Analysis(String engine, boolean fallback, String statementSource, String statementUrl, String diagnosis,
                            String nextCheck, List<AnalysisFinding> findings, String reportId, View view,
                            PracticeVerification.Check verification) {}
-    public record SavedReview(String mistakeNote, String nextCheck, String confirmedCause) {}
+    public record SavedReview(String mistakeNote, String nextCheck, String confirmedCause, String confirmedTopic, int minutes) {}
     public record View(Practice practice, Problem problem, List<Submission> submissions, boolean canSync, SavedReview savedReview,
                        RecallCoach.Moment moment) {}
 
@@ -397,7 +397,15 @@ public class PracticeController {
             throw error(HttpStatus.BAD_REQUEST, "请选择训练结果和是否获得帮助");
         String note = limited(body.note(), 1500), mistake = limited(body.mistakeNote(), 400);
         String cause = limited(body.confirmedCause(), 400);
-        String intent = finishIntent(result, help, String.valueOf(body.minutes()), note, mistake, cause) + (body.checkedTarget() ? "-checked" : "");
+        Problem solvedProblem = store.problem(p.problemId);
+        String topic = Objects.toString(body.confirmedTopic(), "").strip();
+        if (!topic.isEmpty() && (cause.isEmpty() || p.reviewClaimId != null || solvedProblem == null
+                || !solvedProblem.tags.contains(topic))) {
+            throw error(HttpStatus.BAD_REQUEST, "请填写已确认错因，并从本题标签中选择专题。复测沿用原检查项。");
+        }
+        // Preserve the retry fingerprint of older clients that did not send a topic.
+        String intent = finishIntent(result, help, String.valueOf(body.minutes()), note, mistake, cause)
+                + (body.checkedTarget() ? "-checked" : "") + (topic.isEmpty() ? "" : "-" + finishIntent(topic));
         if (p.finishedAt != null) {
             if (intent.equals(p.finishIntent)) return view(user, w, p);
             throw error(HttpStatus.CONFLICT, "这次练习已有复盘，刚才填写的修改没有保存");
@@ -432,6 +440,7 @@ public class PracticeController {
         f.note = note;
         f.mistakeNote = mistake;
         f.confirmedCause = cause;
+        f.confirmedTopic = topic;
         f.editorialNotes = "";
         f.createdAt = Instant.now().toString();
         p.feedbackId = f.id;
@@ -441,7 +450,6 @@ public class PracticeController {
                     .forEach(t -> t.status = f.outcome);
         }
         w.feedback.removeIf(old -> id.equals(old.taskId) && p.problemId.equals(old.problemId));
-        Problem solvedProblem = store.problem(p.problemId);
         f.causes = memory.observeFeedback(user, f, solvedProblem);
         w.feedback.add(f);
         w.proposal = null;
@@ -455,7 +463,7 @@ public class PracticeController {
     private View view(long user, Workspace w, Practice p) {
         SavedReview saved = p.feedbackId == null ? null : w.feedback.stream()
                 .filter(f -> p.feedbackId.equals(f.id)).findFirst()
-                .map(f -> new SavedReview(f.mistakeNote, f.note, f.confirmedCause)).orElse(null);
+                .map(f -> new SavedReview(f.mistakeNote, f.note, f.confirmedCause, f.confirmedTopic, f.minutes)).orElse(null);
         Problem problem = store.problem(p.problemId);
         return new View(p, problem, submissions(user, w, p), canSync(w, p), saved, recall.practice(user, problem, p));
     }

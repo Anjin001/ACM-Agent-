@@ -57,6 +57,8 @@ public class CoachMemory {
         String topic = problem == null ? "" : problem.tags.stream()
                 .filter(causeText::contains).max(Comparator.comparingInt(String::length))
                 .orElse(problem.tags.isEmpty() ? "" : problem.tags.get(0));
+        if (problem != null && f.confirmedTopic != null && !f.confirmedTopic.isBlank()
+                && problem.tags.contains(f.confirmedTopic)) topic = f.confirmedTopic;
         // On a scheduled retest the original tag can be the second or third tag of the new problem.
         Observation target = f.reviewClaimId == null || problem == null ? null : memory.list(userId, false).stream()
                 .filter(o -> o.id.equals(f.reviewClaimId) && topics.matches(problem, o.topic)).findFirst().orElse(null);

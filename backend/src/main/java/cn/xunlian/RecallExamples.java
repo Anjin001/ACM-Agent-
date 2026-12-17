@@ -91,15 +91,21 @@ public class RecallExamples {
         }
     }
 
+    // Same token boundaries as the browser comparison, including non-breaking spaces
+    // or the leading byte order mark of pasted text. Keep the actual answer text intact.
+    private static final java.util.regex.Pattern WHITESPACE =
+            java.util.regex.Pattern.compile("(?U)[\\s\\uFEFF]+");
+
     static String field(String value, int limit, String name) {
-        if (value == null || value.isBlank() || value.length() > limit || value.chars().anyMatch(c ->
+        if (value == null || value.isEmpty() || value.length() > limit || WHITESPACE.matcher(value).matches() || value.chars().anyMatch(c ->
                 Character.isISOControl(c) && c != '\n' && c != '\r' && c != '\t'))
             throw bad(name + "不能为空，请控制在 " + limit + " 字以内");
         return value.strip();
     }
 
     static boolean matches(String actual, String expected) {
-        return actual.strip().replaceAll("(?U)\\s+", " ").equals(expected.strip().replaceAll("(?U)\\s+", " "));
+        return WHITESPACE.matcher(actual).replaceAll(" ").strip()
+                .equals(WHITESPACE.matcher(expected).replaceAll(" ").strip());
     }
 
     private static ResponseStatusException bad(String message) {

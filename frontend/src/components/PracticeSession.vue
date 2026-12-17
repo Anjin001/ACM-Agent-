@@ -22,6 +22,7 @@ import {
   Timer,
 } from 'lucide-vue-next'
 import { api, ApiError } from '../api'
+import { practiceCoach, practiceLabels, practiceMinutes, type ObstacleKind } from '../utils/practiceCoach'
 import CounterexampleLab from './CounterexampleLab.vue'
 import StressWorkbench from './StressWorkbench.vue'
 import RecallExampleForm from './RecallExampleForm.vue'
@@ -63,13 +64,13 @@ interface View {
     code: string
     cue: string
     scheduled: boolean
-    result: 'verified' | 'repeated' | 'assisted' | 'unconfirmed' | 'new' | ''
+    result: 'verified' | 'repeated' | 'assisted' | 'unconfirmed' | 'new' | 'stable' | ''
     validations: number
     cause: string
     feedbackId: string
     example: RecallExample | null
   } | null
-  savedReview?: { mistakeNote: string; nextCheck: string; confirmedCause?: string | null } | null
+  savedReview?: { minutes?: number; mistakeNote: string; nextCheck: string; confirmedCause?: string | null; confirmedTopic?: string | null } | null
   practice: {
     startedAt: number
     finishedAt: number | null
@@ -78,6 +79,7 @@ interface View {
     reason: string
     hints: { text: string; at: number }[]
     analysisUsed: boolean
+    reviewAdviceAt?: number | null
     verdict?: string
     source?: string
     assistance?: string
@@ -158,8 +160,8 @@ const statementError = ref('')
 const copiedSampleIdx = ref<number | null>(null)
 
 // Coach & code editor state
-const kind = ref('idea')
-const kinds = [
+const kind = ref<ObstacleKind>('idea')
+const kinds: { key: ObstacleKind; label: string }[] = [
   { key: 'idea', label: '没思路' },
   { key: 'WA', label: '答案错误 (WA)' },
   { key: 'TLE', label: '运行超时 (TLE)' },
@@ -185,14 +187,25 @@ const previousReport = computed(() =>
 const followParent = ref('')
 const followQuestion = ref('')
 const followBusy = ref(false)
+const attachFollowCode = ref(false)
+watch([snippet, followParent], () => { attachFollowCode.value = false })
 const followBox = ref<HTMLTextAreaElement>()
 
 const result = ref('')
 const externalHelp = ref('')
-const minutes = ref<number | ''>('')
+// Keep the running suggestion out of the saved draft until the learner overrides it.
+const manualMinutes = ref<number | '' | null>(null)
+const minutes = computed<number | ''>({
+  get: () => practiceMinutes(activeSeconds.value, manualMinutes.value),
+  set: value => { manualMinutes.value = value },
+})
 const note = ref('')
 const mistakeNote = ref('')
 const confirmedCause = ref('')
+const confirmedTopic = ref('')
+const canChooseTopic = computed(() =>
+  !!confirmedCause.value.trim() && !detail.value?.practice.reviewClaimId && (detail.value?.problem.tags.length ?? 0) > 1,
+)
 const checkedTarget = ref(false)
 const reviewSuggestion = ref<ReviewSuggestion>()
 const suggesting = ref(false)
@@ -271,11 +284,14 @@ function loadDraft() {
     if (keepCode.value && typeof d.snippet === 'string') snippet.value = d.snippet.slice(0, 4000)
     if (['accepted', 'not_passed', 'unknown'].includes(d.result)) result.value = d.result
     if (['none', 'used', 'unknown'].includes(d.externalHelp)) externalHelp.value = d.externalHelp
-    if (Number.isFinite(d.minutes) && d.minutes >= 1 && d.minutes <= 600) minutes.value = d.minutes
+    // Older drafts did not distinguish an estimate from an edit. Preserve the saved value.
+    if (Number.isInteger(d.minutes) && d.minutes >= 1 && d.minutes <= 600) manualMinutes.value = d.minutes
     if (typeof d.note === 'string') note.value = d.note.slice(0, 1500)
     if (typeof d.mistakeNote === 'string') mistakeNote.value = d.mistakeNote.slice(0, 400)
     checkedTarget.value = d.checkedTarget === true
     if (typeof d.confirmedCause === 'string') confirmedCause.value = d.confirmedCause.slice(0, 400)
+    if (typeof d.confirmedTopic === 'string' && detail.value?.problem.tags.includes(d.confirmedTopic))
+      confirmedTopic.value = d.confirmedTopic
     const suggestion = d.reviewSuggestion
     if (
       suggestion &&
@@ -301,10 +317,11 @@ watch(
     reviewOpen,
     result,
     externalHelp,
-    minutes,
+    manualMinutes,
     note,
     mistakeNote,
     confirmedCause,
+    confirmedTopic,
     checkedTarget,
     reviewSuggestion,
     followParent,
@@ -324,10 +341,11 @@ watch(
           reviewOpen: reviewOpen.value,
           result: result.value,
           externalHelp: externalHelp.value,
-          minutes: minutes.value,
+          minutes: manualMinutes.value,
           note: note.value,
           mistakeNote: mistakeNote.value,
           confirmedCause: confirmedCause.value,
+          confirmedTopic: canChooseTopic.value ? confirmedTopic.value : '',
           checkedTarget: checkedTarget.value,
           reviewSuggestion: reviewSuggestion.value,
           followParent: followParent.value,
@@ -343,16 +361,17 @@ watch(
 )
 
 const base = computed(() => '/practice/' + encodeURIComponent(props.taskId))
+const coach = computed(() => practiceCoach<View, AnalysisResponse, ReviewSuggestion>(base.value, api))
 const accepted = computed(() => detail.value?.submissions.some((row) => row.verdict === 'OK'))
-const elapsedMinutes = computed(() => Math.max(0, Math.floor(activeSeconds.value / 60)))
 const formattedTimer = computed(() => {
   const secs = timerMode.value === 'pomodoro' ? pomodoroRemaining.value : activeSeconds.value
   const mm = String(Math.floor(secs / 60)).padStart(2, '0')
   const ss = String(secs % 60).padStart(2, '0')
   return `${mm}:${ss}`
 })
+const summary = computed(() => practiceLabels(detail.value?.practice ?? {}))
 const journalReady = computed(
-  () => !!(accepted.value || result.value) && !!externalHelp.value && +minutes.value >= 1 && +minutes.value <= 600,
+  () => !!(accepted.value || result.value) && !!externalHelp.value && Number.isInteger(minutes.value) && +minutes.value >= 1 && +minutes.value <= 600,
 )
 const ratingMeta = computed(() => cfRank(detail.value?.problem.rating ?? null))
 
@@ -381,14 +400,21 @@ function toggleQuickChip(chip: string) {
   confirmedCause.value = parts.join('；')
 }
 
-async function run(action: () => Promise<void>) {
+const errorNotice = ref<HTMLElement>()
+async function run(label: string, action: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
   error.value = ''
   try {
     await action()
   } catch (e) {
-    error.value = e instanceof Error ? e.message : '操作未能完成，请重试'
+    const reason = e instanceof ApiError
+      ? e.message
+      : e instanceof TypeError ? '请检查本地服务是否已启动，再重新操作。'
+        : e instanceof Error ? e.message : '请稍后重试。'
+    error.value = label + '未完成。' + reason
+    await nextTick()
+    errorNotice.value?.scrollIntoView({ block: 'nearest' })
   } finally {
     busy.value = false
   }
@@ -427,19 +453,20 @@ const checkedMessage = computed(() => {
     case 'repeated': return '和 ' + m.code + ' 出现过相同的错因。换一个能触发它的例子再试。'
     case 'assisted': return '这次有帮助、未独立通过或未确认自检，保留后续复测。'
     case 'new': return '已记下这次确认的错因。可以去做一道回想题。'
+    case 'stable': return '这个错因已完成两次换题核对。可在长期记忆里查看记录和管理旧反例。'
     default: return '本次没有新的独立核对证据，下次继续观察。'
   }
 })
 function revealCheck() {
   const key = detail.value?.moment?.key
   if (!key) return
-  void run(async () => {
+  void run('查看自检句', async () => {
     detail.value = await api<View>(base.value + '/recall', 'POST', { key })
   })
 }
 
 async function refresh() {
-  await run(async () => {
+  await run('读取练习', async () => {
     detail.value = await api<View>(base.value)
     const p = detail.value.practice
     if (p) {
@@ -456,9 +483,6 @@ async function refresh() {
         loadDraft()
       }
       draftReady = true
-    }
-    if (minutes.value === '' && detail.value.practice) {
-      minutes.value = Math.max(1, elapsedMinutes.value || detail.value.practice.plannedMinutes || 25)
     }
   })
 }
@@ -522,21 +546,20 @@ function sendExampleToRunner(example: VerificationExample) {
 }
 
 function hint() {
-  return run(async () => {
-    detail.value = await api<View>(base.value + '/hint', 'POST', {})
+  return run('获取提示', async () => {
+    if (!detail.value || detail.value.practice.hints.length >= 3) return
+    detail.value = await coach.value.hint(kind.value, detail.value.practice.hints.length)
   })
 }
 
 function analyze(mode: 'statement' | 'obstacle') {
-  return run(async () => {
+  return run(mode === 'statement' ? '题面讲解' : '卡点分析', async () => {
     analyzing.value = true
     explaining.value = mode === 'statement'
     try {
-      const payload =
-        mode === 'statement'
-          ? { mode }
-          : { mode, kind: kind.value, obstacle: obstacle.value, snippet: snippet.value, useModel: useModel.value }
-      const reply = await api<AnalysisResponse>(base.value + '/analyze', 'POST', payload)
+      const reply = mode === 'statement'
+        ? await coach.value.explain()
+        : await coach.value.analyze(kind.value, obstacle.value, snippet.value, props.aiConfigured && useModel.value)
       detail.value = reply.view
       if (reply.reportId) {
         selectedReport.value = reply.reportId
@@ -544,9 +567,7 @@ function analyze(mode: 'statement' | 'obstacle') {
       } else {
         transient.value = { result: reply, kind: mode === 'statement' ? 'statement' : kind.value }
       }
-      if (reply.verification?.line) {
-        highlightedLine.value = reply.verification.line
-      }
+      highlightedLine.value = reply.verification?.line ?? null
     } finally {
       analyzing.value = false
       explaining.value = false
@@ -558,20 +579,19 @@ function sendFollowUp() {
   const parentId = followParent.value
   const text = followQuestion.value.trim()
   if (!parentId || !text) return
-  return run(async () => {
+  return run('追问', async () => {
     followBusy.value = true
     try {
-      const reply = await api<AnalysisResponse>(base.value + '/follow-up', 'POST', {
-        parentReportId: parentId,
-        question: text,
-        snippet: snippet.value,
-      })
+      const reply = await coach.value.follow(parentId, text, attachFollowCode.value ? snippet.value : undefined)
       detail.value = reply.view
-      followQuestion.value = ''
-      followParent.value = ''
-      if (reply.reportId) {
-        selectedReport.value = reply.reportId
-        transient.value = undefined
+      if (followParent.value === parentId && followQuestion.value.trim() === text) {
+        followQuestion.value = ''
+        followParent.value = ''
+        if (reply.reportId) {
+          selectedReport.value = reply.reportId
+          transient.value = undefined
+          highlightedLine.value = reply.verification?.line ?? null
+        }
       }
     } finally {
       followBusy.value = false
@@ -579,11 +599,11 @@ function sendFollowUp() {
   })
 }
 
-function draftReview() {
-  return run(async () => {
+function draftReview(withModel: boolean) {
+  return run('生成复盘草稿', async () => {
     suggesting.value = true
     try {
-      reviewSuggestion.value = await api<ReviewSuggestion>(base.value + '/review-draft', 'POST', {})
+      reviewSuggestion.value = await coach.value.draft(props.aiConfigured && withModel)
       reviewOpen.value = true
     } finally {
       suggesting.value = false
@@ -600,8 +620,9 @@ function insertSuggestion() {
 }
 
 function finish() {
-  return run(async () => {
+  return run('保存复盘', async () => {
     const sentDraft = rawDraft()
+    const sentOverride = manualMinutes.value
     const submission = {
       result: accepted.value ? 'accepted' : result.value,
       externalHelp: externalHelp.value,
@@ -609,7 +630,8 @@ function finish() {
       note: note.value,
       mistakeNote: mistakeNote.value,
       confirmedCause: confirmedCause.value,
-          checkedTarget: checkedTarget.value,
+      confirmedTopic: canChooseTopic.value ? confirmedTopic.value : '',
+      checkedTarget: checkedTarget.value,
     }
     try {
       detail.value = await api<View>(base.value + '/finish', 'POST', submission)
@@ -619,7 +641,8 @@ function finish() {
         mistakeNote.value === submission.mistakeNote &&
         checkedTarget.value === submission.checkedTarget &&
         confirmedCause.value === submission.confirmedCause &&
-        minutes.value === submission.minutes &&
+        (!canChooseTopic.value || confirmedTopic.value === submission.confirmedTopic) &&
+        manualMinutes.value === sentOverride &&
         externalHelp.value === submission.externalHelp
       ) {
         clearDraft()
@@ -662,7 +685,7 @@ watch(
 onMounted(() => {
   void refresh()
   timer = setInterval(() => {
-    if (timerPaused.value || detail.value?.practice.finishedAt) return
+    if (timerPaused.value || !detail.value || detail.value.practice.finishedAt) return
     activeSeconds.value += 1
     if (timerMode.value === 'pomodoro' && pomodoroRemaining.value > 0) {
       pomodoroRemaining.value -= 1
@@ -705,9 +728,9 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="error" class="notice error" role="alert">
+    <div v-if="error" ref="errorNotice" class="notice error" role="alert">
       <span>{{ error }}</span>
-      <button class="text-button" @click="refresh">刷新重试</button>
+      <button type="button" class="text-button" :disabled="busy" @click="refresh">重新读取练习</button>
     </div>
 
     <!-- Skeleton Loading State -->
@@ -1153,6 +1176,11 @@ onUnmounted(() => {
                     maxlength="1000"
                     placeholder="例如：边界 n=1 时我的转移方程为什么会越界？"
                   />
+                  <p class="muted small-text">追问会向配置的模型发送问题、题面和相关陪练记录。默认不附代码。</p>
+                  <label v-if="snippet.trim()" class="check-inline">
+                    <input type="checkbox" v-model="attachFollowCode" :disabled="busy" />
+                    这次追问附上编辑器里的代码
+                  </label>
                   <div class="followup-actions">
                     <button class="button primary compact-btn" type="submit" :disabled="busy || !followQuestion.trim()">
                       {{ followBusy ? '回答中…' : '发送追问' }}
@@ -1221,12 +1249,9 @@ onUnmounted(() => {
               </div>
 
               <div class="finished-summary-pills">
-                <span class="badge-chip success">
-                  {{ detail.practice.verdict === 'accepted' ? '已通过' : detail.practice.verdict === 'not_passed' ? '未通过' : '待确认' }}
-                </span>
-                <span class="badge-chip">
-                  {{ detail.practice.assistance === 'used' ? '使用过帮助' : detail.practice.assistance === 'none' ? '独立完成' : '独立性待确认' }}
-                </span>
+                <span class="badge-chip" :class="{ success: summary.passed }">{{ summary.result }}</span>
+                <span class="badge-chip">{{ summary.help }}</span>
+                <span v-if="detail.savedReview?.minutes" class="badge-chip">记录用时 {{ detail.savedReview.minutes }} 分钟</span>
               </div>
 
               <div v-if="!demo && detail.moment && ['new', 'repeated'].includes(detail.moment.result)" ref="caseAnchor">
@@ -1241,7 +1266,7 @@ onUnmounted(() => {
               <p v-else-if="pendingCase" class="notice">这次未关联到可回想的已确认错因，样例尚未保存。可在长期记忆中选择一条相关错因再添加。</p>
               <div v-if="detail.savedReview" class="analysis-card">
                 <div v-if="detail.savedReview.confirmedCause" class="analysis-section">
-                  <h3>已确认错因</h3>
+                  <h3>已确认错因<span v-if="detail.savedReview.confirmedTopic"> · {{ detail.savedReview.confirmedTopic }}</span></h3>
                   <p>{{ detail.savedReview.confirmedCause }}</p>
                 </div>
                 <div v-if="detail.savedReview.mistakeNote" class="analysis-section">
@@ -1265,20 +1290,24 @@ onUnmounted(() => {
                   class="button outline compact-btn"
                   type="button"
                   :disabled="busy || syncStatus === 'running'"
-                  @click="draftReview"
+                  @click="draftReview(aiConfigured)"
                 >
                   <Sparkles :size="13" />{{ suggesting ? '生成中…' : aiConfigured ? 'AI 生成复盘草稿' : '从记录生成草稿' }}
                 </button>
               </div>
 
-              <div v-if="reviewSuggestion" class="analysis-card">
+              <div v-if="aiConfigured" class="review-source-row">
+                <span class="muted small-text">AI 草稿会发送本题的陪练结论和判题摘要。草稿只作参考，错因由你确认。</span>
+                <button type="button" class="text-button" :disabled="busy || syncStatus === 'running'" @click="draftReview(false)">仅用本地记录</button>
+              </div>
+              <div v-if="reviewSuggestion" class="analysis-card" aria-live="polite">
                 <p v-if="reviewSuggestion.engine === 'no_evidence'" class="muted small-text">
                   目前还没有陪练分析或同步提交记录，先分析一次卡点或同步 CF 后再生成草稿。
                 </p>
                 <template v-else>
                   <div class="analysis-meta">
                     <span class="coach-source-pill">
-                      {{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : '本地规则草稿' }}
+                      {{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : reviewSuggestion.engine === 'fallback' ? 'AI 暂不可用，已用本地规则生成' : '本地规则草稿' }}
                     </span>
                     <button
                       class="button primary compact-btn"
@@ -1321,21 +1350,27 @@ onUnmounted(() => {
                     <span>外部帮助情况</span>
                     <select v-model="externalHelp" required>
                       <option disabled value="">请选择</option>
-                      <option value="none">未看题解 / 独立完成</option>
+                      <option value="none">未使用题解或其他外部帮助</option>
                       <option value="used">参考了题解或其他帮助</option>
                       <option value="unknown">无法确认</option>
                     </select>
                   </label>
                 </div>
 
-                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length || detail.moment?.cue" class="muted small-text">
-                  本页已记录使用过站内提示/分析，系统会自动区分独立完成与有帮助通过。
+                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length || detail.moment?.cue || detail.practice.reviewAdviceAt || (!accepted && reviewSuggestion?.nextCheck)" class="muted small-text">
+                  本页有站内求助记录。请按实际情况填写外部帮助，系统会合并判断。
                 </p>
 
                 <label class="field-stack">
                   <span>实际练习用时（分钟）</span>
-                  <input v-model.number="minutes" type="number" min="1" max="600" required />
+                  <input v-model.number="minutes" type="number" min="1" max="600" step="1" required />
                 </label>
+                <div class="review-source-row">
+                  <span class="muted small-text">{{ manualMinutes !== null ? '使用手动填写的用时。'
+                    : activeSeconds > 36000 ? '计时已超过 600 分钟，请核实实际用时。'
+                      : '用时随计时更新，不足一分钟按一分钟计。可以手动调整。' }}</span>
+                  <button v-if="manualMinutes !== null" type="button" class="text-button" :disabled="busy" @click="manualMinutes = null">恢复计时用时</button>
+                </div>
 
                 <div class="field-stack">
                   <span>快捷错因标签（点选写入「已确认错因」，用于能力画像统计）</span>
@@ -1363,6 +1398,15 @@ onUnmounted(() => {
                   />
                 </label>
 
+                <label v-if="canChooseTopic" class="field-stack">
+                  <span>这次错因属于哪个专题（选填）</span>
+                  <select v-model="confirmedTopic">
+                    <option value="">根据错因和题目标签判断</option>
+                    <option v-for="tag in detail.problem.tags" :key="tag" :value="tag">{{ tag }}</option>
+                  </select>
+                  <small class="muted">用于选择回想题和后续复测，不会改动题库标签。</small>
+                </label>
+
                 <div class="review-two-col">
                   <label class="field-stack">
                     <span>待核对问题（选填）</span>
@@ -1387,6 +1431,12 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.review-source-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
 .practice-studio {
   display: grid;
   gap: 16px;

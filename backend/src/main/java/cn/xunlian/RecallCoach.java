@@ -193,12 +193,13 @@ public class RecallCoach {
                         .map(MemoryEvidence::feedbackId).collect(Collectors.toSet());
                 attempts = attempts.stream().filter(r -> valid.contains(r.sourceId())).toList();
             }
-            if (s.retired() && attempts.isEmpty() && !prefs.containsKey(s.key())) continue;
             Preference settings = prefs.getOrDefault(s.key(), new Preference("", false));
             var candidate = saved.get(s.key());
             var ex = candidate;
             if (ex != null && s.evidence().stream().noneMatch(e -> e.feedbackId().equals(candidate.feedbackId())
                     && "example".equals(e.role()))) ex = null;
+            // Retiring a reminder must not strand a saved example that has never been answered.
+            if (s.retired() && attempts.isEmpty() && !prefs.containsKey(s.key()) && ex == null) continue;
             Entry item = entry(user, s, attempts, settings, today, advanced, ex);
             if (!settings.paused()) history.addAll(attempts);
             entries.add(item);
@@ -315,6 +316,7 @@ public class RecallCoach {
             if (prior == null && current == null) continue;
             String result = !finished ? "" : current == null ? "unconfirmed" :
                     "example".equals(current.role()) ? prior == null ? "new" : "repeated" : current.role();
+            if (current != null && "example".equals(current.role()) && "stable".equals(o.status)) result = "stable";
             String cue = prefs.getOrDefault(o.id, new Preference("", false)).cue();
             if (cue.isBlank()) cue = o.reminder;
             var example = finished ? examples.list(user).get(o.id) : null;
@@ -333,6 +335,8 @@ public class RecallCoach {
         // Only use the global figures when the learner asks about all topics. "几何" should not bring in a counting drill.
         String normalized = question.toLowerCase(Locale.ROOT);
         List<String> tags = topics.names().stream().filter(name -> normalized.contains(name.toLowerCase(Locale.ROOT))).toList();
+        if (tags.isEmpty() && (normalized.contains("fft") || question.contains("卷积"))) tags = List.of("多项式与FFT");
+        if (tags.isEmpty() && question.contains("组合")) tags = List.of("组合计数");
         if (tags.isEmpty() && question.contains("几何")) tags = List.of("计算几何");
         if (tags.isEmpty() && normalized.contains("dp")) tags = List.of("动态规划");
         if (tags.isEmpty()) tags = ProfileModeler.AREAS.stream().filter(a -> question.contains(a.name()))
@@ -342,7 +346,7 @@ public class RecallCoach {
                 .filter(tag -> mentioned.stream().noneMatch(other -> !tag.equals(other) && other.contains(tag))).toList();
         List<Track> rows = deck.tracks().stream()
                 .filter(t -> requested.isEmpty() || requested.stream().anyMatch(tag -> topics.includes(tag, t.topic())))
-                .filter(t -> !t.paused() && (!t.lastState().isEmpty() || t.diagnostic() && !t.retired()))
+                .filter(t -> !t.paused() && (!t.lastState().isEmpty() || !t.retired()))
                 .sorted(Comparator.comparingInt((Track t) -> relevance(t, question)).reversed()
                         .thenComparing(Track::lastDay, Comparator.reverseOrder())).toList();
         List<String> facts = rows.stream().limit(4).map(t -> fact(t) +
@@ -391,6 +395,9 @@ public class RecallCoach {
             case "sureRight" -> "有把握且答对";
             default -> "待回想";
         };
+        if (!t.diagnostic() && t.lastDay().isEmpty()) {
+            return t.topic() + " · " + t.code() + " · " + t.cause() + "。还没有回想首答，当前独立复测 " + t.validations() + "/2。";
+        }
         String transfer = switch (t.transfer()) {
             case "verified" -> t.transferCode() + " 独立核对通过";
             case "repeated" -> t.transferCode() + " 同错再现";

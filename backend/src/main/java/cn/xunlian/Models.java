@@ -81,6 +81,7 @@ public final class Models {
         public String mistakeNote;
         /** 单题陪练：仅学员已核实的错因；空串表示未确认，null 表示旧版反馈。 */
         public String confirmedCause;
+        public String confirmedTopic; // Optional disambiguation among this problem’s own tags.
         public String reviewClaimId;
         public boolean checkedTarget;
         public long firstHelpAt;
