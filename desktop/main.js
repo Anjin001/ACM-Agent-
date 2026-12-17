@@ -42,7 +42,7 @@ app.setPath('userData', desktopProfile)
 const ICON_PATH = path.join(__dirname, 'assets', 'icon.png')
 const TRAY_PATH = path.join(__dirname, 'assets', 'tray.png')
 const templateStore = createTemplateStore({
-  filePath: path.join(ROOT_DIR, 'data', 'cpp-templates.json'),
+  filePath: path.join(SMOKE_HIDDEN ? desktopProfile : path.join(ROOT_DIR, 'data'), 'cpp-templates.json'),
 })
 
 const PET_WIDTH = 388
@@ -348,10 +348,10 @@ async function runPetSubmitCheck(options = {}) {
 
   void ideDiagnosis.then(trace => trace?.checked(ctx, latestCode, sampleResult))
 
-  // 2. Static/AI anti-penalty review via backend
+  // 2. Local lint only. AI diagnosis uses the redacted trace above, never this IDE buffer.
   let reviewResult = null
   try {
-    reviewResult = await backendApi('/code/review', 'POST', {
+    reviewResult = await backendApi('/code/precheck', 'POST', {
       taskId: ctx.taskId || null,
       problemId: ctx.problemId || null,
       files: [{ name: ctx.fileName || 'main.cpp', content: latestCode }],

@@ -70,6 +70,7 @@ test('单题陪练从页面按钮到后端的请求与结果', async (t) => {
 
   const code = 'int mid = (left + right) / 2;'
   await page.locator('.code-textarea').fill(code)
+  await page.getByLabel(/主动求助时向 AI 发送/).uncheck()
   const local = await action('分析卡点', 'analysis', { kind: 'WA', obstacle: '', code, useModel: false })
   assert.equal(local.engine, 'rules')
   assert.equal(local.findings[0].line, 1)
@@ -83,8 +84,8 @@ test('单题陪练从页面按钮到后端的请求与结果', async (t) => {
     assert.equal(explanation.engine, 'model')
     await page.getByText('AI 读题讲解', { exact: true }).waitFor()
   }
-  await page.getByLabel(/叠加 AI 语义分析/).check()
-  const analysis = await action('分析卡点', 'analysis', { kind: 'WA', obstacle, code, useModel: true })
+  await page.getByLabel(/主动求助时向 AI 发送/).check()
+  const analysis = await action('发送给 AI 分析卡点', 'analysis', { kind: 'WA', obstacle, code, useModel: true })
   assert.equal(analysis.engine, 'model')
   await button('接着这条追问').click()
   const question = '只剩一个元素时呢？'
@@ -630,52 +631,107 @@ test('自动错因 · 桌面样例 WA 后修改同一行并重跑，证据从对
   assert.doesNotMatch(question,/2 3 3 5|a\+n/)
 })
 
-test('自动错因 · AI 只复核摘要，拒绝伪造原因，只有用户可以写入长期记忆', async (t) => {
+test('自动错因 · DeepSeek 直接分析改动，不需复核，确认前没有长期记忆', async (t) => {
   const contexts=[]
   const provider=createServer(async (req,res) => {
     req.setEncoding('utf8')
     let body=''
     for await (const chunk of req) body+=chunk
-    const context=JSON.parse(JSON.parse(body).messages.at(-1).content)
-    contexts.push(context)
-    const answer=contexts.length===1 ? { rule:'FAKE',reason:'模型编造的事实' }
-      : {rule:'BOUND_UP',reason:'相等一侧的改动是线索，仍需用重复值验证。'}
+    const request=JSON.parse(body)
+    const context=JSON.parse(request.messages.at(-1).content)
+    contexts.push({context,model:request.model})
+    const answer={status:'ok',category:'边界',topic:context.topics[0],basis:[1],
+      summary:'可能漏掉了恰好等于目标的重复元素。',reason:'查找位置从第一个相等的元素改为第一个更大的元素，仍需验证。',
+      check:'下次先手算目标值连续出现两次时应统计几个。'}
     res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}))
   }).listen(0,'127.0.0.1')
   t.after(() => provider.close())
   await once(provider,'listening')
-  const {page,api,button} = await profileFixture(t)
+  const {page,api,button,selected} = await profileFixture(t)
   await api('/settings/ai', {
-    baseUrl:'http://127.0.0.1:'+provider.address().port+'/v1', model:'test-model',apiKey:'local-test-only',
+    baseUrl:'http://127.0.0.1:'+provider.address().port+'/v1', model:'deepseek-chat',apiKey:'local-test-only',
   },'PUT')
   const {practice}=await api('/practice/revisit',{problemId:'CF-706-B'})
   await page.goto('/#practice/'+practice.taskId)
   const box=page.locator('.code-textarea')
   await box.fill('return lower_bound(secret_table, secret_table + n, x);')
   await box.fill('return upper_bound(secret_table, secret_table + n, x);')
-  await page.getByRole('tab',{name:/复盘结束/}).click()
   const card=page.getByRole('region',{name:'教练自动分析'})
-  await button('AI 复核').waitFor()
-  assert.equal(contexts.length,0)
-  await button('AI 复核').click()
-  await card.getByText(/仍显示本机分析/).waitFor()
-  assert.doesNotMatch(await card.innerText(), /模型编造/)
-  await button('AI 复核').click()
-  await card.getByText('AI 已复核').waitFor()
-  assert.equal(contexts.length,2)
-  assert.match(JSON.stringify(contexts),/BOUND_UP/)
-  assert.doesNotMatch(JSON.stringify(contexts),/secret_table|local-test-only|username|suite|path|profile_/)
+  await card.getByText(/DeepSeek 正在分析/).waitFor()
+  assert.equal(await button('确认并记住').count(),0)
+  assert.equal(await button('AI 复核').count(),0)
+  await card.getByText('DeepSeek 自动分析 · 待确认').waitFor()
+  assert.match(await card.innerText(),/可能漏掉了恰好等于目标的重复元素/)
+  assert.match(await card.innerText(),/查找位置/)
+  assert.equal(contexts.length,1)
+  assert.equal(contexts[0].model,'deepseek-chat')
+  assert.match(JSON.stringify(contexts),/lower_bound → upper_bound/)
+  assert.doesNotMatch(JSON.stringify(contexts),/secret_table|local-test-only|username|suite|path|profile_|options|hypothesis/)
   assert.ok(!(await api('/memory')).observations.some(o => o.kind==='error_pattern'))
-  await button('确认并记住').click()
-  await card.getByText('已加入长期记忆').waitFor()
+  await page.goto('/?from=practice#ability')
+  await selected.getByText('DeepSeek 自动分析 · 待确认').waitFor()
+  await selected.getByRole('button',{name:'忽略'}).click()
+  await selected.getByRole('button',{name:'重新查看'}).waitFor()
+  await page.reload()
+  await selected.getByRole('button',{name:'重新查看'}).click()
+  await selected.getByText('DeepSeek 自动分析 · 待确认').waitFor()
+  assert.equal(contexts.length,1)
+  assert.equal((await api('/memory')).observations.filter(o => o.kind==='error_pattern').length,0)
+  await selected.getByRole('button',{name:'确认并记住'}).click()
+  await selected.getByText('已加入长期记忆').waitFor()
   const item=(await api('/memory')).observations.find(o => o.kind==='error_pattern')
-  assert.match(item.detail,/lower_bound/)
-  assert.doesNotMatch(JSON.stringify(item),/相等一侧|secret_table|模型编造/)
+  assert.match(item.detail,/恰好等于目标/)
+  assert.doesNotMatch(JSON.stringify(item),/secret_table|local-test-only|查找位置/)
+  await page.goto('/?from=memory#practice/'+practice.taskId)
+  await page.getByRole('tab',{name:/复盘结束/}).click()
   await page.getByRole('button',{name:'核对归档信息'}).click()
   await page.getByLabel('做题结果（自报）').selectOption('accepted')
   await page.getByLabel('外部帮助情况').selectOption('none')
   await button('保存复盘并结束本次陪练').click()
   await page.getByText('复盘已归档',{exact:true}).waitFor()
-  const state=await api('/state')
-  assert.equal(state.workspace.feedback[0].outcome,'assisted')
+  assert.equal((await api('/state')).workspace.feedback[0].outcome,'independent')
+})
+
+test('自动错因 · 顶部保存模型后立即生效，伪造引用明确回退，更新配置后自动恢复', async (t) => {
+  const calls=[]
+  const provider=createServer(async (req,res)=>{
+    let body=''
+    for await (const piece of req) body+=piece
+    const input=JSON.parse(JSON.parse(body).messages.at(-1).content)
+    calls.push(input)
+    const answer={status:'ok',category:'实现',topic:input.topics[0],basis:[calls.length===1 ? 9876 : 1],
+      summary:calls.length===1?'伪造的分析不能出现。':'中间值可能在累加时超出了范围。',
+      reason:'声明的整数宽度发生了变化，需要核对最大值。',check:'先估算所有输入的最大总和。'}
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}))
+  }).listen(0,'127.0.0.1')
+  t.after(()=>provider.close())
+  await once(provider,'listening')
+  const {page,api,button,selected}=await profileFixture(t)
+  const {practice}=await api('/practice/revisit',{problemId:'CF-706-B'})
+  await api('/diagnosis/CF-706-B/events?task='+practice.taskId,{id:crypto.randomUUID(),source:'editor',result:'edit',
+    patches:[{kind:'WIDEN',before:6,after:6}],total:0,first:0,difference:'',suite:''})
+  await page.goto('/#ability')
+  await selected.getByText('本机分析',{exact:true}).waitFor()
+  await page.locator('button[title="个人与模型设置"]').click()
+  await button('填入 DeepSeek 官方地址和模型').click()
+  assert.equal(await page.getByLabel('Base URL').inputValue(),'https://api.deepseek.com')
+  assert.equal(await page.getByLabel('Model ID').inputValue(),'deepseek-flash')
+  await page.getByLabel('Base URL').fill('http://127.0.0.1:'+provider.address().port+'/v1')
+  await page.getByLabel('Model ID').fill('deepseek-chat')
+  await page.getByLabel('API Key',{exact:true}).fill('loopback-secret-1')
+  await button('保存设置').click()
+  await page.getByText('已启用 AI 自动错因分析',{exact:true}).waitFor()
+  assert.equal(await page.getByLabel('API Key',{exact:true}).inputValue(),'')
+  await selected.getByText(/编号未通过校验/).waitFor()
+  assert.doesNotMatch(await selected.innerText(),/伪造的分析|DeepSeek 自动分析/)
+  assert.equal(calls.length,1)
+  await page.getByLabel('API Key',{exact:true}).fill('loopback-secret-2')
+  await button('保存配置').click()
+  await selected.getByText('DeepSeek 自动分析 · 待确认').waitFor()
+  assert.equal(calls.length,2)
+  assert.match(await selected.innerText(),/中间值可能/)
+  assert.doesNotMatch(JSON.stringify(await api('/state')),/loopback-secret/)
+  await page.reload()
+  await selected.getByText('DeepSeek 自动分析 · 待确认').waitFor()
+  assert.equal(calls.length,2)
 })

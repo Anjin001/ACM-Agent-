@@ -1,5 +1,6 @@
 package cn.xunlian;
 
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,7 +20,8 @@ class PracticeSignals {
     static final int LIMIT = 20;
     static final Set<String> CHANGES = Set.of(
             "BOUND_UP","BOUND_DOWN","BISECT_UP","BISECT_DOWN","INCLUDE","EXCLUDE","WIDEN","PRODUCT",
-            "MIDPOINT","STALE_QUEUE","CLEAR","MODULO","FLUSH","FAST_IO","SORT","INDEX","EPSILON","ALTERED");
+            "MIDPOINT","STALE_QUEUE","CLEAR","MODULO","FLUSH","FAST_IO","SORT","INDEX","EPSILON","ALTERED",
+            "MIN_TO_MAX","MAX_TO_MIN","AND_TO_OR","OR_TO_AND","COMPARE_FLIP");
     private static final Set<String> OUTCOMES = Set.of("edit","wa","pass","tle","re","mle","ce","unchecked","slow");
     private static final Set<String> DIFFS = Set.of("","short","long","less","more","unequal","wrap32","oneLess","oneMore");
 
@@ -31,16 +33,22 @@ class PracticeSignals {
     static final class Log {
         public List<Fact> facts = new ArrayList<>();
         public String dismissed = "";
+        public String dismissedToken = "";
         public Accepted accepted;
         public String reviewed = "";
         public String modelRule = "";
         public String modelReason = "";
+        public DiagnosisModel.Outcome diagnosis;
     }
     record Snap(long revision, Log log) {}
     private final JdbcTemplate db;
     private final CoachStore store;
 
-    PracticeSignals(JdbcTemplate db, CoachStore store) {
+    record Changed(long user,String scope,String problem) {}
+    private final ApplicationEventPublisher events;
+
+    PracticeSignals(JdbcTemplate db, CoachStore store, ApplicationEventPublisher events) {
+        this.events = events;
         this.db = db;
         this.store = store;
     }
@@ -116,6 +124,7 @@ class PracticeSignals {
         facts.add(new Fact(Instant.now().toEpochMilli(),e));
         if (facts.size()>LIMIT) facts.subList(0,facts.size()-LIMIT).clear();
         save(user,key,problem,snap);
+        events.publishEvent(new Changed(user,key,problem));
     }
 
     /** Background job completion also runs when the learner has left the page. Failed references,

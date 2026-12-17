@@ -45,6 +45,15 @@ public class CodeReviewer {
     }
 
     public CodeReview review(long userId, CodeReviewRequest request) {
+        return inspect(userId,request,true);
+    }
+
+    /** Running local samples is not consent to send an IDE buffer to a model or record a review. */
+    CodeReview precheck(long userId, CodeReviewRequest request) {
+        return inspect(userId,request,false);
+    }
+
+    private CodeReview inspect(long userId, CodeReviewRequest request,boolean fullReview) {
         List<SourceFile> files = clean(request.files());
         Problem problem = request.problemId() == null ? null : store.problems().stream()
                 .filter(item -> item.id.equals(request.problemId())).findFirst().orElse(null);
@@ -58,12 +67,14 @@ public class CodeReviewer {
         files.forEach(file -> review.files.add(new ReviewedFile(file.name, countLines(file.content), file.content.length())));
 
         review.findings.addAll(rules(files));
-        review.engine = ai.reviewCode(store.account(userId), review, problem, files) ? "model" : "rules";
+        review.engine = fullReview && ai.reviewCode(store.account(userId), review, problem, files) ? "model" : "rules";
         count(review);
         review.summary = summarize(review);
 
-        persist(userId, review);
-        memory.observeReview(userId, review);
+        if (fullReview) {
+            persist(userId, review);
+            memory.observeReview(userId, review);
+        }
         return review;
     }
 

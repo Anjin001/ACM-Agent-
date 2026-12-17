@@ -4,7 +4,7 @@ import {
   ArrowRight, ArrowUpRight, Check, ChevronRight, Code2, FileCode2,
   FolderOpen, HelpCircle, ListRestart, MessageCircle, PencilLine, RefreshCw, Search, Target, Terminal,
 } from 'lucide-vue-next'
-import { traceUpdate } from '../utils/diagnosis'
+import { modelUpdate, traceUpdate } from '../utils/diagnosis'
 import DiagnosisCard from './DiagnosisCard.vue'
 import { api, ApiError } from '../api'
 import type { CapturedProblem } from '../desktop'
@@ -96,18 +96,28 @@ const inbox = ref<TraceNotice[]>([])
 const pinned = ref<TraceNotice>()
 const showAllNotices = ref(false)
 let inboxRequest = 0
+let inboxPoll: ReturnType<typeof setTimeout> | undefined
 let disposed = false
 async function refreshNotices() {
   if (disposed || props.state.demo) return
+  clearTimeout(inboxPoll)
   const request = ++inboxRequest
   try {
     const data = await api<TraceNotice[]>('/diagnosis/inbox')
-    if (request === inboxRequest && Array.isArray(data)) inbox.value = data
+    if (request === inboxRequest && Array.isArray(data)) {
+      inbox.value = data
+      if (data.some(item => item.analyzing)) inboxPoll = setTimeout(refreshNotices, 2000)
+    }
   } catch { /* single-problem cards and the existing profile still work independently */ }
 }
-onMounted(() => window.addEventListener(traceUpdate, refreshNotices))
+onMounted(() => {
+  window.addEventListener(traceUpdate, refreshNotices)
+  window.addEventListener(modelUpdate, refreshNotices)
+})
 onUnmounted(() => {
   disposed = true
+  clearTimeout(inboxPoll)
+  window.removeEventListener(modelUpdate, refreshNotices)
   inboxRequest++
   window.removeEventListener(traceUpdate, refreshNotices)
 })
@@ -169,7 +179,11 @@ const current = computed(() => choices.value.find(c => c.id === selected.value) 
 const reviewTask = computed(() => pinned.value?.problemId === current.value?.id
   ? pinned.value?.taskId : current.value?.sessions[0]?.key)
 const diagnosisState = ref('')
-const hasDiagnosis = computed(() => ['confirmed', 'pending'].includes(diagnosisState.value))
+const hasDiagnosis = computed(() => ['confirmed', 'pending', 'analyzing'].includes(diagnosisState.value))
+function onDiagnosis(status: string) {
+  if (diagnosisState.value === 'analyzing' && status !== 'analyzing') void refreshNotices()
+  diagnosisState.value = status
+}
 const review = computed(() => current.value?.feedback[0])
 const signal = computed(() => current.value?.sessions[0]?.value.reports?.find(r => r.kind !== 'statement'))
 const pattern = computed(() => current.value?.patterns.find(o => o.status !== 'stable'))
@@ -432,7 +446,7 @@ async function saveNote(remove = false) {
         <DiagnosisCard v-if="!draft && !state.demo && current.problem" :key="current.id"
           :problem-id="current.id" :task-id="reviewTask" :username="state.username"
           :ai-configured="state.aiConfigured" :refresh-key="refreshKey"
-          @status="diagnosisState = $event" @changed="emit('diagnosed')" />
+          @status="onDiagnosis" @changed="emit('diagnosed')" />
         <div v-if="!draft" class="experience">
           <div class="flex-title">
             <h3><PencilLine :size="15" />{{ current.memo ? '我的卡点' : causeText(review) ? '复盘中的错因' : '补充记录（选填）' }}</h3>

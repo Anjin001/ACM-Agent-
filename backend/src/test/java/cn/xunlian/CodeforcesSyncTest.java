@@ -42,6 +42,15 @@ class CodeforcesSyncTest {
             server.setExecutor(serverThreads);
             server.createContext("/api/", exchange -> {
                 String query = Objects.toString(exchange.getRequestURI().getQuery(), "");
+                if (query.contains("not_found") || query.contains("throttled") || query.contains("html_login")) {
+                    int status = query.contains("not_found") ? 400 : query.contains("throttled") ? 429 : 200;
+                    byte[] body = (status == 400 ? "{\"status\":\"FAILED\",\"comment\":\"handles: User secret-marker not found\"}"
+                            : "<html>secret-marker</html>").getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(status,body.length);
+                    exchange.getResponseBody().write(body);
+                    exchange.close();
+                    return;
+                }
                 if (exchange.getRequestURI().getPath().endsWith("user.info")) {
                     byte[] body = fixtureJson.writeValueAsBytes(Map.of("status","OK","result",List.of(Map.of("handle","large_history","rating",2200))));
                     exchange.sendResponseHeaders(200,body.length);
@@ -113,6 +122,24 @@ class CodeforcesSyncTest {
         long revision = getJson(session,"/api/state").path("revision").asLong();
         send(session,"PUT","/api/profile",Map.of("revision",revision,"profile",profile));
         assertThat(getJson(session,"/api/cf/solved").path("total").asInt()).isZero();
+    }
+
+    @Test
+    void syncErrorsIdentifyTheCauseWithoutEchoingRemoteText() throws Exception {
+        for (var caseData: Map.of("not_found","找不到这个账号", "throttled","429", "html_login","有效 JSON").entrySet()) {
+            MockHttpSession session=account(caseData.getKey());
+            send(session,"POST","/api/sync",Map.of("mode","full"));
+            JsonNode job=awaitJob(session);
+            assertThat(job.path("status").asText()).isEqualTo("error");
+            assertThat(job.path("message").asText()).contains(caseData.getValue()).doesNotContain("secret-marker");
+        }
+        var preview = new CodeforcesClient(json,store,null,"http://127.0.0.1:1/api/",0);
+        var live = new CodeforcesClient(json,store,null,"https://codeforces.com/api/",0);
+        try {
+            assertThat(preview.failure(new java.net.ConnectException())).contains("cf.api-base");
+            assertThat(live.failure(new java.net.ConnectException())).contains("官方接口").doesNotContain("Handle");
+            assertThat(live.failure(new java.net.http.HttpTimeoutException("test"))).contains("超时");
+        } finally { preview.shutdown(); live.shutdown(); }
     }
 
     @Test

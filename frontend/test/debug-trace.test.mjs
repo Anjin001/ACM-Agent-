@@ -82,3 +82,17 @@ test('output signatures for overflow and off-by-one require exact integer witnes
   assert.equal(probe('2 3 3','1 2 3'),'more')
   assert.equal(probe('2 3 4','1 2 x'),'more')
 })
+
+test('only semantic deltas, never operands or source text, reach automatic AI diagnosis', () => {
+  for (const [a,b,kind] of [
+    ['dp[i] = min(previous, cost);','dp[i]=max(previous,cost);','MIN_TO_MAX'],
+    ['ans=max(best,cnt);','ans=min(best,cnt);','MAX_TO_MIN'],
+    ['if (secret && valid) return;','if (secret || valid) return;','AND_TO_OR'],
+    ['if (secret || valid) return;','if (secret && valid) return;','OR_TO_AND'],
+    ['while (i >= 0) {','while (i <= 0) {','COMPARE_FLIP'],
+  ]) {
+    const value=editSignal(detectEdits(a,b))
+    assert.deepEqual(value.patches,[{kind,before:1,after:1}])
+    assert.doesNotMatch(JSON.stringify(value),/secret|previous|cost|cnt|valid/)
+  }
+})

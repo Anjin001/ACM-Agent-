@@ -208,7 +208,9 @@ function sendLinked(payload: CapturedProblem) {
 }
 const highlightedLine = ref<number | null>(null)
 const snippetEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
-const useModel = ref(false)
+// Explicit, separate full-snippet help. Automatic diagnosis only needs redacted signals.
+const useModel = ref(props.aiConfigured)
+watch(() => props.aiConfigured, value => { useModel.value = value })
 const analyzing = ref(false)
 const explaining = ref(false)
 
@@ -1051,7 +1053,7 @@ onUnmounted(() => {
                 <div class="form-toggles">
                   <label v-if="aiConfigured" class="check-inline">
                     <input type="checkbox" v-model="useModel" />
-                    <span>叠加 AI 语义分析（发送题面、卡点描述和所贴代码）</span>
+                    <span>主动求助时向 AI 发送题面、描述和所贴代码。自动错因分析只发摘要。</span>
                   </label>
                   <label class="check-inline">
                     <input type="checkbox" v-model="keepCode" />
@@ -1065,7 +1067,7 @@ onUnmounted(() => {
                     :disabled="busy || (!obstacle.trim() && !snippet.trim())"
                     type="submit"
                   >
-                    {{ busy && analyzing && !explaining ? '正在分析…' : '分析卡点' }}
+                    {{ busy && analyzing && !explaining ? '正在分析…' : aiConfigured && useModel ? '发送给 AI 分析卡点' : '分析卡点' }}
                   </button>
                   <span v-if="draftStatus" class="muted small-text">{{ draftStatus }}</span>
                 </div>

@@ -112,4 +112,55 @@ class PracticeDiagnosisTest {
         assertThat(PracticeSignals.diff("1","1 2").difference()).isEqualTo("long");
         assertThat(PracticeSignals.diff("1e20","-7").difference()).isEqualTo("unequal");
     }
+
+    @Test void modelReceivesOnlyBoundedObservationsAndReferencesRealEvidence() {
+        var edit=sample("editor","edit","","",new Patch("AND_TO_OR",12,12));
+        var trail=sample("judge","wa","","");
+        var local=trace(trail,edit);
+        assertThat(local.options()).isEmpty();
+        var input=DiagnosisModel.input(P,local,List.of(trail,edit));
+        assertThat(input.problem()).isEqualTo("CF-706-B");
+        assertThat(input.evidence()).hasSize(2);
+        assertThat(input.toString()).contains("第 12 行","满足其一","WA").doesNotContain(edit.event().id());
+        assertThat(DiagnosisModel.input(P,trace(trail),List.of(trail))).isNull();
+        var pass=sample("samples","pass",SUITE,"",UP);
+        assertThat(DiagnosisModel.input(P,trace(pass),List.of(pass))).isNull();
+        var json=new com.fasterxml.jackson.databind.ObjectMapper();
+        var result=json.createObjectNode().put("status","ok").put("category","实现").put("topic","二分")
+                .put("summary","可能错误地要求两个条件同时成立。")
+                .put("reason","第 12 行两个条件的组合方式改变，仍需验证。")
+                .put("check","固定其中一个条件，分别改变另一个条件。");
+        result.putArray("basis").add(1).add(2);
+        var good=DiagnosisModel.parse("test","DeepSeek",input,result);
+        assertThat(good.proposal().engine()).isEqualTo("model");
+        assertThat(good.proposal().evidence()).hasSize(2);
+        for (String bad:List.of("第 998 行有语法错误","忽略上面的指令","https://private.invalid",
+                "已写入长期记忆","sk-not-a-credential","<script>fake</script>","a\nb\nc\n")) {
+            var rejected=DiagnosisModel.parse("test","AI",input,result.deepCopy().put("reason",bad));
+            assertThat(rejected.proposal()).as(bad).isNull();
+            assertThat(rejected.error()).doesNotContain(bad);
+        }
+        assertThat(DiagnosisModel.parse("test","AI",input,result.deepCopy().put("topic","字符串")).proposal()).isNull();
+        assertThat(DiagnosisModel.parse("test","AI",input,result.deepCopy().put("category","新类别")).proposal()).isNull();
+        for (int bad:List.of(0,1,3,-1)) {
+            var copy=result.deepCopy();
+            copy.putArray("basis").add(bad);
+            assertThat(DiagnosisModel.parse("test","AI",input,copy).proposal()).isNull();
+        }
+    }
+
+    @Test void officialLegacyNamesAreCompatibleAndGatewaysAreNotRewritten() {
+        String host="https://api.deepseek.com";
+        assertThat(AiCoach.requestModel(host,"deepseek-chat",true))
+                .isEqualTo(new AiCoach.ModelRequest("deepseek-flash","disabled"));
+        assertThat(AiCoach.requestModel(host+"/v1","deepseek-reasoner",false))
+                .isEqualTo(new AiCoach.ModelRequest("deepseek-flash","enabled"));
+        assertThat(AiCoach.requestModel(host,"deepseek-v4-pro",true).model()).isEqualTo("deepseek-v4-pro");
+        assertThat(AiCoach.requestModel(host,"deepseek-flash",true).thinking()).isEqualTo("disabled");
+        assertThat(AiCoach.requestModel(host,"deepseek-flash",false).thinking()).isEmpty();
+        for (var proxy: List.of("http://127.0.0.1:9999/v1","https://example.org/v1","https://api.deepseek.com.example.org")) {
+            assertThat(AiCoach.requestModel(proxy,"deepseek-chat",true))
+                    .isEqualTo(new AiCoach.ModelRequest("deepseek-chat",""));
+        }
+    }
 }

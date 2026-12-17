@@ -1,0 +1,68 @@
+// Loaded inside an isolated VS Code Extension Host by --extensionTestsPath.
+const vscode = require('vscode')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+
+exports.run = async function () {
+  const root = process.env.XUNLIAN_E2E_DIR
+  const workspace = vscode.workspace.workspaceFolders[0].uri.fsPath
+  const log = msg => fs.appendFileSync(path.join(root,'vscode.log'), msg + '\n')
+  const flag = name => fs.writeFileSync(path.join(root,name),'ok')
+  const wait = async name => {
+    const end = Date.now() + 65000
+    while (Date.now() < end) {
+      if (fs.existsSync(path.join(root,name))) return
+      if (fs.existsSync(path.join(root,'failed'))) throw Error('Desktop check failed')
+      await new Promise(resolve => setTimeout(resolve,150))
+    }
+    throw Error('Timed out waiting for ' + name)
+  }
+  try {
+    assert.equal(path.resolve(workspace).toLowerCase(),path.join(root,'workspace').toLowerCase())
+    assert.equal(vscode.workspace.getConfiguration('xunlian').get('bridgeUrl'),
+      'http://127.0.0.1:' + process.env.XUNLIAN_COMPANION_PORT)
+    const extension = vscode.extensions.getExtension('xunlian.xunlian-acm-ide')
+    assert.ok(extension, 'Extension not loaded')
+    await extension.activate()
+    log('VS Code ' + vscode.version + ' | ' + extension.id + ' ' + extension.packageJSON.version)
+    const task = JSON.parse(fs.readFileSync(path.join(root,'task.json'),'utf8'))
+    await vscode.commands.executeCommand('xunlian.openProblem',task)
+    const editor = vscode.window.activeTextEditor
+    assert.ok(editor,'The plugin did not open the exercise in the editor')
+    const doc = editor.document
+    const dir = path.dirname(doc.uri.fsPath)
+    assert.equal(path.dirname(dir).toLowerCase(),workspace.toLowerCase())
+    assert.equal(path.basename(doc.uri.fsPath),'main.cpp')
+    assert.ok(doc.getText().includes('@xunlian problemId:CF-706-B'))
+    const meta=JSON.parse(fs.readFileSync(path.join(dir,'.xunlian-problem.json'),'utf8'))
+    assert.equal(meta.taskId,task.taskId)
+    assert.equal(meta.problemId,task.problemId)
+    assert.ok(meta.samples.length>0)
+    assert.ok(fs.existsSync(path.join(dir,'README.md')))
+    log('Opened a real plan task via xunlian.openProblem. Starter, README, binding and '+meta.samples.length+' sample(s) from '+meta.statementSource)
+    const fixture=fs.readFileSync(path.join(root,'solution.cpp'),'utf8')
+    const all=new vscode.Range(doc.positionAt(0),doc.positionAt(doc.getText().length))
+    assert.ok(await editor.edit(builder=>builder.replace(all,fixture)))
+    assert.ok(await doc.save())
+    flag('initial-saved')
+    log('Saved the initial C++ solution in the generated workspace')
+    await wait('checked-wa')
+    const at = doc.getText().indexOf('lower_bound')
+    const range = new vscode.Range(doc.positionAt(at),doc.positionAt(at+'lower_bound'.length))
+    assert.ok(await editor.edit(builder => builder.replace(range,'upper_bound')))
+    assert.equal(doc.isDirty,true)
+    flag('buffer-dirty')
+    await wait('dirty-observed')
+    assert.ok(await doc.save())
+    assert.equal(doc.isDirty,false)
+    log('Saved lower_bound -> upper_bound via the VS Code editor')
+    flag('saved')
+    await wait('passed')
+    log('PASS')
+  } catch (error) {
+    log(error.stack)
+    flag('extension-error')
+    throw error
+  }
+}

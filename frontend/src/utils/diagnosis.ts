@@ -4,10 +4,10 @@ import type { TraceEvent } from '../../../desktop/debug-trace.mjs'
 export interface TraceScope { problemId: string; taskId?: string; username: string }
 export interface Proof { kind: string; text: string }
 export interface Diagnosis {
-  status: 'insufficient' | 'confirmed' | 'pending' | 'muted' | 'removed' | 'locked' | 'dismissed'
+  status: 'insufficient' | 'analyzing' | 'confirmed' | 'pending' | 'muted' | 'removed' | 'locked' | 'dismissed'
   token: string
   message: string
-  mayConsult: boolean
+  provider: string
   inProgress: boolean
   evidence: Proof[]
   records: number
@@ -17,6 +17,7 @@ export interface Diagnosis {
   } | null
 }
 
+export const modelUpdate = 'coach:diagnosis-model-changed'
 export const traceUpdate = 'coach:diagnosis-updated'
 export function traceUrl(scope: TraceScope, action = '') {
   return '/diagnosis/' + encodeURIComponent(scope.problemId) + action +

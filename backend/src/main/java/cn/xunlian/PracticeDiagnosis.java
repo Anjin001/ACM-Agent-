@@ -191,7 +191,7 @@ final class PracticeDiagnosis {
         return null;
     }
 
-    private static Evidence changeProof(Event e, Patch p) {
+    static Evidence changeProof(Event e, Patch p) {
         String line=p.after()>0 ? "第 "+p.after()+" 行 · " : "";
         String change=switch(p.kind()) {
             case "BOUND_UP" -> "lower_bound → upper_bound";
@@ -211,6 +211,11 @@ final class PracticeDiagnosis {
             case "SORT" -> "查找前增加了排序";
             case "INDEX" -> "同一处下标调整了一位";
             case "EPSILON" -> "浮点判等改为比较绝对误差";
+            case "MIN_TO_MAX" -> "同一表达式从取最小值改为取最大值";
+            case "MAX_TO_MIN" -> "同一表达式从取最大值改为取最小值";
+            case "AND_TO_OR" -> "同一条件从同时满足改为满足其一";
+            case "OR_TO_AND" -> "同一条件从满足其一改为同时满足";
+            case "COMPARE_FLIP" -> "同一条件的大小比较方向发生反转";
             default -> "实现有变化，暂时无法确定修改意图";
         };
         return new Evidence("代码改动",line+change);

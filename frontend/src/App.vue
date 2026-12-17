@@ -67,7 +67,7 @@ import ActivityHeatmap from './components/charts/ActivityHeatmap.vue'
 import MaoGuaiCompanionCard from './components/MaoGuaiCompanionCard.vue'
 import SlideDrawer from './components/SlideDrawer.vue'
 import { api, ApiError } from './api'
-import { notifyTrace } from './utils/diagnosis'
+import { modelUpdate, notifyTrace } from './utils/diagnosis'
 import { cfRank, daysUntil } from './utils/cf'
 import { QUICK_MISTAKES } from './utils/review'
 import type { CapturedProblem, CompanionStatus, ToolchainsReport } from './desktop'
@@ -270,6 +270,19 @@ const draft = ref<Profile | null>(null)
 const aiDraft = ref({ baseUrl: '', model: '', apiKey: '' })
 
 watch(() => state.value?.username, resetAiDraft)
+watch(drawer, (next, previous) => {
+  if (previous === 'settings' && next !== 'settings') aiDraft.value.apiKey = ''
+})
+const usesLegacyDeepSeek = computed(() => {
+  const settings = state.value?.aiSettings
+  return !!settings && /^https:\/\/api\.deepseek\.com(?::[0-9]+)?(?:\/|$)/i.test(settings.baseUrl)
+    && ['deepseek-chat', 'deepseek-reasoner'].includes(settings.model)
+})
+const aiEdited = computed(() => {
+  const saved = state.value?.aiSettings
+  return !state.value?.demo && (!!aiDraft.value.apiKey || aiDraft.value.baseUrl !== (saved?.baseUrl ?? '') ||
+    aiDraft.value.model !== (saved?.model ?? ''))
+})
 
 const selectedDay = ref(-1)
 const profileModel = ref<ProfileModel | null>(null)
@@ -1044,26 +1057,38 @@ function saveProfile() {
   const profile: Profile = { ...draft.value }
   if (!profile.manualLevel && trainingLevel.value) profile.level = trainingLevel.value
   act('profile', async () => {
+    const updateModel = aiEdited.value
     adopt(
       await api<AppState>('/profile', 'PUT', {
         revision: state.value!.revision,
         profile,
       }),
     )
-    notify('设置已保存')
+    if (updateModel) {
+      try { await persistAiSettings() }
+      catch (error) {
+        notify('训练设置已保存，模型配置未更新。' + (error instanceof Error ? error.message : '请核对模型设置。'), true)
+        return
+      }
+    }
+    notify(updateModel ? '训练设置和模型配置已保存，已启用自动错因分析' : '设置已保存')
   })
 }
 function resetAiDraft() {
   const saved = state.value?.aiSettings
   aiDraft.value = { baseUrl: saved?.baseUrl ?? '', model: saved?.model ?? '', apiKey: '' }
 }
+async function persistAiSettings() {
+  const payload = { ...aiDraft.value }
+  aiDraft.value.apiKey = ''
+  adopt(await api<AppState>('/settings/ai', 'PUT', payload), false)
+  resetAiDraft()
+  window.dispatchEvent(new Event(modelUpdate))
+}
 function saveAiSettings() {
   act('ai-save', async () => {
-    const payload = { ...aiDraft.value }
-    aiDraft.value.apiKey = ''
-    adopt(await api<AppState>('/settings/ai', 'PUT', payload), false)
-    resetAiDraft()
-    notify('模型配置已保存')
+    await persistAiSettings()
+    notify('模型配置已保存，已启用自动错因分析')
   })
 }
 function testAiSettings() {
@@ -1076,6 +1101,7 @@ function clearAiSettings() {
   act('ai-clear', async () => {
     adopt(await api<AppState>('/settings/ai', 'DELETE'), false)
     resetAiDraft()
+    window.dispatchEvent(new Event(modelUpdate))
     notify('已清除本机配置')
   })
 }
@@ -2590,7 +2616,7 @@ onUnmounted(() => {
             <p v-if="typedHandle && handleChanged" class="panel-note">仅保存新的 Handle，其他设置可稍后保存。首次同步用于建立历史记录。</p>
             <p v-if="syncJob.status !== 'idle'" class="sync-message" role="status">{{ syncJob.message }}</p>
             <div v-if="workspace!.sync.syncedAt" class="sync-details mono">
-              <span>{{ workspace!.sync.handle }}</span>
+              <span>{{ workspace!.sync.handle }}<template v-if="workspace!.sync.rating != null"> · CF {{ workspace!.sync.rating }}</template></span>
               <strong>{{ workspace!.sync.submissionCount }} 提交 / {{ workspace!.sync.solvedCount }} AC</strong>
               <small>{{ formatDate(workspace!.sync.syncedAt) }}</small>
             </div>
@@ -2600,10 +2626,18 @@ onUnmounted(() => {
             <h2>大模型教练配置</h2>
             <div class="engine-status">
               <span class="status-dot" :class="{ online: state.aiConfigured }" />
-              {{ state.aiConfigured ? '模型已配置（桌宠与教练均自动启用）' : '本地规则引擎（无需 API 也可完整使用）' }}
+              {{ state.aiSettings.unreadable ? '本机模型配置无法读取，请重新保存'
+                : state.aiConfigured ? '已启用 AI 自动错因分析' : '当前账号未配置模型，使用本机分析' }}
             </div>
             <p v-if="state.demo" class="panel-note">登录个人账号后可配置自己的 Chat Completions 模型 API。</p>
             <template v-else>
+              <p class="panel-note">配置按本机账号加密保存。自动分析只发送公开题号、题目标签和调试摘要，可能产生 API 费用。源码、文件路径和样例原文不会随摘要发送。错因经你确认后才加入长期记忆。</p>
+              <p v-if="usesLegacyDeepSeek" class="panel-note">DeepSeek 官方旧名称 {{ state.aiSettings.model }} 已兼容为 deepseek-flash。已保存的设置保持原样。</p>
+              <button v-if="!aiDraft.baseUrl && !aiDraft.model && !aiDraft.apiKey" type="button" class="button outline"
+                :disabled="!!busy" @click="aiDraft = {baseUrl:'https://api.deepseek.com', model:'deepseek-flash', apiKey:''}">
+                填入 DeepSeek 官方地址和模型
+              </button>
+              <p v-if="aiEdited" class="panel-note" role="status">有未保存的模型设置，可点上方「保存设置」或下方「保存配置」。</p>
               <label>
                 Base URL
                 <input
@@ -2620,7 +2654,7 @@ onUnmounted(() => {
                 <input
                   v-model.trim="aiDraft.model"
                   maxlength="160"
-                  placeholder="gpt-4o-mini / deepseek-chat"
+                  placeholder="deepseek-flash / gpt-4o-mini"
                   autocomplete="off"
                   spellcheck="false"
                   @keydown.enter.prevent="saveAiSettings"
@@ -2640,7 +2674,7 @@ onUnmounted(() => {
               </label>
               <div class="ai-settings-actions">
                 <button class="button primary" type="button" :disabled="!!busy" @click="saveAiSettings">保存配置</button>
-                <button v-if="state.aiConfigured" class="button outline" type="button" :disabled="!!busy" @click="testAiSettings">测试连接</button>
+                <button v-if="state.aiConfigured" class="button outline" type="button" :disabled="!!busy || aiEdited" @click="testAiSettings">测试连接</button>
                 <button
                   v-if="state.aiSettings.hasLocalKey || state.aiSettings.unreadable"
                   class="button outline"

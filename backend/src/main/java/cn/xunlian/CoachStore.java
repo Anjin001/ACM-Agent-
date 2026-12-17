@@ -34,11 +34,14 @@ public class CoachStore {
     private final ObjectMapper json;
     private final TransactionTemplate tx;
     private final PetStore pets;
+    private final org.springframework.context.ApplicationEventPublisher events;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private volatile List<Problem> catalog = List.of();
     private volatile Map<String, Problem> catalogById = Map.of();
 
-    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx, PetStore pets) {
+    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx, PetStore pets,
+                      org.springframework.context.ApplicationEventPublisher events) {
+        this.events=events;
         this.db = db;
         this.json = json;
         this.tx = tx;
@@ -444,6 +447,20 @@ public class CoachStore {
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);
+            // Refresh only ongoing attempts with a matching submission in their own time window.
+            // Never enqueue every problem in a history import. The listener also requires a
+            // meaningful non-verdict signal before it will call the learner's model.
+            if (!workspace.practices.isEmpty()) {
+                Map<String,Long> latestByProblem=new HashMap<>();
+                for (var row:submissions) {
+                    if (PracticeProfile.judged(row)) latestByProblem.merge(row.problemId(),row.createdAt(),Math::max);
+                }
+                for (var p:workspace.practices.values()) {
+                    if (p.finishedAt==null && handle.equalsIgnoreCase(p.handle)
+                            && latestByProblem.getOrDefault(p.problemId,0L)>p.startedAt/1000)
+                        events.publishEvent(new PracticeSignals.Changed(userId,p.taskId,p.problemId));
+                }
+            }
         });
     }
 

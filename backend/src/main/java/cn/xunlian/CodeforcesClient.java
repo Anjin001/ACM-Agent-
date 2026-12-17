@@ -78,6 +78,8 @@ public class CodeforcesClient {
     private void sync(long userId, String handle, Job job, SyncInfo previous) {
         try {
             JsonNode user = request("user.info?handles=" + URLEncoder.encode(handle, StandardCharsets.UTF_8)).path(0);
+            if (!user.isObject() || user.path("handle").asText().isBlank())
+                throw new IllegalStateException("CF 没有返回有效的账号资料，请稍后重试。");
             Map<Long, Submission> submissions = new LinkedHashMap<>();
             Map<String, Problem> metadata = new LinkedHashMap<>();
             long latest = job.mode.equals("incremental") ? store.latestSubmission(userId, handle) : 0;
@@ -129,7 +131,7 @@ public class CodeforcesClient {
         } catch (Exception ex) {
             synchronized (job) {
                 if (!job.cancelled) {
-                    job.message = ex.getMessage() != null && ex.getMessage().startsWith("CF ") ? ex.getMessage() : "同步失败，请检查网络和 handle 后重试；已保存的数据仍可使用。";
+                    job.message = failure(ex) + "已保存的记录仍可使用。";
                     job.status = "error";
                 }
             }
@@ -170,15 +172,40 @@ public class CodeforcesClient {
         return problem;
     }
 
+    String failure(Exception ex) {
+        if (ex instanceof IllegalStateException && ex.getMessage()!=null && ex.getMessage().startsWith("CF ")) return ex.getMessage();
+        if (ex instanceof HttpTimeoutException) return "CF 接口响应超时，请检查网络后重试。";
+        if (ex instanceof javax.net.ssl.SSLException) return "CF 安全连接失败，请检查系统时间、证书或网络代理。";
+        if (ex instanceof com.fasterxml.jackson.core.JsonProcessingException) return "CF 未返回有效 JSON，请检查网络是否需要登录或验证。";
+        if (ex instanceof java.io.IOException) {
+            if (!"https://codeforces.com/api/".equalsIgnoreCase(baseUrl))
+                return "CF 自定义接口连接失败，请检查服务端 cf.api-base 设置或切回官方接口。";
+            return "CF 官方接口连接失败，请检查本机网络、DNS 或代理后重试。";
+        }
+        return "CF 同步未完成，请检查服务端数据处理或本地存储。";
+    }
+
     private synchronized JsonNode request(String method) throws Exception {
         long delay = interval - (System.currentTimeMillis() - lastRequest);
         if (delay > 0) Thread.sleep(delay);
         lastRequest = System.currentTimeMillis();
         HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + method)).timeout(Duration.ofSeconds(25)).header("User-Agent", "XunlianCourseProject/0.3").GET().build();
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() != 200) throw new IllegalStateException("CF 请求返回 HTTP " + response.statusCode() + "，请稍后重试。");
+        int status = response.statusCode();
+        if (status == 429) throw new IllegalStateException("CF 请求过于频繁（HTTP 429），请稍后再同步。");
+        if (status == 403) throw new IllegalStateException("CF 拒绝了访问（HTTP 403），请检查当前网络是否能访问 Codeforces API。");
+        if (status != 200 && status != 400) throw new IllegalStateException("CF 请求返回 HTTP " + status + "，请稍后重试。");
         JsonNode data = json.readTree(response.body());
-        if (!data.path("status").asText().equals("OK")) throw new IllegalStateException("CF 请求失败，请检查 handle 或稍后重试。");
+        if (data == null || !data.isObject()) throw new IllegalStateException("CF 返回的数据格式异常，请稍后重试。");
+        if (status != 200 || !"OK".equals(data.path("status").asText())) {
+            // Never echo an arbitrary response (for instance a proxy error page) into the UI.
+            String comment = data.path("comment").asText("").toLowerCase(Locale.ROOT);
+            if (comment.contains("limit exceeded") || comment.contains("too many requests"))
+                throw new IllegalStateException("CF 请求过于频繁，请稍后再同步。");
+            if (comment.contains("not found") || comment.contains("not exist") || comment.contains("invalid handle"))
+                throw new IllegalStateException("CF 找不到这个账号，请核对 Handle 的拼写和改名情况。");
+            throw new IllegalStateException("CF 暂未提供可用的数据，请稍后重试。");
+        }
         return data.path("result");
     }
 }

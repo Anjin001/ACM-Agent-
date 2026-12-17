@@ -64,7 +64,13 @@ export function detectEdits(before, after, language = '') {
     match('BOUND_DOWN', s.replace(/\blower_bound\(/g, 'upper_bound('))
     match('BISECT_UP', s.replace(/\bbisect_right\(/g, 'bisect_left('))
     match('BISECT_DOWN', s.replace(/\bbisect_left\(/g, 'bisect_right('))
+    // Facts without a local diagnosis template. Never send identifier names or expression text.
+    match('MIN_TO_MAX', s.replace(/\bmax\(/g, 'min('))
+    match('MAX_TO_MIN', s.replace(/\bmin\(/g, 'max('))
     if (/\b(if|while|for|return)\b|\?/.test(s)) {
+      match('AND_TO_OR', s.replace(/\|\|/g, '&&'))
+      match('OR_TO_AND', s.replace(/&&/g, '||'))
+      match('COMPARE_FLIP', s.replace(/(?<![<>-])[<>](?![<>])/g, ch => ch === '<' ? '>' : '<'))
       match('INCLUDE', s.replace(/(?<![<>])([<>])=/g, '$1'))
       match('EXCLUDE', s.replace(/(?<![<>])([<>])(?![<>=])/g, '$1='))
     }

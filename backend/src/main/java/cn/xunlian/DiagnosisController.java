@@ -3,6 +3,7 @@ package cn.xunlian;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.event.TransactionalEventListener;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -26,23 +27,29 @@ class DiagnosisController {
     private final CoachMemory coach;
     private final CounterexampleStore experiments;
     private final AiCoach ai;
+    private final DiagnosisQueue queue;
 
     DiagnosisController(CoachStore store, PracticeSignals signals, MemoryStore memory, CoachMemory coach,
-                        CounterexampleStore experiments, AiCoach ai) {
+                        CounterexampleStore experiments, AiCoach ai, DiagnosisQueue queue) {
         this.store=store;
         this.signals=signals;
         this.memory=memory;
         this.coach=coach;
         this.experiments=experiments;
         this.ai=ai;
+        this.queue=queue;
     }
 
     record Decision(String action,String token) {}
     record Card(String status,String token,Proposal proposal,List<Evidence> evidence,
-                String message,boolean mayConsult,boolean inProgress,int records) {}
+                String message,String provider,boolean inProgress,int records) {}
     record Target(long user, String key, Problem problem, PracticeController.Practice practice, Workspace workspace,
                   List<Submission> rows) {}
-    record State(Target target,Snap snapshot,Analysis analysis,String signature) {}
+    record State(Target target,Snap snapshot,Analysis analysis,String signature,DiagnosisModel.Input input) {
+        String modelKey(AiCoach.DiagnosisConfig config) {
+            return hash(target.user()+"|"+target.key()+"|"+config.version()+"|"+input);
+        }
+    }
 
     private Target resolve(HttpSession session,String id,String task,String owner) {
         if (!(session.getAttribute("userId") instanceof Long user)) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"请先登录");
@@ -101,19 +108,11 @@ class DiagnosisController {
         var a=PracticeDiagnosis.analyze(t.problem(),t.practice(),t.rows(),snap.log().facts,lab);
         // Stable across reloads, but changes if the actual evidence changes. Bind to this learner and attempt.
         String signature=hash(t.user()+"|"+t.key()+"|"+store.encode(a)+"|"+store.encode(snap.log().facts));
-        return new State(t,snap,a,signature);
+        return new State(t,snap,a,signature,DiagnosisModel.input(t.problem(),a,snap.log().facts));
     }
 
-    private Proposal selected(State state) {
-        var log=state.snapshot().log();
-        if (state.analysis().options().isEmpty()) return null;
-        if (state.signature().equals(log.reviewed)) {
-            for (Proposal option:state.analysis().options()) {
-                if (option.rule().equals(log.modelRule)) return new Proposal(option.rule(),option.topic(),option.category(),
-                        option.summary(),option.check(),option.strength(),option.evidence(),"model",log.modelReason);
-            }
-        }
-        return state.analysis().options().get(0);
+    private Proposal local(State state) {
+        return state.analysis().options().isEmpty() ? null : state.analysis().options().get(0);
     }
 
     // Retrying an identical test gets a new event id. Do not re-open a dismissed
@@ -123,6 +122,10 @@ class DiagnosisController {
     }
 
     private Card card(State state) {
+        return card(state,ai.diagnosisConfig(store.account(state.target().user())));
+    }
+
+    private Card card(State state,AiCoach.DiagnosisConfig config) {
         Target t=state.target();
         Log log=state.snapshot().log();
         int n=log.facts.size();
@@ -133,22 +136,45 @@ class DiagnosisController {
         boolean retest=t.practice()==null ? hasTask && plan.reviewClaimId!=null
                 : t.practice().finishedAt==null && t.practice().reviewClaimId!=null;
         if (retest && (t.practice()==null || open))
-            return new Card("locked",state.signature(),null,List.of(),"本次为独立复测，完成后再展示错因。",false,true,n);
+            return new Card("locked",state.signature(),null,List.of(),"本次为独立复测，完成后再展示错因。","",true,n);
         if (log.accepted!=null) {
             var a=log.accepted;
             var claim=memory.list(t.user(),false).stream().filter(o -> o.evidence.stream()
                     .anyMatch(e -> e.feedbackId().equals(a.sourceId()))).findFirst().orElse(null);
-            if (claim==null) return new Card("removed",a.signature(),null,List.of(),"这条记忆已移除，不会自动恢复。",false,open,n);
+            if (claim==null) return new Card("removed",a.signature(),null,List.of(),"这条记忆已移除，不会自动恢复。","",open,n);
             if (!claim.active || "stable".equals(claim.status)) return new Card("muted",a.signature(),null,List.of(),
-                    claim.active ? "这项错因已通过换题验证。" : "这条记忆已停用。",false,open,n);
-            return new Card("confirmed",a.signature(),a.proposal(),a.proposal().evidence(),"已加入长期记忆",false,open,n);
+                    claim.active ? "这项错因已通过换题验证。" : "这条记忆已停用。","",open,n);
+            String provider="model".equals(a.proposal().engine()) ? (log.diagnosis!=null ? log.diagnosis.provider() : "AI") : "";
+            return new Card("confirmed",a.signature(),a.proposal(),a.proposal().evidence(),"已加入长期记忆",provider,open,n);
         }
-        var p=selected(state);
-        if (p==null) return new Card("insufficient",state.signature(),null,state.analysis().evidence(),state.analysis().missing(),false,open,n);
-        String token=hash(state.signature()+"|"+p.rule()+"|"+p.engine());
-        if (dismissalKey(state).equals(log.dismissed))
-            return new Card("dismissed",token,null,List.of(),"已忽略本次推断",false,open,n);
-        return new Card("pending",token,p,p.evidence(),"",!"model".equals(p.engine()),open,n);
+        String dismiss=dismissalKey(state);
+        if (dismiss.equals(log.dismissed))
+            return new Card("dismissed",log.dismissedToken.isBlank()?dismiss:log.dismissedToken,null,List.of(),"已忽略本次推断","",open,n);
+        var p=local(state);
+        String note="", provider="";
+        if (state.input()!=null && config!=null) {
+            provider=config.provider();
+            if (config.unreadable()) {
+                note="读取本机模型配置失败，请在设置中重新保存。";
+            } else {
+                String key=state.modelKey(config);
+                var outcome=log.diagnosis;
+                if (outcome==null || !key.equals(outcome.key()))
+                    return new Card("analyzing",key,null,state.analysis().evidence(),
+                            provider+" 正在分析调试记录…",provider,open,n);
+                if (outcome.proposal()!=null) p=outcome.proposal();
+                else if (outcome.error().isBlank())
+                    return new Card("insufficient",key,null,state.analysis().evidence(),
+                            provider+" 认为现有证据不足。保留原输入再跑一次，我会自动对比。",provider,open,n);
+                else note=outcome.error();
+            }
+        }
+        if (p==null) {
+            String message=!note.isBlank() ? note+"新线索到达或重新保存模型配置后会再分析。" : state.analysis().missing();
+            return new Card("insufficient",state.signature(),null,state.analysis().evidence(),message,provider,open,n);
+        }
+        String token=hash(state.signature()+"|"+store.encode(p)+"|"+note);
+        return new Card("pending",token,p,p.evidence(),note,provider,open,n);
     }
 
     record Binding(String username,String taskId) {}
@@ -178,24 +204,27 @@ class DiagnosisController {
         return new Binding(account.username(),key);
     }
 
-    record Notice(String problemId,String taskId,long updated,boolean pending) {}
+    record Notice(String problemId,String taskId,long updated,boolean pending,boolean analyzing) {}
     @GetMapping("/inbox")
     List<Notice> inbox(HttpSession session) {
         if (!(session.getAttribute("userId") instanceof Long user) || store.account(user).demo()) return List.of();
         var w=store.snapshot(user).workspace();
         String handle=Objects.toString(w.profile.handle,"");
         var notices=new ArrayList<Notice>();
+        var config=ai.diagnosisConfig(store.account(user));
         for (var row:signals.recent(user)) {
             boolean history=row.key().equals(historyKey(row.problem(),handle));
             if (!history && !w.practices.containsKey(row.key())) continue;
             String task=history ? "" : row.key();
             if (store.problem(row.problem())==null) continue;
-            boolean pending=false;
+            boolean pending=false, analyzing=false;
             if (row.snap().log().accepted==null) {
                 Target t=target(user,w,row.problem(),task);
-                pending="pending".equals(card(analyze(t,row.snap())).status());
+                String status=card(analyze(t,row.snap()),config).status();
+                pending="pending".equals(status);
+                analyzing="analyzing".equals(status) && queue.active(new Changed(user,row.key(),row.problem()));
             }
-            notices.add(new Notice(row.problem(),task,row.updated(),pending));
+            notices.add(new Notice(row.problem(),task,row.updated(),pending,analyzing));
         }
         return notices;
     }
@@ -239,16 +268,19 @@ class DiagnosisController {
                 if ("dismissed".equals(before.status())) return before;
                 if (!"pending".equals(before.status())) throw stale();
                 log.dismissed=dismissalKey(state);
+                log.dismissedToken=before.token();
             }
             case "restore" -> {
                 if (!"dismissed".equals(before.status())) throw stale();
                 log.dismissed="";
+                log.dismissedToken="";
             }
             case "undo" -> {
                 if (log.accepted==null || !Set.of("confirmed","muted").contains(before.status())) throw stale();
                 coach.undoDiagnosis(t.user(),log.accepted.sourceId());
                 log.accepted=null;
                 log.dismissed=dismissalKey(state);
+                log.dismissedToken=before.token();
             }
             default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"无法识别这次操作");
         }
@@ -256,41 +288,68 @@ class DiagnosisController {
         return card(state);
     }
 
-    // No network call during collection, page load or confirmation. The optional model can
-    // prioritize an observed explanation, but cannot invent a category or write memory.
-    @PostMapping("/{problemId}/consult")
-    Card consult(@PathVariable String problemId,@RequestParam(defaultValue="") String task,
-            @RequestParam(defaultValue="") String owner,
-                 @RequestBody Decision request,HttpSession session) {
-        var t=resolve(session,problemId,task,owner);
-        var state=analyze(t);
-        var before=card(state);
-        if (!before.token().equals(request.token()) || !before.mayConsult()) throw stale();
-        var reply=ai.workspaceReply(store.account(t.user()),"""
-                你是 ACM 调试教练。只根据给出的判题、局部改动和测试摘要评估本次卡点，不能假装看到了完整源码或隐藏测试。
-                从 options 中选一个证据最强的 rule。若只有弱相关或互相冲突则返回 unknown。
-                reason 用一句中文交代依据和不确定性，不提供题解、代码或新事实。仅输出 JSON {"rule":"候选编号","reason":"简短依据"}。
-                """,Map.of("topic",t.problem().tags,"options",state.analysis().options().stream().map(p ->
-                    Map.of("rule",p.rule(),"hypothesis",p.summary(),"evidence",p.evidence())).toList()));
-        if (reply==null) return withMessage(before,"AI 未返回复核意见，仍显示本机分析。");
-        String chosen=reply.path("rule").asText("");
-        String reason=reply.path("reason").asText("").strip();
-        var fresh=analyze(resolve(session,problemId,task,owner));
-        if (!fresh.signature().equals(state.signature()) || !card(fresh).equals(before)) throw stale();
-        if ("unknown".equals(chosen)) return withMessage(before,"AI 认为证据还不充分，保留本机推断供你判断。");
-        if (state.analysis().options().stream().noneMatch(p -> p.rule().equals(chosen)) || reason.isEmpty()
-                || reason.length()>160 || reason.indexOf(96)>=0 || reason.contains("\n") || reason.contains("://"))
-            return withMessage(before,"AI 暂未给出可用复核意见，仍显示本机分析。");
-        var snap=fresh.snapshot();
-        snap.log().reviewed=fresh.signature();
-        snap.log().modelRule=chosen;
-        snap.log().modelReason=reason;
-        signals.save(t.user(),t.key(),t.problem().id,snap);
-        if (before.inProgress()) memory.recordHelp(t.user(),t.workspace(),t.problem(),"diagnosis");
-        return card(fresh);
+    // An edit from the IDE or a completed background comparison can arrive with no card mounted.
+    // Schedule only after commit. Capture the identity of the attempt, never its code or credentials.
+    @TransactionalEventListener
+    public void onEvidence(Changed ref) {
+        queue.request(ref,true,()->analyzeLatest(ref));
     }
 
-    private static Card withMessage(Card c,String text) {
-        return new Card(c.status(),c.token(),c.proposal(),c.evidence(),text,c.mayConsult(),c.inProgress(),c.records());
+    // Also handles a just-configured model, a freshly synced verdict, or a returning learner.
+    // Status polling joins the same job. Reading the inbox alone cannot generate paid calls.
+    @PostMapping("/{problemId}/analyze")
+    Card automatic(@PathVariable String problemId,@RequestParam(defaultValue="") String task,
+                   @RequestParam(defaultValue="") String owner,HttpSession session) {
+        Target t=resolve(session,problemId,task,owner);
+        Card result=card(analyze(t));
+        if ("analyzing".equals(result.status())) {
+            var ref=new Changed(t.user(),t.key(),t.problem().id);
+            if (!queue.request(ref,false,()->analyzeLatest(ref)))
+                return new Card("insufficient",result.token(),null,List.of(),"分析任务较多，稍后会在下次更新时再试。",
+                        result.provider(),result.inProgress(),result.records());
+        }
+        return result;
+    }
+
+    private State load(Changed ref) {
+        Workspace w=store.snapshot(ref.user()).workspace();
+        String handle=Objects.toString(w.profile.handle,"");
+        boolean history=ref.scope().equals(historyKey(ref.problem(),handle));
+        // Do not rebind a queued IDE message after the user switches handles.
+        if (!history && !w.practices.containsKey(ref.scope())) return null;
+        return analyze(target(ref.user(),w,ref.problem(),history ? "" : ref.scope()));
+    }
+
+    private void analyzeLatest(Changed ref) {
+        var account=store.account(ref.user());
+        var config=ai.diagnosisConfig(account);
+        if (config==null || config.unreadable()) return;
+        var state=load(ref);
+        if (state==null) return;
+        var before=card(state,config);
+        if (!"analyzing".equals(before.status())) return;
+        var result=ai.diagnose(account,config,before.token(),state.input());
+        if (result==null) return;
+        // Network work is outside the transaction. Re-read the owner, evidence and model.
+        // A late response must neither replace a newer analysis nor reopen a dismissed card.
+        for (int attempt=0;attempt<2;attempt++) {
+            if (!config.equals(ai.diagnosisConfig(store.account(ref.user())))) return;
+            var fresh=load(ref);
+            if (fresh==null) return;
+            var now=card(fresh,config);
+            if (!"analyzing".equals(now.status())) return;
+            if (!before.token().equals(now.token())) {
+                onEvidence(ref);
+                return;
+            }
+            var snap=fresh.snapshot();
+            snap.log().diagnosis=result;
+            try {
+                signals.save(ref.user(),ref.scope(),ref.problem(),snap);
+                return;
+            } catch (ResponseStatusException ex) {
+                if (ex.getStatusCode()!=HttpStatus.CONFLICT) throw ex;
+            }
+        }
     }
 }

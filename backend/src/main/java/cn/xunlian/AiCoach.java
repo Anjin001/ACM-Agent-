@@ -184,6 +184,8 @@ public class AiCoach {
         if (ex instanceof ProviderStatus provider) {
             return switch (provider.status) {
                 case 401, 403 -> "模型服务拒绝认证，请核对 API Key 和模型权限。";
+                case 402 -> "模型服务提示余额不足，请检查账户额度。";
+                case 400, 422 -> "模型服务不接受当前参数，请核对模型名称和 JSON 输出支持。";
                 case 404 -> "模型服务返回 404，请核对服务地址和模型名称。";
                 case 429 -> "模型服务限流或额度不足，请稍后重试。";
                 default -> "模型服务返回 HTTP " + provider.status + "，请检查服务配置。";
@@ -259,6 +261,39 @@ public class AiCoach {
 
     boolean hasWorkspaceModel(Account account) { return credentials(account) != null; }
 
+    record DiagnosisConfig(String provider, String version, boolean unreadable) {}
+
+    DiagnosisConfig diagnosisConfig(Account account) {
+        if (account.demo()) return null;
+        synchronized (settings) {
+            var saved=settings.status(account);
+            if (saved.unreadable()) return new DiagnosisConfig("AI","",true);
+            if (!configured(saved)) return null;
+            String base=saved.hasLocalKey() ? saved.baseUrl() : endpoint;
+            String name=saved.hasLocalKey() ? saved.model() : model;
+            String label=name.toLowerCase(Locale.ROOT).contains("deepseek") ||
+                    base.toLowerCase(Locale.ROOT).matches("https://api[.]deepseek[.]com(/.*)?") ? "DeepSeek" : "AI";
+            String version=PracticeSignals.hash(base+"|"+name+"|"+settings.version(account));
+            return new DiagnosisConfig(label,version,false);
+        }
+    }
+
+    DiagnosisModel.Outcome diagnose(Account account, DiagnosisConfig expected, String key, DiagnosisModel.Input input) {
+        try {
+            LocalAiSettings.Credentials config;
+            synchronized (settings) {
+                if (!expected.equals(diagnosisConfig(account))) return null;
+                config=credentials(account);
+            }
+            if (config==null) return null;
+            var reply=json.readTree(complete(config,DiagnosisModel.PROMPT,input,50));
+            return DiagnosisModel.parse(key,expected.provider(),input,reply);
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) { Thread.currentThread().interrupt(); return null; }
+            return new DiagnosisModel.Outcome(key,expected.provider(),null,failureMessage(ex));
+        }
+    }
+
     JsonNode workspaceReply(Account account, String system, Object context) {
         try {
             LocalAiSettings.Credentials config = credentials(account);
@@ -333,13 +368,32 @@ public class AiCoach {
                 "problemCode", problem == null ? "" : problem.code);
     }
 
+    record ModelRequest(String model,String thinking) {}
+
+    // Legacy official names mapped to the corresponding Flash modes. The encrypted settings
+    // remain untouched, and OpenAI-compatible gateways keep their own opaque deployment IDs.
+    static ModelRequest requestModel(String base,String name,boolean diagnosis) {
+        URI uri=URI.create(base);
+        if ("https".equalsIgnoreCase(uri.getScheme()) && "api.deepseek.com".equalsIgnoreCase(uri.getHost())) {
+            return switch (name) {
+                case "deepseek-chat" -> new ModelRequest("deepseek-flash","disabled");
+                case "deepseek-reasoner" -> new ModelRequest("deepseek-flash","enabled");
+                case "deepseek-flash","deepseek-v4-flash" -> new ModelRequest(name,diagnosis ? "disabled" : "");
+                default -> new ModelRequest(name,"");
+            };
+        }
+        return new ModelRequest(name,"");
+    }
+
     private String complete(LocalAiSettings.Credentials config, String system, Object context, int timeoutSeconds) throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("model", config.model());
+        var requested=requestModel(config.baseUrl(),config.model(),context instanceof DiagnosisModel.Input);
+        body.put("model",requested.model());
+        if (!requested.thinking().isBlank()) body.put("thinking",Map.of("type",requested.thinking()));
         body.put("messages", List.of(
                 Map.of("role", "system", "content", system),
                 Map.of("role", "user", "content", json.writeValueAsString(context))));
-        body.put("temperature", 0.3);
+        if (!"enabled".equals(requested.thinking())) body.put("temperature", 0.3);
         body.put("response_format", Map.of("type", "json_object"));
         String base = config.baseUrl().replaceAll("/+$", "");
         HttpRequest request = HttpRequest.newBuilder(URI.create(base + "/chat/completions"))
@@ -348,6 +402,7 @@ public class AiCoach {
         HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
         if (response.statusCode() != 200) throw new ProviderStatus(response.statusCode());
         String content = json.readTree(response.body()).path("choices").path(0).path("message").path("content").asText();
+        if (content.isBlank()) throw new IllegalArgumentException("模型没有返回有效内容");
         if (config.apiKey().length() >= 8 && content.contains(config.apiKey())) {
             throw new IllegalArgumentException("模型返回中包含认证信息");
         }

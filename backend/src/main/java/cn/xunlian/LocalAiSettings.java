@@ -132,6 +132,17 @@ public class LocalAiSettings {
         }
     }
 
+    // A replacement key must invalidate a previous failed diagnosis, even at the same URL.
+    // Use file metadata only. No credential or hash of a credential is stored in the training DB.
+    String version(Account account) {
+        try {
+            Path current=file(account);
+            return Files.exists(current) ? Files.getLastModifiedTime(current).toString() : "environment";
+        } catch (IOException | GeneralSecurityException ex) {
+            return "unavailable";
+        }
+    }
+
     private Path file(Account account) throws GeneralSecurityException {
         // A fresh database can reuse numeric IDs. Bind local settings to this account instance.
         byte[] identity = (account.id() + ":" + account.username() + ":" + account.passwordHash())

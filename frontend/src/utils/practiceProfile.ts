@@ -39,7 +39,7 @@ export function causeText(f?: Feedback) {
   return (f.confirmedCause ?? f.mistakeNote ?? '').trim()
 }
 
-export interface TraceNotice { problemId: string; taskId: string; updated: number; pending: boolean }
+export interface TraceNotice { problemId: string; taskId: string; updated: number; pending: boolean; analyzing?: boolean }
 
 export function buildCases(w: Workspace, problems: Record<string, Problem>, evidence: PracticeEvidence | null,
                            observations: Observation[], traces: TraceNotice[] = []): PracticeCase[] {

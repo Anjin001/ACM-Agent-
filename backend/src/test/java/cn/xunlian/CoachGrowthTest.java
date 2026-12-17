@@ -38,6 +38,7 @@ class CoachGrowthTest {
                 "?journal_mode=WAL&busy_timeout=5000&foreign_keys=on");
         registry.add("xunlian.ai-settings-directory", () -> "target/growth-settings-" + NONCE);
         registry.add("cf.api-base", () -> "http://127.0.0.1:1/api/");
+        registry.add("xunlian.diagnosis.delay-ms", () -> 90);
     }
 
     @Autowired CoachStore store;
@@ -179,6 +180,195 @@ class CoachGrowthTest {
                 List.of(new PracticeSignals.Patch(kind,6,7)),0,0,"","");
     }
 
+    private final class DiagnosisFixture implements AutoCloseable {
+        final com.sun.net.httpserver.HttpServer server;
+        final List<JsonNode> inputs=new CopyOnWriteArrayList<>();
+        final BlockingQueue<String> replies=new LinkedBlockingQueue<>();
+        final BlockingQueue<String> auth=new LinkedBlockingQueue<>();
+        DiagnosisFixture() throws Exception {
+            server=com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1",0),0);
+            server.createContext("/v1/chat/completions",exchange->{
+                try {
+                    var body=json.readTree(exchange.getRequestBody());
+                    auth.add(exchange.getRequestHeaders().getFirst("Authorization"));
+                    inputs.add(body);
+                    String answer=replies.poll(8,TimeUnit.SECONDS);
+                    if (answer==null || answer.startsWith("HTTP ")) {
+                        exchange.sendResponseHeaders(answer==null?503:Integer.parseInt(answer.substring(5)),-1);
+                        return;
+                    }
+                    byte[] result=json.writeValueAsBytes(Map.of("choices",List.of(Map.of("message",Map.of("content",answer)))));
+                    exchange.sendResponseHeaders(200,result.length);
+                    exchange.getResponseBody().write(result);
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                } finally { exchange.close(); }
+            });
+            server.start();
+        }
+        void enable(Student u, String secret) throws Exception {
+            var status=request(u.session,put("/api/settings/ai"),Map.of("model","deepseek-chat","apiKey",secret,
+                    "baseUrl","http://127.0.0.1:"+server.getAddress().getPort()+"/v1"),200);
+            assertThat(status.path("aiConfigured").asBoolean()).isTrue();
+            assertThat(status.toString()).doesNotContain(secret);
+        }
+        String answer(String summary) throws Exception {
+            return json.writeValueAsString(Map.of("status","ok","summary",summary,"category","算法",
+                    "reason","表达式取值方向发生了变化，还需单独验证。","check","固定两个不相等的输入，手算一次。","basis",List.of(1)));
+        }
+        void awaitRequests(int count) throws Exception {
+            long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(8);
+            while (inputs.size()<count && System.nanoTime()<end) Thread.sleep(30);
+            assertThat(inputs).hasSize(count);
+        }
+        public void close() { server.stop(0); }
+    }
+
+    private JsonNode diagnosisReady(Student u,String task) throws Exception {
+        long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);
+        do {
+            JsonNode card=request(u.session,get("/api/diagnosis/CF-706-B?task="+task),null,200);
+            if (!"analyzing".equals(card.path("status").asText())) return card;
+            Thread.sleep(60);
+        } while(System.nanoTime()<deadline);
+        throw new AssertionError("no completed diagnosis");
+    }
+
+    @Test
+    void modelDiagnosisUsesEvidenceBeyondRulesDebouncesAndRequiresConsent() throws Exception {
+        try (var model=new DiagnosisFixture()) {
+            Student u=student();
+            String task=diagnosticPractice(u);
+            String root="/api/diagnosis/CF-706-B", suffix="?task="+task;
+            var event=change("MIN_TO_MAX");
+            model.enable(u,"fixture-credential");
+            request(u.session,post(root+"/events"+suffix),event,200);
+            model.awaitRequests(1); // No card request or manual review happened.
+            for (int i=0;i<4;i++) {
+                var wait=request(u.session,post(root+"/analyze"+suffix),null,200);
+                assertThat(wait.path("status").asText()).isEqualTo("analyzing");
+                assertThat(wait.get("proposal").isNull()).isTrue();
+                request(u.session,post(root+"/decision"+suffix),Map.of("token",wait.path("token").asText(),"action","confirm"),409);
+            }
+            assertThat(model.auth.poll()).isEqualTo("Bearer fixture-credential");
+            assertThat(model.inputs.get(0).path("model").asText()).isEqualTo("deepseek-chat");
+            String facts=model.inputs.get(0).at("/messages/1/content").asText();
+            assertThat(facts).contains("取最大值","第 7 行").doesNotContain("fixture-credential","options","hypothesis",
+                    u.name,task,event.id(),"suite","文件路径");
+            model.replies.add(model.answer("合并时可能把取最大值的方向写反了。"));
+            var first=diagnosisReady(u,task);
+            assertThat(first.at("/proposal/engine").asText()).isEqualTo("model");
+            assertThat(first.path("provider").asText()).isEqualTo("DeepSeek");
+            assertThat(first.at("/proposal/summary").asText()).contains("合并时");
+            assertThat(memories.list(u.id,true)).noneMatch(o -> "error_pattern".equals(o.kind));
+            assertThat(memories.firstHelp(u.id,task,"CF-706-B")).isZero();
+            var yes=Map.of("action","confirm","token",first.path("token").asText());
+            request(u.session,post(root+"/events"+suffix),change("MIN_TO_MAX"),200);
+            var current=request(u.session,post(root+"/analyze"+suffix),null,200);
+            assertThat(current.at("/proposal/summary")).isEqualTo(first.at("/proposal/summary"));
+            request(u.session,post(root+"/decision"+suffix),yes,409);
+            var confirmed=request(u.session,post(root+"/decision"+suffix),Map.of("action","confirm",
+                    "token",current.path("token").asText(),"summary","unauthorized-text"),200);
+            assertThat(confirmed.path("status").asText()).isEqualTo("confirmed");
+            var saved=memories.list(u.id,true).stream().filter(o->"error_pattern".equals(o.kind)).toList();
+            assertThat(saved).hasSize(1);
+            assertThat(saved.get(0).detail).contains("合并时","固定两个").doesNotContain("unauthorized-text","fixture-credential");
+            request(u.session,post(root+"/events"+suffix),change("BOUND_UP"),200);
+            assertThat(diagnosisReady(u,task).path("status").asText()).isEqualTo("confirmed");
+            assertThat(model.inputs).hasSize(1);
+        }
+    }
+
+    @Test
+    void modelDiagnosisDoesNotSaveLateOrUntrustedAnswersOrRetryOnEveryPoll() throws Exception {
+        try (var model=new DiagnosisFixture()) {
+            Student u=student();
+            String task=diagnosticPractice(u);
+            String root="/api/diagnosis/CF-706-B", suffix="?task="+task;
+            request(u.session,post(root+"/events"+suffix),change("BOUND_UP"),200);
+            var local=diagnosisReady(u,task);
+            model.enable(u,"first-credential");
+            request(u.session,post(root+"/analyze"+suffix),null,200);
+            model.awaitRequests(1);
+            request(u.session,post(root+"/decision"+suffix),Map.of("token",local.path("token").asText(),"action","confirm"),409);
+            request(u.session,post(root+"/events"+suffix),change("WIDEN"),200);
+            model.replies.add(model.answer("过期的边界答案。"));
+            model.awaitRequests(2);
+            model.replies.add("HTTP 401");
+            var fallback=diagnosisReady(u,task);
+            assertThat(fallback.at("/proposal/engine").asText()).isEqualTo("local");
+            assertThat(fallback.path("message").asText()).contains("认证");
+            for (int i=0;i<3;i++) request(u.session,post(root+"/analyze"+suffix),null,200);
+            assertThat(model.inputs).hasSize(2);
+            model.enable(u,"fixed-credential");
+            model.replies.add("{\"status\":\"unknown\"}");
+            request(u.session,post(root+"/analyze"+suffix),null,200);
+            model.awaitRequests(3);
+            var uncertain=diagnosisReady(u,task);
+            assertThat(uncertain.path("status").asText()).isEqualTo("insufficient");
+            assertThat(uncertain.at("/proposal").isNull()).isTrue();
+            assertThat(uncertain.path("message").asText()).contains("证据不足");
+            var data=db.queryForObject("SELECT payload FROM practice_signals WHERE user_id=? AND scope_key=?",String.class,u.id,task);
+            assertThat(data).doesNotContain("过期","credential","Bearer");
+            assertThat(memories.list(u.id,true)).noneMatch(o->"error_pattern".equals(o.kind));
+        }
+    }
+
+    @Test
+    void modelDiagnosisFollowsNewCfResultsForAnOpenAttemptWithoutScanningHistory() throws Exception {
+        try (var model=new DiagnosisFixture()) {
+            Student u=student();
+            settings(u,1900,120,"FixtureCoach");
+            String task=diagnosticPractice(u);
+            var snapshot=store.snapshot(u.id);
+            long now=Instant.now().getEpochSecond();
+            snapshot.workspace().practices.get(task).startedAt=(now-150)*1000;
+            store.save(u.id,snapshot.revision(),snapshot.workspace());
+            model.enable(u,"sync-credential");
+            model.replies.add("{\"status\":\"unknown\"}");
+            request(u.session,post("/api/diagnosis/CF-706-B/events?task="+task),change("BOUND_UP"),200);
+            model.awaitRequests(1);
+            assertThat(diagnosisReady(u,task).path("status").asText()).isEqualTo("insufficient");
+            var rows=List.of(new Submission(91,"CF-706-B","RUNTIME_ERROR",now-200),
+                    new Submission(92,"CF-706-B","WRONG_ANSWER",now-145),
+                    new Submission(93,"CF-706-B","OK",now-130),
+                    new Submission(94,"CF-474-B","TIME_LIMIT_EXCEEDED",now-125));
+            model.replies.add(json.writeValueAsString(Map.of("status","ok","category","边界","summary","相等时可能漏算。",
+                    "reason","判题有变化且二分边界有改动，两者关系还需确认。","check","先单独检查相等情况。","basis",List.of(1,2))));
+            store.saveSync(u.id,"FixtureCoach",rows,synced());
+            model.awaitRequests(2);
+            var card=diagnosisReady(u,task);
+            assertThat(card.at("/proposal/engine").asText()).isEqualTo("model");
+            String payload=model.inputs.get(1).at("/messages/1/content").asText();
+            assertThat(payload).contains("WA → AC","lower_bound","CF-706-B")
+                    .doesNotContain("RUNTIME_ERROR","RE →","TLE","CF-474-B","FixtureCoach","sync-credential");
+            store.saveSync(u.id,"FixtureCoach",rows,synced());
+            assertThat(diagnosisReady(u,task).path("token")).isEqualTo(card.path("token"));
+            assertThat(model.inputs).hasSize(2);
+            assertThat(memories.list(u.id,true)).noneMatch(o->"error_pattern".equals(o.kind));
+        }
+    }
+
+    @Test
+    void modelDiagnosisNeverTransmitsAStandaloneVerdictOrAnIdePrecheckSource() throws Exception {
+        try (var model=new DiagnosisFixture()) {
+            Student u=student();
+            String task=diagnosticPractice(u);
+            model.enable(u,"testing-credential");
+            var e=new PracticeSignals.Event(UUID.randomUUID().toString(),"judge","wa",List.of(),1,0,"","");
+            request(u.session,post("/api/diagnosis/CF-706-B/events?task="+task),e,200);
+            var card=request(u.session,post("/api/diagnosis/CF-706-B/analyze?task="+task),null,200);
+            assertThat(card.path("status").asText()).isEqualTo("insufficient");
+            var pre=request(u.session,post("/api/code/precheck"),Map.of("problemId","CF-706-B","taskId",task,
+                    "files",List.of(Map.of("name","private.cpp","content","int mid = (left + right) / 2;"))),200);
+            assertThat(pre.path("engine").asText()).isEqualTo("rules");
+            assertThat(pre.path("findings").size()).isPositive();
+            assertThat(request(u.session,get("/api/code/review"),null,200)).isEmpty();
+            assertThat(memories.list(u.id,true)).noneMatch(o->"code_issue".equals(o.kind));
+            assertThat(model.inputs).isEmpty();
+        }
+    }
+
     @Test
     void automaticProposalRequiresExactConfirmationAndUndoOnlyDetachesItsEvidence() throws Exception {
         Student u=student();
@@ -289,7 +479,7 @@ class CoachGrowthTest {
         assertThat(locked.toString()).doesNotContain("WIDEN","整数","lower_bound");
         var body=Map.of("token",locked.path("token").asText(),"action","confirm");
         request(u.session,post(path+"/decision"+key),body,409);
-        request(u.session,post(path+"/consult"+key),body,409);
+        assertThat(request(u.session,post(path+"/analyze"+key),null,200).path("status").asText()).isEqualTo("locked");
         var notices=request(u.session,get("/api/diagnosis/inbox"),null,200);
         assertThat(notices.toString()).doesNotContain("\"pending\":true");
         request(u.session,post("/api/practice/"+task.id+"/finish"),

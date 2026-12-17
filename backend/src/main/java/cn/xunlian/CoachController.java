@@ -1022,6 +1022,11 @@ public class CoachController {
         return reviewer.review(userId(session), body);
     }
 
+    @PostMapping("/code/precheck")
+    public CodeReview precheck(@RequestBody CodeReviewRequest body, HttpSession session) {
+        return reviewer.precheck(userId(session),body);
+    }
+
     @GetMapping("/code/review")
     public List<CodeReview> reviews(@RequestParam(defaultValue = "6") int limit, HttpSession session) {
         return reviewer.history(userId(session), Math.max(1, Math.min(20, limit)));
