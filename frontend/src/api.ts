@@ -15,6 +15,9 @@ export async function api<T>(path: string, method = 'GET', body?: unknown): Prom
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   const data = await response.json().catch(() => ({}))
-  if (!response.ok) throw new ApiError(data.message || '请求未完成，请稍后重试', response.status)
+  if (!response.ok) {
+    const fallback = response.status === 404 ? '找不到请求的接口或资源' : '请求未完成，请稍后重试'
+    throw new ApiError(data?.message || `${fallback}（HTTP ${response.status}）`, response.status)
+  }
   return data as T
 }

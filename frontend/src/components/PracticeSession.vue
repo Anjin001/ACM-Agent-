@@ -460,7 +460,10 @@ function sendExampleToRunner(example: VerificationExample) {
 
 function hint() {
   return run(async () => {
-    detail.value = await api<View>(base.value + '/hint', 'POST', {})
+    detail.value = await api<View>(base.value + '/hints', 'POST', {
+      kind: kind.value,
+      shown: detail.value?.practice.hints.length ?? 0,
+    })
   })
 }
 
@@ -469,17 +472,23 @@ function analyze(mode: 'statement' | 'obstacle') {
     analyzing.value = true
     explaining.value = mode === 'statement'
     try {
+      // 解释题面时只发送题目请求，不附带表单中的代码和卡点。
       const payload =
         mode === 'statement'
-          ? { mode }
-          : { mode, kind: kind.value, obstacle: obstacle.value, snippet: snippet.value, useModel: useModel.value }
-      const reply = await api<AnalysisResponse>(base.value + '/analyze', 'POST', payload)
+          ? { kind: 'statement', useModel: true }
+          : {
+              kind: kind.value,
+              obstacle: obstacle.value,
+              code: snippet.value,
+              useModel: props.aiConfigured && useModel.value,
+            }
+      const reply = await api<AnalysisResponse>(base.value + '/analysis', 'POST', payload)
       detail.value = reply.view
       if (reply.reportId) {
         selectedReport.value = reply.reportId
         transient.value = undefined
       } else {
-        transient.value = { result: reply, kind: mode === 'statement' ? 'statement' : kind.value }
+        transient.value = { result: reply, kind: payload.kind }
       }
       if (reply.verification?.line) {
         highlightedLine.value = reply.verification.line
@@ -494,21 +503,21 @@ function analyze(mode: 'statement' | 'obstacle') {
 function sendFollowUp() {
   const parentId = followParent.value
   const text = followQuestion.value.trim()
-  if (!parentId || !text) return
+  if (!parentId || !text || !props.aiConfigured) return
   return run(async () => {
     followBusy.value = true
     try {
-      const reply = await api<AnalysisResponse>(base.value + '/follow-up', 'POST', {
+      const reply = await api<AnalysisResponse>(base.value + '/analysis', 'POST', {
         parentReportId: parentId,
-        question: text,
-        snippet: snippet.value,
+        obstacle: text,
+        code: snippet.value,
+        useModel: true,
       })
       detail.value = reply.view
-      followQuestion.value = ''
-      followParent.value = ''
       if (reply.reportId) {
-        selectedReport.value = reply.reportId
-        transient.value = undefined
+        showReport(reply.reportId)
+        followQuestion.value = ''
+        followParent.value = ''
       }
     } finally {
       followBusy.value = false
@@ -520,7 +529,9 @@ function draftReview() {
   return run(async () => {
     suggesting.value = true
     try {
-      reviewSuggestion.value = await api<ReviewSuggestion>(base.value + '/review-draft', 'POST', {})
+      reviewSuggestion.value = await api<ReviewSuggestion>(base.value + '/review-draft', 'POST', {
+        useModel: props.aiConfigured,
+      })
       reviewOpen.value = true
     } finally {
       suggesting.value = false
@@ -1053,6 +1064,7 @@ onUnmounted(() => {
                   class="followup-form"
                   @submit.prevent="sendFollowUp"
                 >
+                  <p v-if="snippet.trim()" class="muted small-text">追问会将当前代码片段一并发送给 AI。</p>
                   <textarea
                     ref="followBox"
                     v-model="followQuestion"
