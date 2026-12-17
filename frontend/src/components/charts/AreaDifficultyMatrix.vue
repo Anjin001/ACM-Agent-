@@ -3,9 +3,10 @@ import { computed, ref } from 'vue'
 import type { AreaDifficultyRow, DifficultyCell } from '../../types'
 import { cfRank } from '../../utils/cf'
 
-const props = defineProps<{ rows: AreaDifficultyRow[] }>()
+const props = defineProps<{ rows: AreaDifficultyRow[]; highlightedArea?: string | null }>()
 const emit = defineEmits<{
   'drill-down': [payload: { area: string; minRating: number; maxRating: number }]
+  'hover-area': [areaName: string | null]
 }>()
 
 const stageRef = ref<HTMLElement | null>(null)
@@ -102,7 +103,13 @@ function clickCell(area: string, cell: DifficultyCell) {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in rows" :key="row.area">
+            <tr
+              v-for="row in rows"
+              :key="row.area"
+              :class="{ 'row-highlighted': highlightedArea === row.area }"
+              @mouseenter="emit('hover-area', row.area)"
+              @mouseleave="emit('hover-area', null)"
+            >
               <td class="col-area">{{ row.area }}</td>
               <td v-for="cell in row.cells" :key="cell.band" class="matrix-cell-td">
                 <button
@@ -219,6 +226,14 @@ function clickCell(area: string, cell: DifficultyCell) {
 .matrix-table td { padding: 0; border: 0; }
 .matrix-table td.col-area { font-size: 14px; font-weight: 600; color: var(--ink); padding: 6px 10px; white-space: nowrap; }
 .matrix-table td.col-total { text-align: center; font-size: 14px; font-weight: 700; color: var(--ink-soft); }
+.matrix-table tbody tr.row-highlighted td.col-area {
+  color: #16a34a;
+  background: rgba(22, 163, 74, 0.08);
+  border-radius: 7px;
+}
+.matrix-table tbody tr.row-highlighted td.col-total {
+  color: #16a34a;
+}
 .matrix-cell {
   width: 100%;
   height: 38px;

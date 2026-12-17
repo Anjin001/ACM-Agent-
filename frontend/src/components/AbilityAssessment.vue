@@ -13,15 +13,17 @@ const props = defineProps<{
   loading: boolean
   error: string
   demo: boolean
-  initialTab?: 'diagnosis' | 'timed'
+  initialTab?: 'diagnosis' | 'learning' | 'timed'
 }>()
 const emit = defineEmits<{
   refresh: []
   openPlan: []
+  openSettings: []
   'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; label: string }]
 }>()
 
-const activeTab = ref<'diagnosis' | 'timed'>(props.initialTab || 'diagnosis')
+const activeTab = ref<'diagnosis' | 'learning' | 'timed'>(props.initialTab || 'diagnosis')
+const hoveredArea = ref<string | null>(null)
 watch(
   () => props.initialTab,
   (val) => {
@@ -38,6 +40,7 @@ const rated = computed(() => areas.value.filter((area) => area.level !== null ||
 const ratingBuckets = computed(() => props.model?.cfRatingBuckets ?? [])
 const matrixRows = computed(() => props.model?.areaDifficultyMatrix ?? [])
 const totalCfAc = computed(() => ratingBuckets.value.reduce((sum, b) => sum + b.accepted, 0))
+const isColdStart = computed(() => !!props.model && props.model.samples === 0 && totalCfAc.value === 0)
 
 const areaPrimaryTopic: Record<string, string> = {
   基础实现: '模拟',
@@ -115,6 +118,15 @@ function biasText(bias: number) {
         <button
           type="button"
           role="tab"
+          :aria-selected="activeTab === 'learning'"
+          :class="{ active: activeTab === 'learning' }"
+          @click="activeTab = 'learning'"
+        >
+          概念快诊
+        </button>
+        <button
+          type="button"
+          role="tab"
           :aria-selected="activeTab === 'timed'"
           :class="{ active: activeTab === 'timed' }"
           @click="activeTab = 'timed'"
@@ -129,13 +141,36 @@ function biasText(bias: number) {
   </div>
 
   <p v-if="error" class="notice error" role="alert">{{ error }}</p>
-  <p v-if="loading && !model" class="notice" role="status">正在计算能力画像…</p>
+  <div v-if="loading && !model && activeTab === 'diagnosis'" class="diag-skeleton-stack" aria-busy="true">
+    <div class="skeleton-box sk-strip" />
+    <div class="skeleton-box sk-matrix" />
+    <div class="diag-charts-grid">
+      <div class="skeleton-box sk-chart" />
+      <div class="skeleton-box sk-chart" />
+    </div>
+  </div>
 
-  <template v-if="activeTab === 'timed'">
+  <template v-if="activeTab === 'learning'">
+    <slot name="learning" />
+  </template>
+
+  <template v-else-if="activeTab === 'timed'">
     <slot />
   </template>
 
   <template v-else-if="model">
+    <section v-if="isColdStart" class="panel cold-start-banner">
+      <div>
+        <strong>你的能力雷达正在等待第一批真实训练证据</strong>
+        <p class="muted small-text">绑定 Codeforces 即可秒级回填全量历史提交；也可以先做 6 道「概念快诊」或生成本周计划。</p>
+      </div>
+      <div class="cold-start-actions">
+        <button type="button" class="button primary compact-btn" @click="$emit('openSettings')">绑定 CF Handle</button>
+        <button type="button" class="button outline compact-btn" @click="activeTab = 'learning'">做概念快诊</button>
+        <button type="button" class="button outline compact-btn" @click="$emit('openPlan')">回主场生成计划</button>
+      </div>
+    </section>
+
     <section class="hairline-strip">
       <div class="hairline-cell">
         <span class="hairline-label">已定级领域</span>
@@ -167,12 +202,22 @@ function biasText(bias: number) {
     </section>
 
     <div class="section-gap">
-      <AreaDifficultyMatrix :rows="matrixRows" @drill-down="handleMatrixDrill" />
+      <AreaDifficultyMatrix
+        :rows="matrixRows"
+        :highlighted-area="hoveredArea"
+        @hover-area="hoveredArea = $event"
+        @drill-down="handleMatrixDrill"
+      />
     </div>
 
     <section class="diag-charts-grid">
       <div class="panel chart-box">
-        <AbilityRadarChart :areas="areas" @select-area="handleAreaSelect" />
+        <AbilityRadarChart
+          :areas="areas"
+          :highlighted-area="hoveredArea"
+          @hover-area="hoveredArea = $event"
+          @select-area="handleAreaSelect"
+        />
       </div>
       <div class="panel chart-box">
         <RatingDistributionChart :buckets="ratingBuckets" @select-rating="handleRatingSelect" />
@@ -205,6 +250,9 @@ function biasText(bias: number) {
           :key="area.name"
           type="button"
           class="area-cell"
+          :class="{ 'is-highlighted': hoveredArea === area.name }"
+          @mouseenter="hoveredArea = area.name"
+          @mouseleave="hoveredArea = null"
           @click="handleAreaSelect(area.name)"
         >
           <div class="area-top">
@@ -422,8 +470,30 @@ function biasText(bias: number) {
 .acc-trigger span { display: inline-flex; align-items: center; gap: 10px; }
 .acc-trigger strong { font-size: 15px; color: var(--ink); }
 .acc-body { border-top: 1px solid var(--border); background: #f9fafb; padding: 10px 16px; display: grid; gap: 6px; }
-.skill-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto auto; gap: 14px; align-items: center; font-size: 13.5px; padding: 5px 0; border-bottom: 1px solid #e5e7eb; }
+.skill-grid-row { display: grid; grid-template-columns: minmax(140px, 1fr) auto auto; gap: 14px; align-items: center; font-size: 13.5px; padding: 5px 0; border-bottom: 1px solid var(--border); }
 .skill-grid-row:last-child { border-bottom: 0; }
+
+.cold-start-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 20px;
+  margin-bottom: 14px;
+  border-color: rgba(59, 130, 246, 0.3);
+  background: linear-gradient(135deg, rgba(59, 130, 246, 0.08), rgba(22, 163, 74, 0.06));
+}
+.cold-start-banner strong { display: block; font-size: 15px; color: var(--ink); }
+.cold-start-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.area-cell.is-highlighted {
+  box-shadow: inset 0 0 0 2px #16a34a;
+  background: rgba(22, 163, 74, 0.07) !important;
+}
+.diag-skeleton-stack { display: grid; gap: 16px; }
+.sk-strip { height: 96px; border-radius: 16px; }
+.sk-matrix { height: 280px; border-radius: 18px; }
+.sk-chart { height: 320px; border-radius: 18px; }
 
 @media (max-width: 1000px) {
   .area-hairline-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

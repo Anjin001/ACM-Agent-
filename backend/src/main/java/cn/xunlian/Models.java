@@ -1,5 +1,6 @@
 package cn.xunlian;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -131,6 +132,39 @@ public final class Models {
         public Integer rating;
     }
 
+    public static class PetLog {
+        public String action;
+        public int deltaFish;
+        public int deltaExp;
+        public String reason;
+        public String createdAt;
+
+        public PetLog() {}
+
+        public PetLog(String action, int deltaFish, int deltaExp, String reason, String createdAt) {
+            this.action = action;
+            this.deltaFish = deltaFish;
+            this.deltaExp = deltaExp;
+            this.reason = reason;
+            this.createdAt = createdAt;
+        }
+    }
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PetState {
+        public int fish = 3;
+        public int totalFishEarned = 3;
+        public int totalFishFed = 0;
+        public int exp = 0;
+        public int level = 1;
+        public int energy = 80;
+        public String theme = "light";
+        public String balloonColor = "green";
+        public String lastFedAt = "";
+        public List<String> rewardedProblemIds = new ArrayList<>();
+        public List<PetLog> recentLogs = new ArrayList<>();
+    }
+
     public static class Workspace {
         public Profile profile = new Profile();
         public Plan plan;
@@ -144,6 +178,7 @@ public final class Models {
         public Map<String, Integer> learningHints = new java.util.HashMap<>();
         public List<Assessment> assessments = new ArrayList<>();
         public List<ChallengeResult> challenges = new ArrayList<>();
+        public PetState pet = new PetState();
     }
 
     // ---------------------------------------------------------------- 教练记忆

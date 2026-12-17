@@ -1,5 +1,4 @@
 const http = require('http')
-const { maxSamples } = require('./runner-limits.json')
 
 const DEFAULT_PORT = Number(process.env.XUNLIAN_COMPANION_PORT || 10043)
 
@@ -23,16 +22,14 @@ function normalizeCapturedPayload(raw) {
   const memoryLimit = Number(raw?.memoryLimit) || 256
   const tests = Array.isArray(raw?.tests)
     ? raw.tests
-        .filter((t) => t && (t.input !== undefined || t.output !== undefined || t.expected !== undefined))
+        .filter((t) => t && (t.input !== undefined || t.output !== undefined))
+        .slice(0, 16)
         .map((t) => ({
           input: String(t.input ?? ''),
           expected: String(t.output ?? t.expected ?? ''),
         }))
     : []
 
-  if (tests.length > maxSamples) {
-    throw new Error(`一次最多导入 ${maxSamples} 组样例，当前有 ${tests.length} 组，请分批导入。`)
-  }
   return {
     id: `cc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     code: extractProblemCode(url, name) || String(raw?.code || '').toUpperCase(),

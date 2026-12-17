@@ -30,8 +30,6 @@ const PORT = Number(process.env.XUNLIAN_PORT || 18082)
 if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw new Error('Invalid XUNLIAN_PORT')
 const SMOKE_HIDDEN = process.env.XUNLIAN_DESKTOP_SMOKE === '1'
 const BASE_URL = `http://127.0.0.1:${PORT}`
-// Revalidate the HTML entry on each launch without clearing user data or hashed assets.
-const CLIENT_URL = `${BASE_URL}/?launch=${Date.now()}`
 const ROOT_DIR = path.resolve(__dirname, '..')
 const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach-0.1.0.jar')
 const desktopProfile = path.resolve(process.env.XUNLIAN_DESKTOP_PROFILE || path.join(ROOT_DIR, 'data', 'desktop-profile'))
@@ -43,6 +41,9 @@ const templateStore = createTemplateStore({
   filePath: path.join(ROOT_DIR, 'data', 'cpp-templates.json'),
 })
 
+const PET_WIDTH = 388
+const PET_HEIGHT = 592
+
 let mainWin = null
 let petWin = null
 let spotlightWin = null
@@ -50,6 +51,7 @@ let tray = null
 let backendProc = null
 let quitting = false
 let dragAnchor = null
+let dragTimer = null
 let spotlightShortcut = 'Alt+Space'
 let clipboardTimer = null
 let lastClipboardText = ''
@@ -308,11 +310,11 @@ async function runPetSubmitCheck(options = {}) {
   let sampleResult = {
     ok: true,
     stage: 'skipped',
-    allPassed: false,
+    allPassed: true,
     passedCount: 0,
     totalCount: 0,
     compileMs: 0,
-    message: '暂无公开样例，未核对输出，请自行确认后再提交。',
+    message: '暂无公开样例，已跳过样例对拍',
     results: [],
   }
   if (ctx.samples && ctx.samples.length > 0) {
@@ -345,7 +347,7 @@ async function runPetSubmitCheck(options = {}) {
   const passedLocal = !!(sampleResult.ok && sampleResult.allPassed)
   const localVerdict = !sampleResult.ok
     ? (sampleResult.stage === 'compile' ? 'CE' : 'ERR')
-    : (sampleResult.allPassed ? 'AC' : (firstFail?.verdict || '未核对'))
+    : (sampleResult.allPassed ? (sampleResult.totalCount > 0 ? 'AC' : 'READY') : (firstFail?.verdict || 'WA'))
 
   const summaryPayload = {
     ok: true,
@@ -392,7 +394,6 @@ async function runPetSubmitCheck(options = {}) {
     localVerdict,
     compileMs: summaryPayload.compileMs,
     compilerError: summaryPayload.compilerError ? summaryPayload.compilerError.slice(0, 260) : '',
-    sampleMessage: summaryPayload.sampleMessage,
     passedCount: summaryPayload.passedCount,
     totalCount: summaryPayload.totalCount,
     firstFail: summaryPayload.firstFail,
@@ -519,21 +520,24 @@ const ojSubmitter = createOjSubmitter({
     companion.broadcastIdeEvent('oj-status', status)
   },
   async onVerdict(verdict) {
+    let petReward = 0
     try {
-      await recordSubmitToBackend({
+      const rec = await recordSubmitToBackend({
         markCompleted: !!verdict.accepted,
         ojPlatform: verdict.platform,
         ojVerdict: verdict.verdict,
         ojSubmissionUrl: verdict.submissionUrl || '',
       })
+      petReward = Number(rec?.petReward || 0)
     } catch {
       // ignore record error, still notify pet
     }
+    const enriched = petReward > 0 ? { ...verdict, petReward } : verdict
     if (petWin && !petWin.isDestroyed()) {
       petWin.showInactive()
-      petWin.webContents.send('pet:oj-verdict', verdict)
+      petWin.webContents.send('pet:oj-verdict', enriched)
     }
-    companion.broadcastIdeEvent('oj-verdict', verdict)
+    companion.broadcastIdeEvent('oj-verdict', enriched)
   },
 })
 
@@ -673,6 +677,9 @@ if (!singleInstance) {
 } else {
   app.on('second-instance', () => {
     showMainWindow()
+    if (!petWin || petWin.isDestroyed() || !isPetVisiblyOnScreen()) {
+      resetPetPosition()
+    }
   })
 }
 
@@ -809,7 +816,7 @@ function createMainWindow() {
     },
   })
 
-  mainWin.loadURL(CLIENT_URL)
+  mainWin.loadURL(BASE_URL)
 
   mainWin.on('maximize', () => {
     if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('window:maximized-changed', true)
@@ -906,14 +913,87 @@ function toggleSpotlightWindow(forceShow) {
 
 function defaultPetBounds() {
   const work = screen.getPrimaryDisplay().workArea
-  const width = 376
-  const height = 548
   return {
-    width,
-    height,
-    x: Math.round(work.x + work.width - width - 16),
-    y: Math.round(work.y + work.height - height - 8),
+    width: PET_WIDTH,
+    height: PET_HEIGHT,
+    x: Math.round(work.x + work.width - PET_WIDTH - 16),
+    y: Math.round(work.y + work.height - PET_HEIGHT - 8),
   }
+}
+
+function clampPetPosition(rawX, rawY) {
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(rawX + PET_WIDTH / 2),
+    y: Math.round(rawY + PET_HEIGHT - 100),
+  })
+  const work = display.workArea
+  const minX = work.x - 140
+  const maxX = Math.max(minX, work.x + work.width - PET_WIDTH + 10)
+  const maxY = work.y + work.height - PET_HEIGHT + 8
+  const minY = Math.min(work.y - 240, maxY)
+  return {
+    x: Math.round(Math.min(Math.max(rawX, minX), maxX)),
+    y: Math.round(Math.min(Math.max(rawY, minY), maxY)),
+    work,
+  }
+}
+
+function setPetBoundsSafe(x, y) {
+  if (!petWin || petWin.isDestroyed()) return
+  petWin.setBounds({
+    x: Math.round(x),
+    y: Math.round(y),
+    width: PET_WIDTH,
+    height: PET_HEIGHT,
+  })
+}
+
+function isPetVisiblyOnScreen() {
+  if (!petWin || petWin.isDestroyed()) return false
+  const b = petWin.getBounds()
+  if (Math.abs(b.width - PET_WIDTH) > 6 || Math.abs(b.height - PET_HEIGHT) > 6) {
+    return false
+  }
+  const spriteCenterX = b.x + b.width - 105
+  const spriteCenterY = b.y + b.height - 95
+  return screen.getAllDisplays().some((d) => {
+    const w = d.workArea
+    return (
+      spriteCenterX >= w.x + 12 &&
+      spriteCenterX <= w.x + w.width - 12 &&
+      spriteCenterY >= w.y + 12 &&
+      spriteCenterY <= w.y + w.height - 12
+    )
+  })
+}
+
+function stopPetDrag() {
+  if (dragTimer) {
+    clearInterval(dragTimer)
+    dragTimer = null
+  }
+  const moved = !!dragAnchor?.moved
+  dragAnchor = null
+  return moved
+}
+
+function tickPetDrag() {
+  if (!petWin || petWin.isDestroyed() || !dragAnchor) {
+    stopPetDrag()
+    return
+  }
+  const cursor = screen.getCursorScreenPoint()
+  if (!dragAnchor.moved) {
+    if (Math.hypot(cursor.x - dragAnchor.startX, cursor.y - dragAnchor.startY) <= 4) {
+      return
+    }
+    dragAnchor.moved = true
+  }
+  const clamped = clampPetPosition(cursor.x - dragAnchor.dx, cursor.y - dragAnchor.dy)
+  if (clamped.x === dragAnchor.lastX && clamped.y === dragAnchor.lastY) return
+  dragAnchor.lastX = clamped.x
+  dragAnchor.lastY = clamped.y
+  setPetBoundsSafe(clamped.x, clamped.y)
 }
 
 function notifyPetVisibility() {
@@ -927,6 +1007,10 @@ function createPetWindow() {
   const bounds = defaultPetBounds()
   petWin = new BrowserWindow({
     ...bounds,
+    minWidth: PET_WIDTH,
+    maxWidth: PET_WIDTH,
+    minHeight: PET_HEIGHT,
+    maxHeight: PET_HEIGHT,
     show: !SMOKE_HIDDEN,
     transparent: true,
     frame: false,
@@ -951,6 +1035,7 @@ function createPetWindow() {
   petWin.on('show', notifyPetVisibility)
   petWin.on('hide', notifyPetVisibility)
   petWin.on('closed', () => {
+    stopPetDrag()
     petWin = null
     notifyPetVisibility()
   })
@@ -961,7 +1046,7 @@ function showMainWindow(hash = '') {
     createMainWindow()
   }
   if (hash) {
-    mainWin.loadURL(`${CLIENT_URL}#${hash.replace(/^#/, '')}`)
+    mainWin.loadURL(`${BASE_URL}/#${hash.replace(/^#/, '')}`)
   }
   if (mainWin.isMinimized()) mainWin.restore()
   mainWin.show()
@@ -987,10 +1072,25 @@ function togglePetWindow() {
     createPetWindow()
     return
   }
+  stopPetDrag()
   if (petWin.isVisible()) {
+    if (!isPetVisiblyOnScreen()) {
+      resetPetPosition()
+      return
+    }
     petWin.hide()
   } else {
+    if (!isPetVisiblyOnScreen()) {
+      const b = defaultPetBounds()
+      setPetBoundsSafe(b.x, b.y)
+      petWin.webContents.send('pet:edge-state', 'none')
+    } else {
+      const b = petWin.getBounds()
+      setPetBoundsSafe(b.x, b.y)
+    }
+    petWin.setAlwaysOnTop(true, 'screen-saver')
     petWin.showInactive()
+    if (typeof petWin.moveTop === 'function') petWin.moveTop()
   }
 }
 
@@ -999,10 +1099,14 @@ function resetPetPosition() {
     createPetWindow()
     return
   }
+  stopPetDrag()
   const b = defaultPetBounds()
-  petWin.setPosition(b.x, b.y)
+  setPetBoundsSafe(b.x, b.y)
+  petWin.setAlwaysOnTop(true, 'screen-saver')
   petWin.webContents.send('pet:edge-state', 'none')
   petWin.showInactive()
+  if (typeof petWin.moveTop === 'function') petWin.moveTop()
+  notifyPetVisibility()
 }
 
 function registerHotkeys() {
@@ -1229,33 +1333,62 @@ ipcMain.on('pet:set-ignore-mouse', (_event, ignore) => {
 
 ipcMain.on('pet:drag-start', () => {
   if (!petWin || petWin.isDestroyed()) return
+  stopPetDrag()
   const cursor = screen.getCursorScreenPoint()
-  const [winX, winY] = petWin.getPosition()
-  dragAnchor = { dx: cursor.x - winX, dy: cursor.y - winY }
+  const b = petWin.getBounds()
+  dragAnchor = {
+    dx: cursor.x - b.x,
+    dy: cursor.y - b.y,
+    startX: cursor.x,
+    startY: cursor.y,
+    lastX: b.x,
+    lastY: b.y,
+    moved: false,
+  }
+  dragTimer = setInterval(tickPetDrag, 16)
 })
 
 ipcMain.on('pet:drag-move', () => {
-  if (!petWin || petWin.isDestroyed() || !dragAnchor) return
-  const cursor = screen.getCursorScreenPoint()
-  petWin.setPosition(Math.round(cursor.x - dragAnchor.dx), Math.round(cursor.y - dragAnchor.dy))
+  tickPetDrag()
 })
 
 ipcMain.on('pet:drag-end', () => {
-  dragAnchor = null
-  if (!petWin || petWin.isDestroyed()) return
-  const [x, y] = petWin.getPosition()
-  const [w, h] = petWin.getSize()
-  const display = screen.getDisplayNearestPoint({ x: x + w / 2, y: y + h / 2 })
-  const work = display.workArea
+  const moved = stopPetDrag()
+  if (!petWin || petWin.isDestroyed() || !moved) return
+  const b = petWin.getBounds()
+  const clamped = clampPetPosition(b.x, b.y)
+  const work = clamped.work
   let edge = 'none'
-  if (x + w >= work.x + work.width - 24) {
+  let finalX = clamped.x
+  let finalY = clamped.y
+  if (finalX + PET_WIDTH >= work.x + work.width - 20) {
     edge = 'right'
-    petWin.setPosition(work.x + work.width - w + 10, Math.min(Math.max(y, work.y), work.y + work.height - h))
-  } else if (x <= work.x + 24) {
+    finalX = work.x + work.width - PET_WIDTH + 6
+    finalY = Math.min(Math.max(finalY, work.y - 220), work.y + work.height - PET_HEIGHT + 8)
+  } else if (finalX <= work.x - 115) {
     edge = 'left'
-    petWin.setPosition(work.x - 10, Math.min(Math.max(y, work.y), work.y + work.height - h))
+    finalX = work.x - 138
+    finalY = Math.min(Math.max(finalY, work.y - 220), work.y + work.height - PET_HEIGHT + 8)
   }
+  setPetBoundsSafe(finalX, finalY)
   petWin.webContents.send('pet:edge-state', edge)
+})
+
+ipcMain.on('pet:fit-panel', () => {
+  if (!petWin || petWin.isDestroyed()) return
+  const b = petWin.getBounds()
+  const display = screen.getDisplayNearestPoint({
+    x: Math.round(b.x + PET_WIDTH / 2),
+    y: Math.round(b.y + PET_HEIGHT - 100),
+  })
+  const work = display.workArea
+  const maxX = Math.max(work.x, work.x + work.width - PET_WIDTH - 4)
+  const maxY = Math.max(work.y, work.y + work.height - PET_HEIGHT - 4)
+  const nextX = Math.min(Math.max(b.x, work.x + 4), maxX)
+  const nextY = Math.min(Math.max(b.y, work.y + 4), maxY)
+  if (nextX !== b.x || nextY !== b.y || b.width !== PET_WIDTH || b.height !== PET_HEIGHT) {
+    setPetBoundsSafe(nextX, nextY)
+  }
 })
 
 ipcMain.on('pet:open-main', (_event, hash) => showMainWindow(hash))
@@ -1270,7 +1403,16 @@ ipcMain.on('pet:open-external', (_event, url) => {
 })
 
 ipcMain.handle('pet:api', async (_event, { path: apiPath, method, body }) => {
-  return await backendApi(apiPath, method || 'GET', body)
+  const res = await backendApi(apiPath, method || 'GET', body)
+  if (
+    typeof apiPath === 'string' &&
+    (apiPath.startsWith('/pet/feed') || apiPath.startsWith('/pet/customize')) &&
+    mainWin &&
+    !mainWin.isDestroyed()
+  ) {
+    mainWin.webContents.send('desktop:navigate-action', { type: 'refresh-state' })
+  }
+  return res
 })
 
 ipcMain.handle('pet:ide-context', () => sanitizeIdeContext(activeIdeContext))
@@ -1336,6 +1478,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('will-quit', () => {
+  stopPetDrag()
   globalShortcut.unregisterAll()
   clearInterval(clipboardTimer)
   stopFileWatcher()

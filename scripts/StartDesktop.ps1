@@ -4,6 +4,8 @@ $root = Split-Path -Parent $PSScriptRoot
 
 $javaHome = Find-JavaHome
 $env:XUNLIAN_JAVA_EXE = Join-Path $javaHome 'bin\java.exe'
+$npm = Find-Npm
+$env:PATH = "$(Split-Path $npm -Parent);$env:PATH"
 if (-not $env:XUNLIAN_PORT) { $env:XUNLIAN_PORT = '18082' }
 
 $jar = Join-Path $root 'backend\target\acm-coach-0.1.0.jar'
@@ -22,7 +24,7 @@ if ((Test-Path -LiteralPath $portableElectron -PathType Leaf)) {
     Write-Host 'Installing Electron desktop client dependencies...'
     Push-Location $desktopDir
     try {
-        npm ci --no-audit --no-fund
+        & $npm ci --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw 'Electron install failed.' }
     } finally {
         Pop-Location

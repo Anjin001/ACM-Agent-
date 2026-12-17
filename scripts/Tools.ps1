@@ -61,6 +61,66 @@ function Find-JavaHome {
     throw 'JDK 17+ is required. Install a JDK or set JAVA_HOME, then retry.'
 }
 
+function Test-Npm {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    # npm.cmd relies on a node.exe next to it; verify both are usable.
+    $dir = Split-Path $Path -Parent
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'node.exe'))) { return $false }
+    return $true
+}
+
+function Find-Npm {
+    # npm.cmd on PATH: normal Node install visible to this process.
+    $command = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command -and (Test-Npm $command.Source)) { return $command.Source }
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    # WorkBuddy bundles Node in a private dir that is NOT in the persisted system/user PATH.
+    $workbuddy = Join-Path $env:USERPROFILE '.workbuddy/binaries/node/versions'
+    Get-ChildItem -Path (Join-Path $workbuddy '*/npm.cmd') -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | ForEach-Object { $candidates.Add($_.FullName) }
+    # Common Node for Windows layouts.
+    foreach ($base in @(
+        (Join-Path $env:ProgramFiles 'nodejs'),
+        (Join-Path ${env:ProgramFiles(x86)} 'nodejs'),
+        (Join-Path $env:LOCALAPPDATA 'Programs/nodejs'),
+        (Join-Path $env:APPDATA 'nvm'),
+        'C:/nodejs', 'D:/nodejs'
+    )) {
+        if (-not $base) { continue }
+        $root = [System.IO.Path]::GetPathRoot($base)
+        if ($root -and -not (Test-Path -LiteralPath $root)) { continue }
+        Get-ChildItem -Path (Join-Path $base 'npm.cmd'), (Join-Path $base '*/npm.cmd') -ErrorAction SilentlyContinue |
+            ForEach-Object { $candidates.Add($_.FullName) }
+    }
+    # Portable Node cached by this project.
+    $cache = Join-Path $env:USERPROFILE '.cache/acm-coach-tools'
+    Get-ChildItem -Path (Join-Path $cache 'node-*/npm.cmd'), (Join-Path $cache 'node/*/npm.cmd') -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending | ForEach-Object { $candidates.Add($_.FullName) }
+    foreach ($candidate in $candidates) {
+        if (Test-Npm $candidate) { return (Resolve-Path -LiteralPath $candidate).Path }
+    }
+
+    # Last resort: download a portable Node LTS to the user cache.
+    Write-Host 'Node/npm not found. Downloading portable Node 22 to the user cache...'
+    New-Item -ItemType Directory -Force -Path $cache | Out-Null
+    $archive = Join-Path $cache 'node22.zip'
+    if (-not (Test-Path -LiteralPath $archive) -or (Get-Item -LiteralPath $archive).Length -lt 1MB) {
+        & curl.exe -L --fail --max-time 600 --silent --show-error 'https://nodejs.org/dist/latest-v22.x/' -o (Join-Path $cache 'node22-index.html')
+        $version = [regex]::Match((Get-Content -LiteralPath (Join-Path $cache 'node22-index.html') -Raw), 'node-v(22\.\d+\.\d+)-win-x64\.zip').Groups[1].Value
+        if (-not $version) { throw 'Could not determine the latest Node 22 version. Install Node.js manually and retry.' }
+        & curl.exe -L --fail --max-time 600 --silent --show-error "https://nodejs.org/dist/v$version/node-v$version-win-x64.zip" -o $archive
+        if ($LASTEXITCODE -ne 0) { throw 'Node download failed. Install Node.js 20+ manually and retry.' }
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $cache -Force
+    $portable = Get-ChildItem -Path (Join-Path $cache 'node-v*-win-x64/npm.cmd') -ErrorAction SilentlyContinue |
+        Where-Object { Test-Npm $_.FullName } | Select-Object -First 1
+    if ($portable) { return (Resolve-Path -LiteralPath $portable.FullName).Path }
+    throw 'Node.js 20+ with npm is required. Install it manually or add it to PATH, then retry.'
+}
+
 function Find-Maven {
     $command = Get-Command mvn.cmd -ErrorAction SilentlyContinue
     if ($command) { return $command.Source }

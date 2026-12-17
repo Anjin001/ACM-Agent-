@@ -106,6 +106,29 @@ public class CoachStore {
         return !account.demo() && passwords.matches(password, account.passwordHash());
     }
 
+    /** 签发长期有效的“记住登录”令牌，让客户端重启后仍保持同一账号。 */
+    public String issueAuthToken(long userId) {
+        String token = (UUID.randomUUID().toString() + UUID.randomUUID().toString()).replace("-", "");
+        long now = System.currentTimeMillis();
+        long expiresAt = now + 30L * 24 * 3600 * 1000;
+        db.update("DELETE FROM auth_tokens WHERE expires_at <= ?", now);
+        db.update("INSERT INTO auth_tokens(token,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                token, userId, expiresAt, now);
+        return token;
+    }
+
+    public Account accountByAuthToken(String token) {
+        if (token == null || token.isBlank()) return null;
+        return db.query("SELECT a.* FROM auth_tokens t JOIN accounts a ON a.id=t.user_id WHERE t.token=? AND t.expires_at > ?",
+                (rs, row) -> new Account(rs.getLong("id"), rs.getString("username"), rs.getString("password_hash"), rs.getBoolean("demo")),
+                token, System.currentTimeMillis()).stream().findFirst().orElse(null);
+    }
+
+    public void revokeAuthToken(String token) {
+        if (token == null || token.isBlank()) return;
+        db.update("DELETE FROM auth_tokens WHERE token=?", token);
+    }
+
     public Snapshot snapshot(long userId) {
         return db.queryForObject("SELECT revision,payload FROM workspaces WHERE user_id=?", (rs, row) ->
                 new Snapshot(rs.getLong("revision"), decode(rs.getString("payload"), Workspace.class)), userId);
@@ -298,6 +321,9 @@ public class CoachStore {
             if (!snapshot.workspace().profile.handle.equalsIgnoreCase(handle)) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "CF handle 已更改，请重新同步");
             }
+            Workspace workspace = snapshot.workspace();
+            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank();
+            Set<String> previousSolved = solved(userId, handle);
             Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
             List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
             List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
@@ -316,11 +342,13 @@ public class CoachStore {
                 ps.setLong(3, userId);
                 ps.setLong(4, submission.id());
             });
-            Workspace workspace = snapshot.workspace();
             info.submissionCount = db.queryForObject("SELECT COUNT(*) FROM cf_submissions WHERE user_id=? AND LOWER(handle)=LOWER(?)", Integer.class, userId, handle);
             workspace.sync = info;
             Set<String> solved = solved(userId, handle);
             info.solvedCount = solved.size();
+            Set<String> newlySolved = new LinkedHashSet<>(solved);
+            newlySolved.removeAll(previousSolved);
+            PetService.rewardForCfSync(workspace, newlySolved, initialSync, catalogById);
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);
@@ -352,6 +380,18 @@ public class CoachStore {
         workspace.profile.name = "演示学员";
         workspace.profile.level = 1200;
         workspace.profile.goal = "巩固二分与搜索，独立完成 1200 分左右的题目";
+        workspace.pet.fish = 5;
+        workspace.pet.totalFishEarned = 7;
+        workspace.pet.totalFishFed = 2;
+        workspace.pet.exp = 40;
+        workspace.pet.level = 2;
+        workspace.pet.energy = 85;
+        workspace.pet.theme = "light";
+        workspace.pet.balloonColor = "green";
+        workspace.pet.rewardedProblemIds.addAll(List.of("CF-706-B", "LG-P2249"));
+        String now = Instant.now().toString();
+        workspace.pet.recentLogs.add(new PetLog("earn", 2, 0, "独立通过 CF 706B", now));
+        workspace.pet.recentLogs.add(new PetLog("feed", -2, 40, "连喂 2 条小鱼干 · 升至 Lv.2", now));
         LocalDate monday = LocalDate.now(ZoneId.of("Asia/Shanghai")).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
         Plan plan = new Plan();
         plan.weekStart = monday.toString();

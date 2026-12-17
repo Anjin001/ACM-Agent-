@@ -1,41 +1,88 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Clock3,
+  Copy,
+  FileText,
+  FlaskConical,
+  HelpCircle,
+  Lightbulb,
+  MessageSquare,
+  Pause,
+  Play,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Terminal,
+  Timer,
+} from 'lucide-vue-next'
 import { api, ApiError } from '../api'
 import CounterexampleLab from './CounterexampleLab.vue'
 import StressWorkbench from './StressWorkbench.vue'
+import CodeEditor from './CodeEditor.vue'
+import { QUICK_MISTAKES } from '../utils/review'
+import { cfRank } from '../utils/cf'
+import type { CapturedProblem } from '../desktop'
 import type { Problem, SyncJob } from '../types'
 
-const props = defineProps<{ taskId: string; username: string; syncStatus: SyncJob['status']; aiConfigured: boolean; openStress?: boolean }>()
-const emit = defineEmits<{ back: []; sync: []; saved: []; practice: [taskId: string] }>()
-interface Attempt { id: number; verdict: string; createdAt: number }
+const props = defineProps<{
+  taskId: string
+  username: string
+  syncStatus: SyncJob['status']
+  aiConfigured: boolean
+  openStress?: boolean
+}>()
+
+const emit = defineEmits<{
+  back: []
+  sync: []
+  saved: []
+  practice: [taskId: string]
+  'send-to-runner': [payload: CapturedProblem]
+}>()
+
+interface Attempt {
+  id: number
+  verdict: string
+  createdAt: number
+}
 interface View {
   problem: Problem
   canSync: boolean
   submissions: Attempt[]
   savedReview?: { mistakeNote: string; nextCheck: string; confirmedCause?: string | null } | null
   practice: {
-    startedAt: number; finishedAt: number | null; plannedMinutes: number; reason: string
-    hints: { text: string; at: number }[]; analysisUsed: boolean; verdict?: string; source?: string; assistance?: string
+    startedAt: number
+    finishedAt: number | null
+    plannedMinutes: number
+    reason: string
+    hints: { text: string; at: number }[]
+    analysisUsed: boolean
+    verdict?: string
+    source?: string
+    assistance?: string
     reports?: AnalysisReport[]
   }
 }
-const detail = ref<View>()
-const busy = ref(false)
-const error = ref('')
-const now = ref(Date.now())
-let timer: ReturnType<typeof setInterval>
-const kind = ref('idea')
-const kinds = [{ key: 'idea', label: '没思路' }, { key: 'WA', label: '答案错误' }, { key: 'TLE', label: '运行超时' }]
-const reviewOpen = ref(false)
-const obstacle = ref('')
-const snippet = ref('')
-const useModel = ref(false)
-const analyzing = ref(false)
-const explaining = ref(false)
-interface VerificationExample { input: string; expected: string; source: string; reason: string }
+interface VerificationExample {
+  input: string
+  expected: string
+  source: string
+  reason: string
+}
 interface Verification {
-  line: number | null; lineSource: string; constraint: string; estimate: string
-  candidate: VerificationExample | null; sample: VerificationExample | null; note: string
+  line: number | null
+  lineSource: string
+  constraint: string
+  estimate: string
+  candidate: VerificationExample | null
+  sample: VerificationExample | null
+  note: string
 }
 interface AnalysisResult {
   engine: 'model' | 'rules'
@@ -44,82 +91,168 @@ interface AnalysisResult {
   statementUrl: string
   diagnosis: string
   nextCheck: string
-  findings: {line: number; observation: string; nextCheck: string}[]
+  findings: { line: number; observation: string; nextCheck: string }[]
   verification?: Verification | null
 }
-interface AnalysisReport extends AnalysisResult { id: string; at: number; kind: string; parentReportId?: string | null }
-interface AnalysisResponse extends AnalysisResult { reportId: string | null; view: View }
+interface AnalysisReport extends AnalysisResult {
+  id: string
+  at: number
+  kind: string
+  parentReportId?: string | null
+}
+interface AnalysisResponse extends AnalysisResult {
+  reportId: string | null
+  view: View
+}
+interface ReviewSuggestion {
+  engine: 'model' | 'rules' | 'fallback' | 'no_evidence'
+  evidence: {
+    reports: number
+    hints: number
+    submissions: number
+    verdictCounts: Record<string, number>
+    recentVerdicts: string[]
+  }
+  mistakeNote: string
+  nextCheck: string
+}
+interface StatementPayload {
+  text: string
+  source: string
+  url: string
+  samples: { input: string; expected: string }[]
+}
+
+const detail = ref<View>()
+const busy = ref(false)
+const error = ref('')
+const activeWorkspaceTab = ref<'coach' | 'stress' | 'review'>(props.openStress ? 'stress' : 'coach')
+
+// Interactive focus timer (elapsed / pause / 25m pomodoro)
+const timerPaused = ref(false)
+const timerMode = ref<'elapsed' | 'pomodoro'>('elapsed')
+const activeSeconds = ref(0)
+const pomodoroRemaining = ref(25 * 60)
+let timer: ReturnType<typeof setInterval>
+
+// In-app statement reader
+const statementOpen = ref(false)
+const statementLoading = ref(false)
+const statementData = ref<StatementPayload | null>(null)
+const statementError = ref('')
+const copiedSampleIdx = ref<number | null>(null)
+
+// Coach & code editor state
+const kind = ref('idea')
+const kinds = [
+  { key: 'idea', label: '没思路' },
+  { key: 'WA', label: '答案错误 (WA)' },
+  { key: 'TLE', label: '运行超时 (TLE)' },
+]
+const reviewOpen = ref(true)
+const obstacle = ref('')
+const snippet = ref('')
+const highlightedLine = ref<number | null>(null)
+const snippetEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
+const useModel = ref(false)
+const analyzing = ref(false)
+const explaining = ref(false)
+
 const reports = computed(() => detail.value?.practice.reports ?? [])
 const selectedReport = ref('')
 const transient = ref<{ result: AnalysisResult; kind: string }>()
-const currentReport = computed(() => reports.value.find(r => r.id === selectedReport.value) ?? reports.value[0])
+const currentReport = computed(() => reports.value.find((r) => r.id === selectedReport.value) ?? reports.value[0])
 const analysis = computed(() => transient.value?.result ?? currentReport.value)
 const showingStatement = computed(() => (transient.value?.kind ?? currentReport.value?.kind) === 'statement')
-const previousReport = computed(() => !transient.value
-  ? reports.value.find(r => r.id === currentReport.value?.parentReportId) : undefined)
+const previousReport = computed(() =>
+  !transient.value ? reports.value.find((r) => r.id === currentReport.value?.parentReportId) : undefined,
+)
 const followParent = ref('')
 const followQuestion = ref('')
 const followBusy = ref(false)
 const followBox = ref<HTMLTextAreaElement>()
-const labelReport = (report: AnalysisReport) => (report.parentReportId ? '追问 · ' : '') +
-  (report.kind === 'statement' ? '题面讲解' : (kinds.find(k => k.key === report.kind)?.label ?? '卡点分析')) + ' · ' +
-  new Date(report.at).toLocaleString()
-function showReport(id: string) {
-  selectedReport.value = id
-  transient.value = undefined
-}
-function selectReport(event: Event) {
-  showReport((event.target as HTMLSelectElement).value)
-}
-async function openFollowUp(report: AnalysisReport) {
-  if (followParent.value !== report.id) followQuestion.value = ''
-  followParent.value = report.id
-  await nextTick()
-  followBox.value?.focus()
-}
+
 const result = ref('')
 const externalHelp = ref('')
 const minutes = ref<number | ''>('')
 const note = ref('')
 const mistakeNote = ref('')
 const confirmedCause = ref('')
-interface ReviewSuggestion {
-  engine: 'model' | 'rules' | 'fallback' | 'no_evidence'
-  evidence: { reports: number; hints: number; submissions: number; verdictCounts: Record<string, number>; recentVerdicts: string[] }
-  mistakeNote: string
-  nextCheck: string
-}
 const reviewSuggestion = ref<ReviewSuggestion>()
 const suggesting = ref(false)
-const canInsertSuggestion = computed(() => !!(reviewSuggestion.value &&
-  ((!mistakeNote.value.trim() && reviewSuggestion.value.mistakeNote) || (!note.value.trim() && reviewSuggestion.value.nextCheck))))
 const keepCode = ref(false)
 const draftStatus = ref('')
-const draftKey = 'xunlian:practice-draft:v1:' + encodeURIComponent(props.username) + ':' + encodeURIComponent(props.taskId)
-let draftReady = false
 const recovered = ref(false)
+let draftReady = false
+
+const draftKey =
+  'xunlian:practice-draft:v1:' + encodeURIComponent(props.username) + ':' + encodeURIComponent(props.taskId)
+
+const canInsertSuggestion = computed(
+  () =>
+    !!(
+      reviewSuggestion.value &&
+      ((!mistakeNote.value.trim() && reviewSuggestion.value.mistakeNote) ||
+        (!note.value.trim() && reviewSuggestion.value.nextCheck))
+    ),
+)
+
+const labelReport = (report: AnalysisReport) =>
+  (report.parentReportId ? '追问 · ' : '') +
+  (report.kind === 'statement' ? '题面讲解' : (kinds.find((k) => k.key === report.kind)?.label ?? '卡点分析'))
+
+function showReport(id: string) {
+  selectedReport.value = id
+  transient.value = undefined
+  activeWorkspaceTab.value = 'coach'
+}
+
+function focusLine(line: number) {
+  highlightedLine.value = line
+  snippetEditorRef.value?.scrollToLine(line)
+}
+
+async function openFollowUp(report: AnalysisReport) {
+  if (followParent.value !== report.id) followQuestion.value = ''
+  followParent.value = report.id
+  await nextTick()
+  followBox.value?.focus()
+}
+
 function rawDraft(): string | null {
-  try { return localStorage.getItem(draftKey) } catch { return null }
+  try {
+    return localStorage.getItem(draftKey)
+  } catch {
+    return null
+  }
 }
+
 function clearDraft() {
-  try { localStorage.removeItem(draftKey) } catch { /* storage unavailable */ }
+  try {
+    localStorage.removeItem(draftKey)
+  } catch {
+    /* storage unavailable */
+  }
 }
+
 function loadDraft() {
   try {
     const raw = localStorage.getItem(draftKey)
     if (!raw) return
     const d = JSON.parse(raw)
-    if (!d || !Number.isFinite(d.at) || Date.now() - d.at > 30 * 86400000) { clearDraft(); return }
-    if (kinds.some(k => k.key === d.kind)) kind.value = d.kind
+    if (!d || !Number.isFinite(d.at) || Date.now() - d.at > 30 * 86400000) {
+      clearDraft()
+      return
+    }
+    if (kinds.some((k) => k.key === d.kind)) kind.value = d.kind
     if (typeof d.obstacle === 'string') obstacle.value = d.obstacle.slice(0, 1000)
-    if (typeof d.followParent === 'string' && reports.value.some(r => r.id === d.followParent)) {
+    if (typeof d.followParent === 'string' && reports.value.some((r) => r.id === d.followParent)) {
       followParent.value = d.followParent
       selectedReport.value = d.followParent
       if (typeof d.followQuestion === 'string') followQuestion.value = d.followQuestion.slice(0, 1000)
     }
     keepCode.value = d.keepCode === true
     if (keepCode.value && typeof d.snippet === 'string') snippet.value = d.snippet.slice(0, 4000)
-    reviewOpen.value = d.reviewOpen === true
     if (['accepted', 'not_passed', 'unknown'].includes(d.result)) result.value = d.result
     if (['none', 'used', 'unknown'].includes(d.externalHelp)) externalHelp.value = d.externalHelp
     if (Number.isFinite(d.minutes) && d.minutes >= 1 && d.minutes <= 600) minutes.value = d.minutes
@@ -127,112 +260,274 @@ function loadDraft() {
     if (typeof d.mistakeNote === 'string') mistakeNote.value = d.mistakeNote.slice(0, 400)
     if (typeof d.confirmedCause === 'string') confirmedCause.value = d.confirmedCause.slice(0, 400)
     const suggestion = d.reviewSuggestion
-    if (suggestion && ['model', 'rules', 'fallback', 'no_evidence'].includes(suggestion.engine) &&
-        Array.isArray(suggestion.evidence?.recentVerdicts) && typeof suggestion.mistakeNote === 'string' &&
-        typeof suggestion.nextCheck === 'string') reviewSuggestion.value = suggestion
+    if (
+      suggestion &&
+      ['model', 'rules', 'fallback', 'no_evidence'].includes(suggestion.engine) &&
+      Array.isArray(suggestion.evidence?.recentVerdicts) &&
+      typeof suggestion.mistakeNote === 'string' &&
+      typeof suggestion.nextCheck === 'string'
+    ) {
+      reviewSuggestion.value = suggestion
+    }
     draftStatus.value = '已恢复本机草稿'
-  } catch { draftStatus.value = '无法读取本机草稿' }
+  } catch {
+    draftStatus.value = '无法读取本机草稿'
+  }
 }
-watch([kind, obstacle, snippet, keepCode, reviewOpen, result, externalHelp, minutes, note, mistakeNote, confirmedCause, reviewSuggestion, followParent, followQuestion], () => {
-  if (!draftReady || !detail.value || detail.value.practice.finishedAt) return
-  try {
-    localStorage.setItem(draftKey, JSON.stringify({ at: Date.now(), kind: kind.value, obstacle: obstacle.value,
-      keepCode: keepCode.value, snippet: keepCode.value ? snippet.value : '', reviewOpen: reviewOpen.value,
-      result: result.value, externalHelp: externalHelp.value, minutes: minutes.value,
-      note: note.value, mistakeNote: mistakeNote.value, confirmedCause: confirmedCause.value, reviewSuggestion: reviewSuggestion.value,
-      followParent: followParent.value, followQuestion: followQuestion.value }))
-    draftStatus.value = '草稿已保存到本机浏览器'
-  } catch { draftStatus.value = '本机草稿保存失败，请保留当前页面' }
-}, { flush: 'sync' })
+
+watch(
+  [
+    kind,
+    obstacle,
+    snippet,
+    keepCode,
+    reviewOpen,
+    result,
+    externalHelp,
+    minutes,
+    note,
+    mistakeNote,
+    confirmedCause,
+    reviewSuggestion,
+    followParent,
+    followQuestion,
+  ],
+  () => {
+    if (!draftReady || !detail.value || detail.value.practice.finishedAt) return
+    try {
+      localStorage.setItem(
+        draftKey,
+        JSON.stringify({
+          at: Date.now(),
+          kind: kind.value,
+          obstacle: obstacle.value,
+          keepCode: keepCode.value,
+          snippet: keepCode.value ? snippet.value : '',
+          reviewOpen: reviewOpen.value,
+          result: result.value,
+          externalHelp: externalHelp.value,
+          minutes: minutes.value,
+          note: note.value,
+          mistakeNote: mistakeNote.value,
+          confirmedCause: confirmedCause.value,
+          reviewSuggestion: reviewSuggestion.value,
+          followParent: followParent.value,
+          followQuestion: followQuestion.value,
+        }),
+      )
+      draftStatus.value = '草稿已自动保存'
+    } catch {
+      draftStatus.value = '本机草稿保存失败，请保留当前页面'
+    }
+  },
+  { flush: 'sync' },
+)
+
 const base = computed(() => '/practice/' + encodeURIComponent(props.taskId))
-const accepted = computed(() => detail.value?.submissions.some(row => row.verdict === 'OK'))
-const elapsed = computed(() => {
-  const p = detail.value?.practice
-  return p ? Math.max(0, Math.floor(((p.finishedAt || now.value) - p.startedAt) / 60000)) : 0
+const accepted = computed(() => detail.value?.submissions.some((row) => row.verdict === 'OK'))
+const elapsedMinutes = computed(() => Math.max(0, Math.floor(activeSeconds.value / 60)))
+const formattedTimer = computed(() => {
+  const secs = timerMode.value === 'pomodoro' ? pomodoroRemaining.value : activeSeconds.value
+  const mm = String(Math.floor(secs / 60)).padStart(2, '0')
+  const ss = String(secs % 60).padStart(2, '0')
+  return `${mm}:${ss}`
 })
-const journalReady = computed(() => !!(accepted.value || result.value) && !!externalHelp.value && +minutes.value >= 1 && +minutes.value <= 600)
-const verdictLabel = (value: string) => ({
-  OK: 'AC · 已通过', WRONG_ANSWER: 'WA · 答案错误', TIME_LIMIT_EXCEEDED: 'TLE · 超时',
-  TESTING: '判题中', SUBMITTED: '已提交，待判', PENDING: '等待判题',
-}[value] || value)
+const journalReady = computed(
+  () => !!(accepted.value || result.value) && !!externalHelp.value && +minutes.value >= 1 && +minutes.value <= 600,
+)
+const ratingMeta = computed(() => cfRank(detail.value?.problem.rating ?? null))
+
+const verdictLabel = (value: string) =>
+  ({
+    OK: 'AC · 已通过',
+    WRONG_ANSWER: 'WA · 答案错误',
+    TIME_LIMIT_EXCEEDED: 'TLE · 超时',
+    TESTING: '判题中',
+    SUBMITTED: '已提交，待判',
+    PENDING: '等待判题',
+  })[value] || value
+
+function hasQuickChip(chip: string) {
+  return confirmedCause.value.includes(chip)
+}
+
+function toggleQuickChip(chip: string) {
+  const parts = confirmedCause.value
+    .split(/[；;]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const idx = parts.indexOf(chip)
+  if (idx >= 0) parts.splice(idx, 1)
+  else parts.push(chip)
+  confirmedCause.value = parts.join('；')
+}
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
   error.value = ''
-  try { await action() } catch (e) {
-    error.value = e instanceof Error ? e.message : '请求失败，请重试'
-  } finally { busy.value = false }
+  try {
+    await action()
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : '操作未能完成，请重试'
+  } finally {
+    busy.value = false
+  }
 }
-function refresh() {
-  return run(async () => {
+
+async function refresh() {
+  await run(async () => {
     detail.value = await api<View>(base.value)
+    const p = detail.value.practice
+    if (p) {
+      const initialSecs = Math.max(0, Math.floor(((p.finishedAt || Date.now()) - p.startedAt) / 1000))
+      if (activeSeconds.value === 0) activeSeconds.value = initialSecs
+    }
     if (!draftReady) {
-      loadDraft()
-      if (detail.value.practice.finishedAt && (note.value || mistakeNote.value || confirmedCause.value)) recovered.value = true
+      if (detail.value.practice.finishedAt) {
+        if (rawDraft()) {
+          loadDraft()
+          recovered.value = true
+        }
+      } else {
+        loadDraft()
+      }
       draftReady = true
+    }
+    if (minutes.value === '' && detail.value.practice) {
+      minutes.value = Math.max(1, elapsedMinutes.value || detail.value.practice.plannedMinutes || 25)
     }
   })
 }
-function hint() {
-  return run(async () => {
-    detail.value = await api<View>(base.value + '/hints', 'POST', { kind: kind.value, shown: detail.value?.practice.hints.length || 0 })
+
+async function loadStatement() {
+  if (statementLoading.value) return
+  statementOpen.value = true
+  if (statementData.value) return
+  statementLoading.value = true
+  statementError.value = ''
+  try {
+    statementData.value = await api<StatementPayload>(base.value + '/stress/statement')
+  } catch (e) {
+    statementError.value = e instanceof Error ? e.message : '暂时无法抓取原站题面'
+  } finally {
+    statementLoading.value = false
+  }
+}
+
+function toggleStatement() {
+  if (statementOpen.value) {
+    statementOpen.value = false
+    return
+  }
+  void loadStatement()
+}
+
+async function copySampleText(text: string, idx: number) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedSampleIdx.value = idx
+    setTimeout(() => {
+      copiedSampleIdx.value = null
+    }, 1200)
+  } catch {
+    // ignore
+  }
+}
+
+function sendToRunner(customTests?: { input: string; expected: string }[]) {
+  if (!detail.value) return
+  const p = detail.value.problem
+  const tests =
+    customTests && customTests.length
+      ? customTests
+      : statementData.value?.samples?.length
+        ? statementData.value.samples
+        : []
+  emit('send-to-runner', {
+    id: p.id,
+    code: p.code,
+    name: p.title,
+    url: p.url,
+    codeText: snippet.value.trim() || undefined,
+    tests: tests.map((t) => ({ input: t.input, expected: t.expected })),
   })
 }
-function analyze(mode: 'obstacle' | 'statement' = 'obstacle') {
+
+function sendExampleToRunner(example: VerificationExample) {
+  sendToRunner([{ input: example.input, expected: example.expected }])
+}
+
+function hint() {
   return run(async () => {
-    explaining.value = mode === 'statement'
+    detail.value = await api<View>(base.value + '/hint', 'POST', {})
+  })
+}
+
+function analyze(mode: 'statement' | 'obstacle') {
+  return run(async () => {
     analyzing.value = true
+    explaining.value = mode === 'statement'
     try {
-      const response = await api<AnalysisResponse>(base.value + '/analysis', 'POST', {
-        kind: explaining.value ? 'statement' : kind.value,
-        code: explaining.value ? '' : snippet.value,
-        obstacle: explaining.value ? '' : obstacle.value,
-        useModel: props.aiConfigured && (explaining.value || useModel.value),
-      })
-      detail.value = response.view
-      if (response.reportId) {
+      const payload =
+        mode === 'statement'
+          ? { mode }
+          : { mode, kind: kind.value, obstacle: obstacle.value, snippet: snippet.value, useModel: useModel.value }
+      const reply = await api<AnalysisResponse>(base.value + '/analyze', 'POST', payload)
+      detail.value = reply.view
+      if (reply.reportId) {
+        selectedReport.value = reply.reportId
         transient.value = undefined
-        selectedReport.value = response.reportId
       } else {
-        transient.value = { result: response, kind: mode }
+        transient.value = { result: reply, kind: mode === 'statement' ? 'statement' : kind.value }
+      }
+      if (reply.verification?.line) {
+        highlightedLine.value = reply.verification.line
       }
     } finally {
       analyzing.value = false
+      explaining.value = false
     }
   })
 }
+
 function sendFollowUp() {
   const parentId = followParent.value
-  const question = followQuestion.value.trim()
-  if (!parentId || !question || !props.aiConfigured) return
+  const text = followQuestion.value.trim()
+  if (!parentId || !text) return
   return run(async () => {
     followBusy.value = true
     try {
-      const response = await api<AnalysisResponse>(base.value + '/analysis', 'POST', {
-        parentReportId: parentId, obstacle: question, code: snippet.value, useModel: true,
+      const reply = await api<AnalysisResponse>(base.value + '/follow-up', 'POST', {
+        parentReportId: parentId,
+        question: text,
+        snippet: snippet.value,
       })
-      detail.value = response.view
-      if (response.reportId) {
-        showReport(response.reportId)
-        followQuestion.value = ''
-        followParent.value = ''
+      detail.value = reply.view
+      followQuestion.value = ''
+      followParent.value = ''
+      if (reply.reportId) {
+        selectedReport.value = reply.reportId
+        transient.value = undefined
       }
     } finally {
       followBusy.value = false
     }
   })
 }
+
 function draftReview() {
   return run(async () => {
     suggesting.value = true
     try {
-      reviewSuggestion.value = await api<ReviewSuggestion>(base.value + '/review-draft', 'POST', { useModel: props.aiConfigured })
+      reviewSuggestion.value = await api<ReviewSuggestion>(base.value + '/review-draft', 'POST', {})
+      reviewOpen.value = true
     } finally {
       suggesting.value = false
     }
   })
 }
+
 function insertSuggestion() {
   const suggestion = reviewSuggestion.value
   if (!suggestion) return
@@ -240,19 +535,30 @@ function insertSuggestion() {
   if (!note.value.trim()) note.value = suggestion.nextCheck
   reviewOpen.value = true
 }
+
 function finish() {
   return run(async () => {
     const sentDraft = rawDraft()
     const submission = {
-      result: accepted.value ? 'accepted' : result.value, externalHelp: externalHelp.value,
-      minutes: minutes.value, note: note.value, mistakeNote: mistakeNote.value, confirmedCause: confirmedCause.value,
+      result: accepted.value ? 'accepted' : result.value,
+      externalHelp: externalHelp.value,
+      minutes: minutes.value,
+      note: note.value,
+      mistakeNote: mistakeNote.value,
+      confirmedCause: confirmedCause.value,
     }
     try {
       detail.value = await api<View>(base.value + '/finish', 'POST', submission)
-      if (rawDraft() === sentDraft && note.value === submission.note && mistakeNote.value === submission.mistakeNote
-          && confirmedCause.value === submission.confirmedCause && minutes.value === submission.minutes
-          && externalHelp.value === submission.externalHelp) clearDraft()
-      else {
+      if (
+        rawDraft() === sentDraft &&
+        note.value === submission.note &&
+        mistakeNote.value === submission.mistakeNote &&
+        confirmedCause.value === submission.confirmedCause &&
+        minutes.value === submission.minutes &&
+        externalHelp.value === submission.externalHelp
+      ) {
+        clearDraft()
+      } else {
         loadDraft()
         recovered.value = true
       }
@@ -266,277 +572,1274 @@ function finish() {
     }
   })
 }
-watch(() => props.syncStatus, (status, previous) => {
-  if (previous === 'running' && status === 'success') void refresh()
+
+function switchTimerMode() {
+  timerMode.value = timerMode.value === 'elapsed' ? 'pomodoro' : 'elapsed'
+  if (timerMode.value === 'pomodoro' && pomodoroRemaining.value <= 0) {
+    pomodoroRemaining.value = 25 * 60
+  }
+}
+
+watch(
+  () => props.syncStatus,
+  (status, previous) => {
+    if (previous === 'running' && status === 'success') void refresh()
+  },
+)
+
+watch(
+  () => props.openStress,
+  (val) => {
+    if (val) activeWorkspaceTab.value = 'stress'
+  },
+)
+
+onMounted(() => {
+  void refresh()
+  timer = setInterval(() => {
+    if (timerPaused.value || detail.value?.practice.finishedAt) return
+    activeSeconds.value += 1
+    if (timerMode.value === 'pomodoro' && pomodoroRemaining.value > 0) {
+      pomodoroRemaining.value -= 1
+    }
+  }, 1000)
 })
-onMounted(() => { void refresh(); timer = setInterval(() => { now.value = Date.now() }, 1000) })
-onUnmounted(() => clearInterval(timer))
+
+onUnmounted(() => {
+  clearInterval(timer)
+})
 </script>
 
 <template>
-  <div class="practice-page">
-    <button class="text-button back-link" @click="emit('back')">← 周训练计划</button>
-    <p v-if="error" class="practice-alert" role="alert">{{ error }} <button class="text-button" @click="refresh">刷新练习</button></p>
-    <p v-if="!detail && !error" role="status">正在读取练习……</p>
+  <div class="practice-studio">
+    <div class="studio-breadcrumb-bar">
+      <button type="button" class="back-pill" @click="emit('back')">
+        <ArrowLeft :size="14" />返回训练主场
+      </button>
+
+      <div v-if="detail" class="timer-cluster">
+        <button
+          type="button"
+          class="timer-pill mono"
+          :class="{ paused: timerPaused, pomodoro: timerMode === 'pomodoro' }"
+          :title="timerPaused ? '点击继续计时' : '点击暂停计时'"
+          @click="timerPaused = !timerPaused"
+        >
+          <Play v-if="timerPaused" :size="12" />
+          <Pause v-else :size="12" />
+          <span>{{ timerMode === 'pomodoro' ? '番茄' : '用时' }} {{ formattedTimer }}</span>
+        </button>
+        <button
+          type="button"
+          class="timer-mode-btn"
+          :title="timerMode === 'elapsed' ? '切换 25 分钟番茄钟' : '切回正计时'"
+          @click="switchTimerMode"
+        >
+          <Timer :size="13" />{{ timerMode === 'elapsed' ? '番茄钟' : '正计时' }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="error" class="notice error" role="alert">
+      <span>{{ error }}</span>
+      <button class="text-button" @click="refresh">刷新重试</button>
+    </div>
+
+    <!-- Skeleton Loading State -->
+    <div v-if="!detail && !error" class="practice-skeleton-wrap" aria-busy="true">
+      <div class="skeleton-box sk-hero" />
+      <div class="practice-studio-grid">
+        <div class="skeleton-box sk-col" />
+        <div class="skeleton-box sk-col tall" />
+      </div>
+    </div>
+
     <template v-if="detail">
-      <header class="panel practice-hero">
-        <div>
-          <span class="section-kicker">01 · 做题　/　{{ detail.problem.platform }} {{ detail.problem.code }}</span>
+      <!-- Neo-Studio Hero Banner -->
+      <header class="practice-hero-card">
+        <div class="hero-left">
+          <div class="hero-badges">
+            <span class="badge-chip dark mono">{{ detail.problem.platform }} {{ detail.problem.code }}</span>
+            <span
+              v-if="detail.problem.rating"
+              class="badge-chip mono"
+              :style="{ color: ratingMeta.color, background: ratingMeta.bg, borderColor: ratingMeta.border }"
+            >
+              CF {{ detail.problem.rating }}
+            </span>
+            <span class="badge-chip mono"><Clock3 :size="12" />建议 {{ detail.practice.plannedMinutes }}m</span>
+            <span v-if="detail.practice.finishedAt" class="badge-chip success">
+              <CheckCircle2 :size="12" />已完成复盘
+            </span>
+          </div>
           <h1>{{ detail.problem.title }}</h1>
-          <p v-if="detail.practice.reason">{{ detail.practice.reason }}</p>
-          <div class="practice-meta"><span>建议 {{ detail.practice.plannedMinutes }} 分钟</span><span>已过 {{ elapsed }} 分钟</span></div>
+          <p v-if="detail.practice.reason" class="hero-reason">{{ detail.practice.reason }}</p>
         </div>
-        <a class="button secondary" :href="detail.problem.url" target="_blank" rel="noopener noreferrer">去原站做题 ↗</a>
+
+        <div class="hero-right-actions">
+          <button type="button" class="button outline" @click="toggleStatement">
+            <FileText :size="14" />{{ statementOpen ? '收起站内题面' : '查看题面与样例' }}
+          </button>
+          <button type="button" class="button outline" @click="sendToRunner()">
+            <Terminal :size="14" />送到本地对拍
+          </button>
+          <a class="button primary" :href="detail.problem.url" target="_blank" rel="noopener noreferrer">
+            原站做题<ArrowUpRight :size="14" />
+          </a>
+        </div>
       </header>
 
-      <CounterexampleLab v-if="detail.problem.id === 'CF-706-B'" :task-id="taskId" :username="username" :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'" @practice="emit('practice', $event)" />
-      <StressWorkbench :task-id="taskId" :username="username" :problem-code="detail.problem.code" :ai-configured="aiConfigured" :initial-open="openStress" />
-      <div class="practice-columns">
-        <section v-if="!detail.practice.finishedAt || reports.length || detail.practice.hints.length" class="panel practice-card practice-coach">
-          <template v-if="!detail.practice.finishedAt">
-          <div class="practice-title">
-            <span class="section-kicker">02 · 卡点求助</span>
-            <h2>读题与卡点求助</h2>
-            <p>不用复制题面，也不用先提交。AI 会尝试读取当前 CF 题的公开题面、输入输出和样例。</p>
-            <div v-if="aiConfigured" class="statement-action">
-              <button class="button secondary" type="button" :disabled="busy" @click="analyze('statement')">{{ analyzing && explaining ? '正在读取题面并讲解…' : '让 AI 解释题面' }}</button>
-              <small>只把当前公开题面发给已配置的模型，不发送下面的描述或代码。</small>
+      <!-- Dual-Column Practice Studio -->
+      <div class="practice-studio-grid">
+        <!-- LEFT COLUMN: Statement + Submissions + Analysis History -->
+        <aside class="studio-left-col">
+          <!-- In-App Problem Statement & Samples -->
+          <section v-if="statementOpen" class="panel studio-card">
+            <div class="card-head">
+              <h2><FileText :size="16" />站内题面与公开样例</h2>
+              <a
+                v-if="statementData?.url"
+                :href="statementData.url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-button"
+              >
+                原文 ↗
+              </a>
             </div>
-            <p v-else class="fineprint">在个人设置配置模型后，可让 AI 解释题面。下方仍可用本地规则检查。</p>
-          </div>
 
-          <form class="practice-fields" @submit.prevent="analyze('obstacle')">
-            <fieldset class="kind-picker">
-              <legend>当前卡点</legend>
-              <label v-for="item in kinds" :key="item.key" :class="{ chosen: kind === item.key }">
-                <input type="radio" v-model="kind" name="practice-kind" :value="item.key" />{{ item.label }}
-              </label>
-            </fieldset>
-            <label>卡点描述
-              <textarea v-model="obstacle" maxlength="1000" rows="3" placeholder="例：只有最后一个元素符合条件时，我的二分却返回了 -1。" />
-            </label>
-            <label>代码片段（可选）
-              <textarea class="code-input" v-model="snippet" maxlength="4000" rows="6" spellcheck="false" placeholder="// 只粘贴与你的卡点有关的几行" />
-            </label>
-            <label v-if="aiConfigured" class="model-choice">
-              <input type="checkbox" v-model="useModel" />
-              一并使用 AI 分析卡点（发送当前公开题面、本次描述和所贴代码）
-            </label>
-            <label class="model-choice">
-              <input type="checkbox" v-model="keepCode" />
-              把代码片段也保存在本机浏览器
-            </label>
-            <p class="fineprint">讲解和分析结果会留在本次练习。描述和复盘草稿只留在本机浏览器；代码草稿默认不保存。不会自动读取编辑器或提交。</p>
-            <p v-if="draftStatus" class="fineprint" aria-live="polite">{{ draftStatus }}</p>
-            <div class="practice-actions">
-              <button class="button primary" :disabled="busy || (!obstacle.trim() && !snippet.trim())" type="submit">{{ busy && analyzing && !explaining ? '正在分析…' : '分析卡点' }}</button>
-              <button class="text-button" :disabled="busy || detail.practice.hints.length >= 3" type="button" @click="hint">
-                {{ detail.practice.hints.length ? '再给一条提示' : '只要一条提示' }}
-              </button>
-            </div>
-          </form>
-          </template>
-
-          <div v-if="reports.length" class="practice-history">
-            <label>陪练记录（{{ reports.length }}）
-              <select :value="transient ? '' : currentReport?.id" @change="selectReport">
-                <option v-if="transient" value="" disabled>本次请求未生成讲解</option>
-                <option v-for="report in reports" :key="report.id" :value="report.id">{{ labelReport(report) }}</option>
-              </select>
-            </label>
-            <small>按本次练习保存最近 10 条，退出后仍可查看。</small>
-          </div>
-          <div v-if="analysis" class="coach-result" aria-live="polite">
-            <span class="coach-source">{{ analysis.engine === 'model' ? (showingStatement ? 'AI 读题' : 'AI 分析') : showingStatement ? '本次未生成讲解' : analysis.fallback ? 'AI 未返回可用结果 · 本地规则' : '本地规则' }}</span>
-            <a v-if="analysis.statementUrl" class="statement-source" :href="analysis.statementUrl" target="_blank" rel="noopener noreferrer">题面来源：{{ analysis.statementSource === 'codeforces' ? 'Codeforces' : '洛谷镜像' }} ↗</a>
-            <p v-else-if="analysis.statementSource === 'unavailable' && !showingStatement" class="fineprint">未读到题面，本次分析只基于你输入的材料。</p>
-            <h3>{{ showingStatement ? '题目在问什么' : '先检查这里' }}</h3>
-            <p>{{ analysis.diagnosis }}</p>
-            <h3>{{ showingStatement && analysis.engine === 'model' ? '样例怎么走' : '你可以马上试' }}</h3>
-            <p>{{ analysis.nextCheck }}</p>
-            <div v-if="analysis.verification" class="verification">
-              <h3>可验证的检查</h3>
-              <p v-if="analysis.verification.line"><strong>第 {{ analysis.verification.line }} 行</strong>（当次粘贴片段；{{ analysis.verification.lineSource === 'model' ? 'AI 建议检查' : '本地规则定位' }}）</p>
-              <p v-if="analysis.verification.constraint"><strong>题面约束：</strong>{{ analysis.verification.constraint }}</p>
-              <p v-if="analysis.verification.estimate"><strong>操作次数估算：</strong>{{ analysis.verification.estimate }}</p>
-              <div v-for="(example, index) in [analysis.verification.candidate, analysis.verification.sample]" :key="index">
-                <div v-if="example" class="verification-case">
-                  <strong>{{ example.source === 'model' ? 'AI 拟的最小检查用例（未运行，需手算核对）' : '公开题面样例' }}</strong>
-                  <div class="verification-io">
-                    <div><span>输入</span><pre>{{ example.input }}</pre></div>
-                    <div><span>预期输出</span><pre>{{ example.expected }}</pre></div>
+            <div v-if="statementLoading" class="skeleton-box sk-text" />
+            <p v-else-if="statementError" class="muted small-text">{{ statementError }}</p>
+            <template v-else-if="statementData">
+              <div v-if="statementData.samples?.length" class="sample-cards-list">
+                <article v-for="(s, idx) in statementData.samples" :key="idx" class="sample-mini-card">
+                  <div class="sample-mini-head">
+                    <strong class="mono">样例 #{{ idx + 1 }}</strong>
+                    <div class="sample-mini-actions">
+                      <button type="button" class="text-button" @click="copySampleText(s.input, idx)">
+                        <Check v-if="copiedSampleIdx === idx" :size="12" />
+                        <Copy v-else :size="12" />
+                        {{ copiedSampleIdx === idx ? '已复制' : '复制输入' }}
+                      </button>
+                      <button type="button" class="text-button accent-link" @click="sendToRunner([s])">
+                        <Terminal :size="12" />送对拍
+                      </button>
+                    </div>
                   </div>
-                  <p>{{ example.reason }}</p>
-                </div>
+                  <div class="sample-io-pair">
+                    <pre class="mono">{{ s.input }}</pre>
+                    <pre class="mono">{{ s.expected }}</pre>
+                  </div>
+                </article>
               </div>
-              <p class="fineprint">{{ analysis.verification.note }}</p>
-            </div>
-            <details v-if="analysis.findings.length">
-              <summary>查看代码检查线索（{{ analysis.findings.length }}）</summary>
-              <ul><li v-for="(finding, index) in analysis.findings" :key="index">第 {{ finding.line }} 行 · {{ finding.observation }}</li></ul>
-            </details>
-            <div v-if="!transient && currentReport" class="follow-up">
-              <button v-if="previousReport" class="text-button" type="button" :disabled="busy" @click="showReport(previousReport.id)">查看追问上一条</button>
-              <button v-if="aiConfigured && !detail.practice.finishedAt && followParent !== currentReport.id" class="button secondary" type="button" :disabled="busy" @click="openFollowUp(currentReport)">接着这条追问</button>
-              <form v-if="aiConfigured && !detail.practice.finishedAt && followParent === currentReport.id" class="practice-fields" @submit.prevent="sendFollowUp">
-                <label>追问内容<textarea ref="followBox" v-model="followQuestion" rows="3" maxlength="1000" placeholder="例如：只有最后一个元素满足条件，怎么手算它的预期输出？" /></label>
-                <p class="fineprint">会发送这条问题、当前填写的代码片段和这条记录的相关分析给已配置的 AI。不发送其他题或以前的原始代码。</p>
-                <div class="practice-actions">
-                  <button class="button primary" type="submit" :disabled="busy || !followQuestion.trim()">{{ followBusy ? '正在回答…' : '发给 AI 追问' }}</button>
-                  <button class="text-button" type="button" :disabled="busy" @click="followParent = ''; followQuestion = ''">取消追问</button>
-                </div>
-              </form>
-            </div>
-          </div>
-
-          <div v-if="detail.practice.hints.length" class="coach-result">
-            <h3>已解锁的提示</h3>
-            <ol><li v-for="(item,index) in detail.practice.hints" :key="index">{{ item.text }}</li></ol>
-          </div>
-        </section>
-
-        <aside class="practice-sidebar">
-          <section class="panel practice-card submission-card">
-            <div class="practice-title">
-              <span class="section-kicker">判题记录</span>
-              <h2>提交结果</h2>
-              <p v-if="!detail.submissions.length">{{ detail.canSync ? '还没有匹配到这次练习的提交。' : '暂无原站提交；复盘时可以手动记录。' }}</p>
-            </div>
-            <ul v-if="detail.submissions.length" class="submission-list">
-              <li v-for="row in detail.submissions" :key="row.id"><span>{{ verdictLabel(row.verdict) }}</span><time>{{ new Date(row.createdAt * 1000).toLocaleTimeString() }}</time></li>
-            </ul>
-            <button v-if="detail.canSync" class="button secondary" :disabled="busy || syncStatus === 'running'" @click="emit('sync')">{{ syncStatus === 'running' ? '正在同步…' : '同步 CF 提交' }}</button>
+              <div v-if="statementData.text" class="statement-text-box">{{ statementData.text }}</div>
+              <p v-else class="muted small-text">未能自动解析公开题面，请点击右上角去原站阅读。</p>
+            </template>
           </section>
 
-          <section v-if="detail.practice.finishedAt" class="panel practice-card" role="status">
-            <span class="section-kicker">03 · 复盘</span>
-            <h2>{{ recovered ? '已有一份保存的复盘' : '复盘已保存' }}</h2>
-            <section v-if="recovered" class="coach-result recovery-note">
-              <h3>本机有未保存的修改</h3>
-              <p>这些内容没有写入复盘或教练记忆。可以复制，或者手动丢弃本机副本。</p>
-              <p v-if="note">复盘：{{ note }}</p>
-              <p v-if="mistakeNote">待核对：{{ mistakeNote }}</p>
-              <p v-if="confirmedCause">错因：{{ confirmedCause }}</p>
-              <p v-if="minutes">用时：{{ minutes }} 分钟</p>
-              <button class="text-button" type="button" @click="clearDraft(); recovered = false">丢弃本机副本</button>
-            </section>
-            <p>{{ detail.practice.verdict === 'accepted' ? '已通过' : detail.practice.verdict === 'not_passed' ? '未通过' : '结果待确认' }} · {{ detail.practice.source === 'codeforces' ? 'CF 提交' : detail.practice.source === 'ambiguous' ? 'CF 已通过，练习归属不确定' : detail.practice.source === 'self_report' ? '自报' : '来源未确认' }}</p>
-            <p>{{ detail.practice.assistance === 'used' ? '用过帮助' : detail.practice.source !== 'ambiguous' && detail.practice.assistance === 'none' ? '自报未用帮助' : '独立性未确认' }}</p>
-            <div v-if="detail.savedReview?.mistakeNote || detail.savedReview?.nextCheck || detail.savedReview?.confirmedCause" class="coach-result">
-              <template v-if="detail.savedReview?.mistakeNote">
-                <h3>{{ detail.savedReview.confirmedCause == null ? '本次记下的问题' : '待核对的问题' }}</h3><p>{{ detail.savedReview.mistakeNote }}</p>
-              </template>
-              <template v-if="detail.savedReview?.confirmedCause">
-                <h3>已确认错因</h3><p>{{ detail.savedReview.confirmedCause }}</p>
-              </template>
-              <template v-if="detail.savedReview?.nextCheck">
-                <h3>下次要做的检查</h3><p>{{ detail.savedReview.nextCheck }}</p>
-              </template>
-            </div>
-          </section>
-          <section v-else class="panel practice-card">
-            <div class="practice-title">
-              <span class="section-kicker">03 · 复盘</span>
-              <h2>训练复盘</h2>
-              <p>结合本次陪练和已同步的提交，找一个值得复查的卡点。</p>
-            </div>
-            <div class="review-actions">
-              <button class="button primary" type="button" :disabled="busy || syncStatus === 'running'" @click="draftReview">
-                {{ suggesting ? '正在分析…' : aiConfigured ? 'AI 生成复盘草稿' : '从记录生成复盘草稿' }}
+          <!-- Judge Submissions -->
+          <section class="panel studio-card">
+            <div class="card-head">
+              <h2>判题记录</h2>
+              <button
+                v-if="detail.canSync"
+                type="button"
+                class="button outline compact-btn"
+                :disabled="busy || syncStatus === 'running'"
+                @click="emit('sync')"
+              >
+                <RefreshCw :size="12" :class="{ spinning: syncStatus === 'running' }" />
+                {{ syncStatus === 'running' ? '同步中' : '同步 CF' }}
               </button>
-              <button class="text-button" type="button" :aria-expanded="reviewOpen" @click="reviewOpen = !reviewOpen">{{ reviewOpen ? '收起复盘' : '写复盘' }}</button>
             </div>
-            <p v-if="aiConfigured" class="fineprint">点击后会向已配置的模型发送题名、陪练分析结果和判题状态，不发送编辑器内容、源码输入或未保存的表单。</p>
-            <div v-if="reviewSuggestion" class="coach-result review-suggestion" aria-live="polite">
-              <p v-if="reviewSuggestion.engine === 'no_evidence'">目前还没有可用记录。先做一次卡点分析，或同步本次 CF 提交，再来生成草稿。</p>
-              <template v-else>
-                <span class="coach-source">{{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : reviewSuggestion.engine === 'fallback' ? 'AI 未返回 · 本地草稿' : '本地草稿' }}</span>
-                <h3>依据</h3>
-                <p>{{ reviewSuggestion.evidence.reports }} 条陪练记录 · {{ reviewSuggestion.evidence.hints }} 条提示 · {{ reviewSuggestion.evidence.submissions }} 次已同步提交</p>
-                <p v-if="reviewSuggestion.evidence.recentVerdicts.length" class="verdict-trail">最近判题：{{ reviewSuggestion.evidence.recentVerdicts.join(' → ') }}</p>
-                <p v-else class="fineprint">没有匹配到已同步的提交，不判断是否通过。</p>
-                <h3>可能的问题（待核对）</h3>
-                <p>{{ reviewSuggestion.mistakeNote }}</p>
-                <h3>下次怎么检查</h3>
-                <p>{{ reviewSuggestion.nextCheck }}</p>
-                <button class="button secondary" type="button" :disabled="!canInsertSuggestion || busy" @click="insertSuggestion">填入复盘空白项</button>
-                <p class="fineprint">不会覆盖你写过的内容，不会自动保存复盘或结束练习。</p>
-              </template>
+            <p v-if="!detail.submissions.length" class="muted small-text">
+              {{ detail.canSync ? '暂未匹配到本次练习后的提交，提交后可点右上角同步。' : '暂无原站同步，复盘时可自报结果。' }}
+            </p>
+            <ul v-else class="submission-timeline">
+              <li v-for="row in detail.submissions" :key="row.id" :class="{ ac: row.verdict === 'OK' }">
+                <span class="verdict-pill mono">{{ verdictLabel(row.verdict) }}</span>
+                <time class="mono">{{ new Date(row.createdAt * 1000).toLocaleTimeString() }}</time>
+              </li>
+            </ul>
+          </section>
+
+          <!-- Unlocked Hints -->
+          <section v-if="detail.practice.hints.length" class="panel studio-card">
+            <div class="card-head">
+              <h2><Lightbulb :size="16" />已解锁分层提示</h2>
+              <span class="mono muted small-text">{{ detail.practice.hints.length }}/3</span>
             </div>
-            <form v-if="reviewOpen" class="practice-fields review-form" @submit.prevent="finish">
-              <p v-if="accepted">本次 CF 提交已确认 AC。</p>
-              <label v-else>结果（自报）
-                <select v-model="result" required><option disabled value="">请选择</option><option value="accepted">已通过</option><option value="not_passed">尚未通过</option><option value="unknown">暂不确定</option></select>
-              </label>
-              <label>是否用了外部帮助？
-                <select v-model="externalHelp" required><option disabled value="">请选择</option><option value="none">没有</option><option value="used">参考了题解或其他帮助</option><option value="unknown">无法确认</option></select>
-              </label>
-              <p v-if="detail.practice.analysisUsed || detail.practice.hints.length" class="fineprint">本页已记录使用帮助，不会计为独立完成。</p>
-              <label>实际练习用时（分钟）<input v-model.number="minutes" type="number" min="1" max="600" required /></label>
-              <label>待核对的问题（选填）<textarea v-model="mistakeNote" maxlength="400" rows="2" /></label>
-              <label>下次怎么检查？（选填）<textarea v-model="note" maxlength="1500" rows="3" /></label>
-              <label>已确认错因（选填）<textarea v-model="confirmedCause" maxlength="400" rows="2" placeholder="例如：用 n=1 复现后，确认循环漏了最后一个元素" /></label>
-              <p class="fineprint">只有你填的已确认错因才会用于错因统计和周计划，AI 草稿不会填这项。</p>
-              <button class="button primary" :disabled="busy || !journalReady" type="submit">保存并结束</button>
-            </form>
+            <ol class="hints-list">
+              <li v-for="(item, index) in detail.practice.hints" :key="index">{{ item.text }}</li>
+            </ol>
+          </section>
+
+          <!-- Analysis History Timeline -->
+          <section v-if="reports.length" class="panel studio-card">
+            <div class="card-head">
+              <h2>陪练记录</h2>
+              <span class="mono muted small-text">{{ reports.length }} 条</span>
+            </div>
+            <div class="report-history-list">
+              <button
+                v-for="r in reports"
+                :key="r.id"
+                type="button"
+                class="report-history-item"
+                :class="{ active: !transient && currentReport?.id === r.id }"
+                @click="showReport(r.id)"
+              >
+                <strong>{{ labelReport(r) }}</strong>
+                <span class="mono">{{ new Date(r.at).toLocaleTimeString() }}</span>
+              </button>
+            </div>
           </section>
         </aside>
+
+        <!-- RIGHT COLUMN: Segmented 3-Tab Immersive Workbench -->
+        <section class="studio-right-col">
+          <div class="workspace-seg-bar" role="tablist" aria-label="单题陪练功能切换">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeWorkspaceTab === 'coach'"
+              :class="{ active: activeWorkspaceTab === 'coach' }"
+              @click="activeWorkspaceTab = 'coach'"
+            >
+              <HelpCircle :size="14" />01 · 卡点求助
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeWorkspaceTab === 'stress'"
+              :class="{ active: activeWorkspaceTab === 'stress' }"
+              @click="activeWorkspaceTab = 'stress'"
+            >
+              <FlaskConical :size="14" />02 · 对拍与压测
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeWorkspaceTab === 'review'"
+              :class="{ active: activeWorkspaceTab === 'review' }"
+              @click="activeWorkspaceTab = 'review'"
+            >
+              <MessageSquare :size="14" />03 · 复盘结束
+              <span v-if="accepted && !detail.practice.finishedAt" class="tab-ac-dot">AC</span>
+            </button>
+          </div>
+
+          <!-- TAB 1: Coach & Obstacle Analysis -->
+          <div v-if="activeWorkspaceTab === 'coach'" class="panel studio-card">
+            <template v-if="!detail.practice.finishedAt">
+              <div class="coach-intro-row">
+                <div>
+                  <h2>读题与卡点求助</h2>
+                  <p class="muted small-text">粘贴相关代码片段即可按行号定位排查，支持阶梯提示与追问。</p>
+                </div>
+                <div class="coach-quick-btns">
+                  <button
+                    v-if="aiConfigured"
+                    class="button outline compact-btn"
+                    type="button"
+                    :disabled="busy"
+                    @click="analyze('statement')"
+                  >
+                    <Sparkles :size="13" />{{ analyzing && explaining ? '讲解中…' : 'AI 解释题面' }}
+                  </button>
+                  <button
+                    class="button outline compact-btn"
+                    :disabled="busy || detail.practice.hints.length >= 3"
+                    type="button"
+                    @click="hint"
+                  >
+                    <Lightbulb :size="13" />{{ detail.practice.hints.length ? '下一条提示' : '要一条提示' }}
+                  </button>
+                </div>
+              </div>
+
+              <form class="practice-form" @submit.prevent="analyze('obstacle')">
+                <div class="kind-pills" role="radiogroup" aria-label="卡点类型">
+                  <button
+                    v-for="item in kinds"
+                    :key="item.key"
+                    type="button"
+                    class="kind-pill"
+                    :class="{ chosen: kind === item.key }"
+                    @click="kind = item.key"
+                  >
+                    {{ item.label }}
+                  </button>
+                </div>
+
+                <label class="field-stack">
+                  <span>卡点描述</span>
+                  <textarea
+                    v-model="obstacle"
+                    maxlength="1000"
+                    rows="2"
+                    placeholder="例：只有最后一个元素符合条件时，我的二分却返回了 -1。"
+                  />
+                </label>
+
+                <div class="field-stack">
+                  <div class="code-field-head">
+                    <span>代码片段（可选 · 带行号定位）</span>
+                    <button
+                      v-if="snippet.trim()"
+                      type="button"
+                      class="text-button"
+                      @click="sendToRunner()"
+                    >
+                      <Terminal :size="12" />带这段代码去本地对拍 →
+                    </button>
+                  </div>
+                  <CodeEditor
+                    ref="snippetEditorRef"
+                    v-model="snippet"
+                    :rows="8"
+                    :maxlength="4000"
+                    :highlight-line="highlightedLine"
+                    language="C++ / 片段"
+                    placeholder="// 只粘贴与你当前卡点相关的核心代码片段"
+                  />
+                </div>
+
+                <div class="form-toggles">
+                  <label v-if="aiConfigured" class="check-inline">
+                    <input type="checkbox" v-model="useModel" />
+                    <span>叠加 AI 语义分析（发送题面、卡点描述和所贴代码）</span>
+                  </label>
+                  <label class="check-inline">
+                    <input type="checkbox" v-model="keepCode" />
+                    <span>在本机浏览器暂存代码草稿</span>
+                  </label>
+                </div>
+
+                <div class="form-submit-row">
+                  <button
+                    class="button primary"
+                    :disabled="busy || (!obstacle.trim() && !snippet.trim())"
+                    type="submit"
+                  >
+                    {{ busy && analyzing && !explaining ? '正在分析…' : '分析卡点' }}
+                  </button>
+                  <span v-if="draftStatus" class="muted small-text">{{ draftStatus }}</span>
+                </div>
+              </form>
+            </template>
+
+            <!-- Analysis Result Card -->
+            <div v-if="analysis" class="analysis-card" aria-live="polite">
+              <div class="analysis-meta">
+                <span class="coach-source-pill">
+                  {{
+                    analysis.engine === 'model'
+                      ? showingStatement
+                        ? 'AI 读题讲解'
+                        : 'AI 诊断'
+                      : showingStatement
+                        ? '未生成讲解'
+                        : analysis.fallback
+                          ? 'AI 回退 · 本地规则'
+                          : '本地规则检查'
+                  }}
+                </span>
+                <a
+                  v-if="analysis.statementUrl"
+                  class="text-button"
+                  :href="analysis.statementUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  题面：{{ analysis.statementSource === 'codeforces' ? 'Codeforces' : '洛谷镜像' }} ↗
+                </a>
+              </div>
+
+              <div class="analysis-section">
+                <h3>{{ showingStatement ? '题目在问什么' : '先检查这里' }}</h3>
+                <p>{{ analysis.diagnosis }}</p>
+              </div>
+
+              <div class="analysis-section">
+                <h3>{{ showingStatement && analysis.engine === 'model' ? '样例推演' : '你可以马上试' }}</h3>
+                <p>{{ analysis.nextCheck }}</p>
+              </div>
+
+              <div v-if="analysis.verification" class="verification-box">
+                <div class="verification-head">
+                  <h3>可验证线索与最小用例</h3>
+                  <button
+                    v-if="analysis.verification.line"
+                    type="button"
+                    class="line-jump-btn mono"
+                    @click="focusLine(analysis.verification.line)"
+                  >
+                    定位到第 {{ analysis.verification.line }} 行
+                  </button>
+                </div>
+                <p v-if="analysis.verification.constraint" class="small-text">
+                  <strong>题面约束：</strong>{{ analysis.verification.constraint }}
+                </p>
+                <p v-if="analysis.verification.estimate" class="small-text">
+                  <strong>操作量估算：</strong>{{ analysis.verification.estimate }}
+                </p>
+
+                <template v-for="(example, index) in [analysis.verification.candidate, analysis.verification.sample]" :key="index">
+                  <div v-if="example" class="verification-case-card">
+                    <div class="vcase-head">
+                      <strong>
+                        {{ example.source === 'model' ? 'AI 拟最小用例（建议实跑核对）' : '公开题面样例' }}
+                      </strong>
+                      <button
+                        type="button"
+                        class="button primary compact-btn"
+                        @click="sendExampleToRunner(example)"
+                      >
+                        <Terminal :size="12" />一键送到对拍台跑测
+                      </button>
+                    </div>
+                    <div class="sample-io-pair">
+                      <div>
+                        <small>输入</small>
+                        <pre class="mono">{{ example.input }}</pre>
+                      </div>
+                      <div>
+                        <small>预期输出</small>
+                        <pre class="mono">{{ example.expected }}</pre>
+                      </div>
+                    </div>
+                    <p class="muted small-text">{{ example.reason }}</p>
+                  </div>
+                </template>
+              </div>
+
+              <div v-if="analysis.findings.length" class="findings-block">
+                <h3>代码线索（点击行号定位）</h3>
+                <ul class="findings-list">
+                  <li v-for="(finding, index) in analysis.findings" :key="index">
+                    <button type="button" class="line-jump-btn mono" @click="focusLine(finding.line)">
+                      L{{ finding.line }}
+                    </button>
+                    <span>{{ finding.observation }}</span>
+                  </li>
+                </ul>
+              </div>
+
+              <div v-if="!transient && currentReport" class="followup-block">
+                <div class="followup-actions">
+                  <button
+                    v-if="previousReport"
+                    class="text-button"
+                    type="button"
+                    :disabled="busy"
+                    @click="showReport(previousReport.id)"
+                  >
+                    查看上一条
+                  </button>
+                  <button
+                    v-if="aiConfigured && !detail.practice.finishedAt && followParent !== currentReport.id"
+                    class="button outline compact-btn"
+                    type="button"
+                    :disabled="busy"
+                    @click="openFollowUp(currentReport)"
+                  >
+                    <Send :size="12" />接着这条追问
+                  </button>
+                </div>
+
+                <form
+                  v-if="aiConfigured && !detail.practice.finishedAt && followParent === currentReport.id"
+                  class="followup-form"
+                  @submit.prevent="sendFollowUp"
+                >
+                  <textarea
+                    ref="followBox"
+                    v-model="followQuestion"
+                    rows="2"
+                    maxlength="1000"
+                    placeholder="例如：边界 n=1 时我的转移方程为什么会越界？"
+                  />
+                  <div class="followup-actions">
+                    <button class="button primary compact-btn" type="submit" :disabled="busy || !followQuestion.trim()">
+                      {{ followBusy ? '回答中…' : '发送追问' }}
+                    </button>
+                    <button
+                      class="text-button"
+                      type="button"
+                      :disabled="busy"
+                      @click="followParent = ''; followQuestion = ''"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 2: Differential Stress Testing & Counterexample Lab -->
+          <div v-if="activeWorkspaceTab === 'stress' && detail" class="stress-tab-stack">
+            <div class="panel runner-bridge-banner">
+              <div>
+                <strong>想用本机 g++ / Python 毫秒级跑样例？</strong>
+                <p class="muted small-text">可直接把本题题号、代码片段和样例带进右侧本地对拍抽屉；下方支持 Docker 隔离压测。</p>
+              </div>
+              <button type="button" class="button primary compact-btn" @click="sendToRunner()">
+                <Terminal :size="13" />打开本机极速跑测
+              </button>
+            </div>
+
+            <CounterexampleLab
+              v-if="detail.problem.id === 'CF-706-B'"
+              :task-id="taskId"
+              :username="username"
+              :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'"
+              @practice="emit('practice', $event)"
+            />
+
+            <div class="panel studio-card">
+              <StressWorkbench
+                embedded
+                :task-id="taskId"
+                :username="username"
+                :problem-code="detail.problem.code"
+                :problem-title="detail.problem.title"
+                :problem-url="detail.problem.url"
+                :ai-configured="aiConfigured"
+                :initial-open="true"
+                @send-to-runner="emit('send-to-runner', $event)"
+              />
+            </div>
+          </div>
+
+          <!-- TAB 3: Unified Low-Friction Review & Finish -->
+          <div v-if="activeWorkspaceTab === 'review' && detail" class="panel studio-card">
+            <template v-if="detail.practice.finishedAt">
+              <div class="card-head">
+                <h2><CheckCircle2 :size="18" class="text-green" />{{ recovered ? '已有一份保存的复盘' : '复盘已归档' }}</h2>
+              </div>
+
+              <div v-if="recovered" class="notice">
+                <span>检测到本机仍有未提交草稿，未覆盖已保存复盘。</span>
+                <button class="text-button" type="button" @click="clearDraft(); recovered = false">丢弃本机副本</button>
+              </div>
+
+              <div class="finished-summary-pills">
+                <span class="badge-chip success">
+                  {{ detail.practice.verdict === 'accepted' ? '已通过' : detail.practice.verdict === 'not_passed' ? '未通过' : '待确认' }}
+                </span>
+                <span class="badge-chip">
+                  {{ detail.practice.assistance === 'used' ? '使用过帮助' : detail.practice.assistance === 'none' ? '独立完成' : '独立性待确认' }}
+                </span>
+              </div>
+
+              <div v-if="detail.savedReview" class="analysis-card">
+                <div v-if="detail.savedReview.confirmedCause" class="analysis-section">
+                  <h3>已确认错因</h3>
+                  <p>{{ detail.savedReview.confirmedCause }}</p>
+                </div>
+                <div v-if="detail.savedReview.mistakeNote" class="analysis-section">
+                  <h3>待核对的问题</h3>
+                  <p>{{ detail.savedReview.mistakeNote }}</p>
+                </div>
+                <div v-if="detail.savedReview.nextCheck" class="analysis-section">
+                  <h3>下次检查清单</h3>
+                  <p>{{ detail.savedReview.nextCheck }}</p>
+                </div>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="coach-intro-row">
+                <div>
+                  <h2><BookOpen :size="16" />训练复盘与归档</h2>
+                  <p class="muted small-text">点选错因芯片或一键生成复盘草稿，将本次经验沉淀进能力画像与教练记忆。</p>
+                </div>
+                <button
+                  class="button outline compact-btn"
+                  type="button"
+                  :disabled="busy || syncStatus === 'running'"
+                  @click="draftReview"
+                >
+                  <Sparkles :size="13" />{{ suggesting ? '生成中…' : aiConfigured ? 'AI 生成复盘草稿' : '从记录生成草稿' }}
+                </button>
+              </div>
+
+              <div v-if="reviewSuggestion" class="analysis-card">
+                <p v-if="reviewSuggestion.engine === 'no_evidence'" class="muted small-text">
+                  目前还没有陪练分析或同步提交记录，先分析一次卡点或同步 CF 后再生成草稿。
+                </p>
+                <template v-else>
+                  <div class="analysis-meta">
+                    <span class="coach-source-pill">
+                      {{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : '本地规则草稿' }}
+                    </span>
+                    <button
+                      class="button primary compact-btn"
+                      type="button"
+                      :disabled="!canInsertSuggestion || busy"
+                      @click="insertSuggestion"
+                    >
+                      填入下方空白项
+                    </button>
+                  </div>
+                  <p class="small-text"><strong>待核对问题：</strong>{{ reviewSuggestion.mistakeNote }}</p>
+                  <p class="small-text"><strong>下次检查：</strong>{{ reviewSuggestion.nextCheck }}</p>
+                </template>
+              </div>
+
+              <form class="practice-form" @submit.prevent="finish">
+                <div class="review-two-col">
+                  <div v-if="accepted" class="accepted-banner">
+                    <CheckCircle2 :size="15" />本次 CF 提交已确认 AC
+                  </div>
+                  <label v-else class="field-stack">
+                    <span>做题结果（自报）</span>
+                    <select v-model="result" required>
+                      <option disabled value="">请选择</option>
+                      <option value="accepted">已通过 (AC)</option>
+                      <option value="not_passed">尚未通过</option>
+                      <option value="unknown">暂不确定</option>
+                    </select>
+                  </label>
+
+                  <label class="field-stack">
+                    <span>外部帮助情况</span>
+                    <select v-model="externalHelp" required>
+                      <option disabled value="">请选择</option>
+                      <option value="none">未看题解 / 独立完成</option>
+                      <option value="used">参考了题解或其他帮助</option>
+                      <option value="unknown">无法确认</option>
+                    </select>
+                  </label>
+                </div>
+
+                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length" class="muted small-text">
+                  本页已记录使用过站内提示/分析，系统会自动区分独立完成与有帮助通过。
+                </p>
+
+                <label class="field-stack">
+                  <span>实际练习用时（分钟）</span>
+                  <input v-model.number="minutes" type="number" min="1" max="600" required />
+                </label>
+
+                <div class="field-stack">
+                  <span>快捷错因标签（点选写入「已确认错因」，用于能力画像统计）</span>
+                  <div class="quick-mistake-chips">
+                    <button
+                      v-for="chip in QUICK_MISTAKES"
+                      :key="chip"
+                      type="button"
+                      class="mistake-chip"
+                      :class="{ selected: hasQuickChip(chip) }"
+                      @click="toggleQuickChip(chip)"
+                    >
+                      <Check v-if="hasQuickChip(chip)" :size="12" />{{ chip }}
+                    </button>
+                  </div>
+                </div>
+
+                <label class="field-stack">
+                  <span>已确认错因（选填）</span>
+                  <textarea
+                    v-model="confirmedCause"
+                    maxlength="400"
+                    rows="2"
+                    placeholder="点选上方标签，或补充具体定位到的错因"
+                  />
+                </label>
+
+                <div class="review-two-col">
+                  <label class="field-stack">
+                    <span>待核对问题（选填）</span>
+                    <textarea v-model="mistakeNote" maxlength="400" rows="2" />
+                  </label>
+                  <label class="field-stack">
+                    <span>下次检查清单（选填）</span>
+                    <textarea v-model="note" maxlength="1500" rows="2" />
+                  </label>
+                </div>
+
+                <button class="button primary full-width" :disabled="busy || !journalReady" type="submit">
+                  保存复盘并结束本次陪练
+                </button>
+              </form>
+            </template>
+          </div>
+        </section>
       </div>
     </template>
   </div>
 </template>
 
 <style scoped>
-.practice-page { display:grid; gap:1rem; max-width:69rem; margin:0 auto; }
-.back-link { justify-self:start; }
-.practice-hero { display:flex; align-items:center; justify-content:space-between; gap:1.25rem; padding:1.25rem 1.5rem; }
-.practice-hero h1 { margin:.45rem 0; overflow-wrap:anywhere; }
-.practice-meta { display:flex; gap:.55rem; flex-wrap:wrap; margin-top:.65rem; }
-.practice-meta span,.coach-source { display:inline-block; border-radius:2rem; padding:.25rem .65rem; background:#edf3ff; color:#254684; font-size:.78rem; font-weight:600; }
-.practice-columns { display:grid; grid-template-columns:minmax(0,1fr) minmax(15rem,21rem); align-items:start; gap:1rem; }
-.practice-sidebar { display:grid; gap:1rem; min-width:0; }
-.practice-card { padding:1.15rem 1.3rem; min-width:0; }
-.practice-coach { border-top:3px solid #3867dc; }
-.practice-title h2 { margin:.35rem 0; }
-.practice-title p,.fineprint,.practice-hero p { margin:.35rem 0 .75rem; color:#526277; }
-.practice-fields { display:grid; gap:.85rem; }
-.practice-fields label:not(.model-choice):not(.kind-picker label) { display:grid; gap:.35rem; }
-.practice-fields select,.practice-fields input[type="number"],.practice-fields textarea { width:100%; }
-.practice-fields .code-input { font-family:Consolas,monospace; }
-.practice-actions { display:flex; align-items:center; flex-wrap:wrap; gap:.8rem; }
-.kind-picker { display:flex; gap:.4rem; flex-wrap:wrap; padding:0; border:0; margin:0; }
-.kind-picker legend { margin-bottom:.45rem; font-weight:600; }
-.kind-picker label { display:flex; align-items:center; gap:.35rem; padding:.4rem .65rem; border:1px solid #d6deeb; border-radius:.55rem; cursor:pointer; }
-.kind-picker .chosen { border-color:#426ada; background:#edf3ff; }
-.model-choice { display:flex; align-items:flex-start; gap:.55rem; }
-.practice-fields .model-choice input[type="checkbox"] { width:1rem; min-width:1rem; height:1rem; min-height:0; margin:.18rem 0 0; padding:0; flex:none; }
-.statement-action { display:flex; flex-wrap:wrap; align-items:center; gap:.45rem .75rem; margin:.65rem 0 1rem; }
-.statement-action small,.statement-source { font-size:.8rem; color:#526277; }
-.statement-source { margin-left:.55rem; }
-.practice-history { margin-top:1.15rem; }
-.practice-history label { display:grid; gap:.35rem; font-weight:600; }
-.practice-history select { width:100%; font-weight:400; }
-.practice-history small { color:#526277; }
-.fineprint { font-size:.85rem; }
-.coach-result { background:#f5f8ff; border:1px solid #dce6ff; border-radius:.75rem; margin-top:1rem; padding:1rem; overflow-wrap:anywhere; }
-.coach-result h3 { margin:.55rem 0 .25rem; font-size:1rem; }
-.coach-result p { margin:.35rem 0 .65rem; }
-.coach-result ol,.coach-result ul { padding-left:1.2rem; }
-.verification,.follow-up { border-top:1px solid #dce6ff; margin-top:.85rem; padding-top:.7rem; }
-.verification-case { margin-top:.65rem; }
-.verification-io { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.55rem; }
-.verification-io pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:.25rem 0; padding:.5rem; background:white; border-radius:.35rem; }
-.follow-up,.follow-up form { display:grid; gap:.5rem; }
-.follow-up > button { justify-self:start; }
-@media(max-width:480px) { .verification-io { grid-template-columns:1fr; } }
-.submission-list { list-style:none; padding:0; }
-.submission-list li { display:flex; justify-content:space-between; gap:.5rem; border-bottom:1px solid #e4eaf3; padding:.45rem 0; }
-.submission-list time { white-space:nowrap; }
-.review-actions { display:flex; flex-wrap:wrap; align-items:center; gap:.65rem; }
-.review-suggestion .verdict-trail { color:#254684; }
-.review-suggestion .fineprint { margin-top:.5rem; }
-.review-form { margin-top:.85rem; }
-.practice-alert { background:#fff2f0; padding:.7rem .9rem; border-radius:.55rem; }
-@media(max-width:880px) { .practice-columns { grid-template-columns:minmax(0,1fr); } }
-@media(max-width:540px) { .practice-hero { flex-direction:column; align-items:flex-start; } }
+.practice-studio {
+  display: grid;
+  gap: 16px;
+  max-width: 1180px;
+  margin: 0 auto;
+  animation: fadeSlideIn 0.24s ease;
+}
+.studio-breadcrumb-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.back-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 99px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.back-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.timer-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.timer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 99px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.timer-pill.pomodoro {
+  border-color: rgba(234, 88, 12, 0.35);
+  color: #c2410c;
+}
+.timer-pill.paused {
+  opacity: 0.68;
+}
+.timer-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+.timer-mode-btn:hover {
+  color: var(--ink);
+}
+.practice-hero-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 20px 24px;
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+.hero-left {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.hero-left h1 {
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.hero-reason {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+.hero-badges {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.badge-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 650;
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  color: var(--ink-soft);
+}
+.badge-chip.dark {
+  background: var(--accent);
+  color: var(--accent-ink, #ffffff);
+  border-color: transparent;
+}
+.badge-chip.success {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.3);
+  color: #15803d;
+}
+.hero-right-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.practice-studio-grid {
+  display: grid;
+  grid-template-columns: minmax(270px, 340px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.studio-left-col,
+.studio-right-col,
+.stress-tab-stack {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+.studio-card {
+  padding: 18px 20px;
+  display: grid;
+  gap: 14px;
+}
+.card-head,
+.coach-intro-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.card-head h2,
+.coach-intro-row h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15.5px;
+  font-weight: 750;
+}
+.coach-quick-btns {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.workspace-seg-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+.workspace-seg-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--muted);
+}
+.workspace-seg-bar button.active {
+  background: var(--accent);
+  color: var(--accent-ink, #ffffff);
+  box-shadow: var(--shadow-sm);
+}
+.tab-ac-dot {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: #22c55e;
+  color: #ffffff;
+}
+.sample-cards-list {
+  display: grid;
+  gap: 10px;
+}
+.sample-mini-card {
+  padding: 10px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: grid;
+  gap: 6px;
+}
+.sample-mini-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.sample-mini-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.accent-link {
+  color: #0284c7;
+  font-weight: 650;
+}
+.sample-io-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.sample-io-pair small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.sample-io-pair pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 150px;
+  overflow: auto;
+}
+.statement-text-box {
+  max-height: 280px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  color: var(--ink-soft);
+}
+.submission-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.submission-timeline li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.submission-timeline li.ac {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.08);
+}
+.verdict-pill {
+  font-weight: 700;
+}
+.hints-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.report-history-list {
+  display: grid;
+  gap: 6px;
+}
+.report-history-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  text-align: left;
+  font-size: 12.5px;
+}
+.report-history-item.active {
+  border-color: var(--ink);
+  background: var(--accent-soft);
+}
+.practice-form {
+  display: grid;
+  gap: 12px;
+}
+.kind-pills {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.kind-pill {
+  padding: 6px 12px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.kind-pill.chosen {
+  background: var(--accent);
+  color: var(--accent-ink, #ffffff);
+  border-color: var(--accent);
+}
+.field-stack {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+.code-field-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.form-toggles {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.check-inline input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+}
+.form-submit-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.analysis-card {
+  display: grid;
+  gap: 12px;
+  padding: 15px;
+  border-radius: 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-strong);
+}
+.analysis-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.coach-source-pill {
+  padding: 3px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(59, 130, 246, 0.14);
+  color: #1d4ed8;
+}
+.analysis-section {
+  display: grid;
+  gap: 4px;
+}
+.analysis-section h3 {
+  font-size: 13.5px;
+  font-weight: 750;
+  color: var(--ink);
+}
+.analysis-section p {
+  font-size: 13.5px;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+}
+.verification-box {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.verification-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.verification-head h3 {
+  font-size: 13.5px;
+  font-weight: 750;
+}
+.line-jump-btn {
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  font-size: 12px;
+  font-weight: 700;
+}
+.line-jump-btn:hover {
+  background: rgba(245, 158, 11, 0.28);
+}
+.verification-case-card {
+  display: grid;
+  gap: 8px;
+  padding: 11px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.vcase-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+.findings-block {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.findings-block h3 {
+  font-size: 13px;
+  font-weight: 750;
+}
+.findings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.findings-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.followup-block {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.followup-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.followup-form {
+  display: grid;
+  gap: 8px;
+}
+.runner-bridge-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+}
+.review-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.accepted-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(22, 163, 74, 0.1);
+  border: 1px solid rgba(22, 163, 74, 0.3);
+  color: #15803d;
+  font-size: 13px;
+  font-weight: 700;
+}
+.finished-summary-pills {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.text-green {
+  color: #16a34a;
+}
+.practice-skeleton-wrap {
+  display: grid;
+  gap: 16px;
+}
+.sk-hero {
+  height: 112px;
+  border-radius: var(--radius-panel);
+}
+.sk-col {
+  height: 260px;
+  border-radius: var(--radius-panel);
+}
+.sk-col.tall {
+  height: 420px;
+}
+.sk-text {
+  height: 120px;
+  border-radius: 10px;
+}
+@media (max-width: 900px) {
+  .practice-studio-grid {
+    grid-template-columns: 1fr;
+  }
+  .review-two-col {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 560px) {
+  .workspace-seg-bar {
+    grid-template-columns: 1fr;
+  }
+  .sample-io-pair {
+    grid-template-columns: 1fr;
+  }
+}
 </style>
