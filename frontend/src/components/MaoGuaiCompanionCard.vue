@@ -469,7 +469,7 @@ async function askHint() {
   background:radial-gradient(ellipse at 90% 10%,#15796877,transparent 55%),
     radial-gradient(circle,#d9fff524 1px,transparent 1.2px) 0 0 / 15px 15px,#152f39;
 }
-.floating-pet-row { display:flex; align-items:center; gap:8px; flex:1; }
+.floating-pet-row { display:flex; align-items:center; gap:8px; flex:1; width:100%; min-width:0; }
 .floating-sprite {
   flex-shrink: 0;
   filter: drop-shadow(0 12px 20px rgba(15, 23, 42, 0.14));
@@ -858,5 +858,10 @@ async function askHint() {
   .floating-bubble-pills {gap:3px;}
   .pet-pill {padding:6px;}
   .grow-stages {grid-template-columns:1fr 1fr;}
+}
+@container (max-width:285px) {
+  .floating-pet-row {flex-direction:column-reverse; align-items:flex-start; gap:6px;}
+  .floating-bubble {width:100%; max-width:100%; flex:auto;}
+  .pet-bag span {flex-wrap:wrap;}
 }
 </style>
