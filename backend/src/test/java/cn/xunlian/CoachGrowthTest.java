@@ -51,6 +51,7 @@ class CoachGrowthTest {
     @Autowired MockMvc http;
     @Autowired ObjectMapper json;
     @Autowired JdbcTemplate db;
+    @Autowired org.springframework.transaction.support.TransactionTemplate transactions;
 
     private record Student(MockHttpSession session, String name, long id) {}
     private Student student() throws Exception {
@@ -165,6 +166,148 @@ class CoachGrowthTest {
 
     private Observation claim(Student u, String cause) {
         return memories.list(u.id, false).stream().filter(o -> cause.equals(o.cause)).findFirst().orElseThrow();
+    }
+
+
+    @Test
+    void busyResponseDoesNotExposeSQLOrMisclassifyOtherDatabaseErrors() throws Exception {
+        var errors = new ApiErrors();
+        for (var reason : List.of(org.sqlite.SQLiteErrorCode.SQLITE_BUSY,
+                org.sqlite.SQLiteErrorCode.SQLITE_BUSY_SNAPSHOT, org.sqlite.SQLiteErrorCode.SQLITE_LOCKED)) {
+            var reply = errors.sqlite(new org.sqlite.SQLiteException("unsafe SQL or path", reason));
+            assertThat(reply.getStatusCode().value()).isEqualTo(503);
+            assertThat(reply.getHeaders().getFirst("Retry-After")).isEqualTo("1");
+            assertThat(reply.getBody().get("message")).contains("训练库暂时繁忙").doesNotContain("unsafe");
+        }
+        var other = new org.sqlite.SQLiteException("other", org.sqlite.SQLiteErrorCode.SQLITE_CONSTRAINT);
+        assertThatThrownBy(() -> errors.sqlite(other)).isSameAs(other);
+    }
+
+    @Test
+    void expiredWriterLockCannotPoisonTheNextTransactionOrPartiallySaveTheProfile() throws Exception {
+        Student user = student();
+        Snapshot before = store.snapshot(user.id);
+        Profile profile = before.workspace().profile;
+        int original = profile.level;
+        profile.level = original == 2100 ? 2200 : 2100;
+        profile.manualLevel = true;
+        Map<String, Object> change = Map.of("profile", profile, "revision", before.revision());
+        var dataSource = (com.zaxxer.hikari.HikariDataSource) Objects.requireNonNull(db.getDataSource());
+        try (var blocker = dataSource.getConnection()) {
+            blocker.setAutoCommit(false);
+            try (var hold = blocker.prepareStatement("UPDATE workspaces SET revision=revision WHERE user_id=?")) {
+                hold.setLong(1, user.id);
+                hold.executeUpdate();
+                var body = request(user.session, put("/api/profile"), change, 503);
+                assertThat(body.path("message").asText()).contains("训练库暂时繁忙");
+                assertThat(store.snapshot(user.id).workspace().profile.level).isEqualTo(original);
+            } finally {
+                blocker.rollback();
+                blocker.setAutoCommit(true);
+            }
+        }
+        // Borrow the entire pool so that a bad connection cannot hide behind a healthy one.
+        List<java.sql.Connection> connections = new ArrayList<>();
+        try {
+            for (int i = 0; i < dataSource.getMaximumPoolSize(); i++) {
+                var connection = dataSource.getConnection();
+                connections.add(connection);
+                assertThat(connection.getAutoCommit()).isTrue();
+            }
+        } finally {
+            for (var connection : connections) connection.close();
+        }
+        assertThat(store.snapshot(user.id).revision()).isEqualTo(before.revision());
+        request(user.session, put("/api/profile"), change, 200);
+        assertThat(store.snapshot(user.id).workspace().profile.level).isEqualTo(profile.level);
+        assertThat(store.snapshot(user.id).revision()).isEqualTo(before.revision() + 1);
+    }
+
+    @Test
+    void sqliteReadersStayAvailableWhileAnUnrelatedWriteWaitsForTheReview() throws Exception {
+        // A writes after reading its workspace. On a deferred WAL transaction B can commit
+        // between those steps, making A's snapshot impossible to upgrade even on different rows.
+        Student a = student(), b = student();
+        Snapshot old = store.snapshot(a.id);
+        long bRevision = store.snapshot(b.id).revision();
+        var pool = Executors.newFixedThreadPool(2);
+        var firstRead = new CountDownLatch(1);
+        var letFirstWrite = new CountDownLatch(1);
+        var secondAttempt = new CountDownLatch(1);
+        try {
+            Future<?> first = pool.submit(() -> transactions.executeWithoutResult(status -> {
+                Snapshot snap = store.snapshot(a.id);
+                firstRead.countDown();
+                try {
+                    if (!letFirstWrite.await(8, TimeUnit.SECONDS)) throw new AssertionError("writer not released");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                store.save(a.id, snap.revision(), snap.workspace());
+            }));
+            assertThat(firstRead.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(store.snapshot(b.id).revision()).isEqualTo(bRevision);
+            Future<?> second = pool.submit(() -> {
+                secondAttempt.countDown();
+                settings(b, 1900, 120, "");
+                return null;
+            });
+            assertThat(secondAttempt.await(3, TimeUnit.SECONDS)).isTrue();
+            // Wait at most 350 ms for the old broken interleaving. With IMMEDIATE the
+            // second writer is waiting, and we release the first transaction below.
+            try { second.get(350, TimeUnit.MILLISECONDS); } catch (TimeoutException expected) { }
+            letFirstWrite.countDown();
+            first.get(8, TimeUnit.SECONDS);
+            second.get(8, TimeUnit.SECONDS);
+            assertThat(store.snapshot(a.id).revision()).isEqualTo(old.revision() + 1);
+            assertThat(store.snapshot(b.id).revision()).isEqualTo(bRevision + 1);
+            request(a.session, put("/api/profile"), Map.of("revision", old.revision(), "profile", old.workspace().profile), 409);
+        } finally {
+            letFirstWrite.countDown();
+            pool.shutdownNow();
+            pool.awaitTermination(8, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void concurrentLearnersCanStartAndArchiveTheSameProblemWithDifferentCauses() throws Exception {
+        List<Student> group = List.of(student(), student(), student(), student());
+        var pool = Executors.newFixedThreadPool(group.size());
+        var start = new CyclicBarrier(group.size());
+        var archive = new CyclicBarrier(group.size());
+        try {
+            List<Future<?>> work = new ArrayList<>();
+            for (int i = 0; i < group.size(); i++) {
+                Student u = group.get(i);
+                int index = i;
+                work.add(pool.submit(() -> {
+                    settings(u, 1800 + index * 100, 120, "");
+                    Task task = add(u, "CF-1251-F");
+                    start.await(8, TimeUnit.SECONDS);
+                    request(u.session, post("/api/practice"), Map.of("taskId", task.id), 200);
+                    archive.await(8, TimeUnit.SECONDS);
+                    String topic = index % 2 == 0 ? "组合计数" : "多项式与FFT";
+                    var body = Map.of("result", "not_passed", "externalHelp", "none", "minutes", 30 + index,
+                            "confirmedCause", "边界", "confirmedTopic", topic);
+                    String finish = "/api/practice/" + task.id + "/finish";
+                    var saved = request(u.session, post(finish), body, 200);
+                    assertThat(request(u.session, post(finish), body, 200).at("/practice/feedbackId"))
+                            .isEqualTo(saved.at("/practice/feedbackId"));
+                    assertThat(deck(u).at("/tracks/0/topic").asText()).isEqualTo(topic);
+                    assertThat(deck(u).get("tracks")).hasSize(1);
+                    Snapshot s = store.snapshot(u.id);
+                    assertThat(s.workspace().feedback).hasSize(1);
+                    assertThat(s.workspace().feedback.get(0).minutes).isEqualTo(30 + index);
+                    assertThat(s.workspace().profile.level).isEqualTo(1800 + index * 100);
+                    return null;
+                }));
+            }
+            for (Future<?> f : work) f.get(25, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+            pool.awaitTermination(8, TimeUnit.SECONDS);
+        }
     }
 
     @Test
