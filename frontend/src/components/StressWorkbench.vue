@@ -114,6 +114,7 @@ const working = ref('')
 const error = ref('')
 const note = ref('')
 const status = ref<{ ready: boolean; message: string }>()
+const checkingDocker = ref(false)
 const job = ref<Job>()
 
 const active = computed(() => job.value?.status === 'queued' || job.value?.status === 'running')
@@ -130,6 +131,7 @@ const hasRequired = computed(
 const canRun = computed(
   () =>
     !locked.value &&
+    status.value?.ready !== false &&
     reviewed.value &&
     hasRequired.value &&
     (mode.value === 'stress' || !riskyOutput.value || compareOverride.value),
@@ -198,6 +200,7 @@ onUnmounted(() => {
 function initOnce() {
   if (initialized) return
   initialized = true
+  void probe()
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? '[]')
     if (Array.isArray(saved)) {
@@ -224,10 +227,17 @@ onMounted(() => {
   if (props.initialOpen || props.embedded) initOnce()
 })
 
-function probe() {
-  return run('检查环境', async () => {
+// Docker 检查可能较慢，不占用编辑器和 AI 起草的操作锁。
+async function probe() {
+  if (checkingDocker.value) return
+  checkingDocker.value = true
+  try {
     status.value = await api(root + '/readiness')
-  })
+  } catch (e) {
+    status.value = { ready: false, message: e instanceof Error ? e.message : '无法检查 Docker 环境' }
+  } finally {
+    checkingDocker.value = false
+  }
 }
 
 async function readSource() {
@@ -433,8 +443,8 @@ function sendExampleToRunner() {
         </div>
 
         <div class="stress-toolbar">
-          <button class="button outline compact-btn" type="button" :disabled="locked" @click="probe">
-            <ShieldCheck :size="13" />检查 Docker 环境
+          <button class="button outline compact-btn" type="button" :disabled="locked || checkingDocker" @click="probe">
+            <ShieldCheck :size="13" />{{ checkingDocker ? '检查中…' : '检查 Docker 环境' }}
           </button>
           <button
             v-if="problemCode === '706B' && editorEmpty"
@@ -475,6 +485,7 @@ function sendExampleToRunner() {
       <div v-if="working" class="stress-banner info" role="status">{{ working }}…</div>
       <div v-if="status" class="stress-banner" :class="status.ready ? 'ok' : 'warn'" role="status">
         {{ status.message }}
+        <span v-if="!status.ready">仅隔离运行受限。环境就绪后，请点击“检查 Docker 环境”重新检测。</span>
       </div>
       <div v-if="error" class="stress-banner error" role="alert">{{ error }}</div>
       <div v-if="note" class="stress-banner info" role="status">{{ note }}</div>

@@ -578,20 +578,17 @@ function analyze(mode: 'statement' | 'obstacle') {
 function sendFollowUp() {
   const parentId = followParent.value
   const text = followQuestion.value.trim()
-  if (!parentId || !text) return
+  if (!parentId || !text || !props.aiConfigured) return
   return run('追问', async () => {
     followBusy.value = true
     try {
       const reply = await coach.value.follow(parentId, text, attachFollowCode.value ? snippet.value : undefined)
       detail.value = reply.view
-      if (followParent.value === parentId && followQuestion.value.trim() === text) {
+      if (reply.reportId && followParent.value === parentId && followQuestion.value.trim() === text) {
+        showReport(reply.reportId)
+        highlightedLine.value = reply.verification?.line ?? null
         followQuestion.value = ''
         followParent.value = ''
-        if (reply.reportId) {
-          selectedReport.value = reply.reportId
-          transient.value = undefined
-          highlightedLine.value = reply.verification?.line ?? null
-        }
       }
     } finally {
       followBusy.value = false
@@ -1182,7 +1179,7 @@ onUnmounted(() => {
                     这次追问附上编辑器里的代码
                   </label>
                   <div class="followup-actions">
-                    <button class="button primary compact-btn" type="submit" :disabled="busy || !followQuestion.trim()">
+                    <button class="button primary compact-btn" type="submit" :disabled="busy || !aiConfigured || !followQuestion.trim()">
                       {{ followBusy ? '回答中…' : '发送追问' }}
                     </button>
                     <button

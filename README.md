@@ -112,6 +112,13 @@ $env:SMOKE_CF = '1'
 node scripts/smoke.mjs
 ```
 
+单题陪练的浏览器测试使用独立测试账号和本机模拟模型。先在单独的工作目录启动新构建的 JAR，再将 `SMOKE_BASE_URL` 指向该实例。测试默认使用已安装的 Edge，设置 `BROWSER_CHANNEL=chrome` 可以使用 Chrome。
+
+```powershell
+$env:SMOKE_BASE_URL = 'http://127.0.0.1:18973'
+npm --prefix frontend run test:practice
+```
+
 当前验收证据见 `docs/验收记录.md`。该记录区分已执行检查和后续需要验证的内容。
 
 ## 接口一览
