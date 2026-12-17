@@ -1,7 +1,5 @@
 package cn.xunlian;
 
-import org.springframework.stereotype.Service;
-
 import java.time.Instant;
 import java.util.*;
 
@@ -13,8 +11,8 @@ import static cn.xunlian.Models.*;
  * - 投喂小鱼干增加经验与元气，驱动 4 阶段形象进化与 CF 配色气球解锁
  * - 桌面端与 Web 主台共享同一只毛怪状态
  */
-@Service
-public class PetService {
+public final class PetService {
+    private PetService() {}
     public static final int EXP_PER_FISH = 20;
     public static final int ENERGY_PER_FISH = 25;
     private static final int MAX_LOGS = 12;
@@ -39,12 +37,11 @@ public class PetService {
             new StageInfo(4, "区域赛毛怪王", "加冕迷你金冠与代码符文光环", 10, null)
     );
 
-    public static PetState ensure(Workspace workspace) {
-        if (workspace.pet == null) {
-            workspace.pet = new PetState();
-        }
-        PetState pet = workspace.pet;
-        if (pet.rewardedProblemIds == null) pet.rewardedProblemIds = new ArrayList<>();
+    private static PetState ensure(PetState pet) {
+        if (pet.rewardedProblemIds == null) pet.rewardedProblemIds = new LinkedHashSet<>();
+        if (pet.bonusKeys == null) pet.bonusKeys = new LinkedHashSet<>();
+        pet.snacks = Math.max(0, pet.snacks);
+        pet.stars = Math.max(0, pet.stars);
         if (pet.recentLogs == null) pet.recentLogs = new ArrayList<>();
         pet.theme = "light";
         if (pet.level < 1) pet.level = 1;
@@ -121,97 +118,89 @@ public class PetService {
         return 1;
     }
 
-    public static int rewardForSolve(Workspace workspace, Problem problem, String fallbackProblemId,
-                                     String sourceLabel, boolean solved, boolean hasReviewNotes) {
-        PetState pet = ensure(workspace);
-        String key = problem != null && problem.id != null ? problem.id : Objects.toString(fallbackProblemId, "").trim();
-        if (key.isEmpty()) return 0;
+    public record Rewards(int fish, int snacks, int stars) {}
 
-        String label = problem != null && problem.code != null && !problem.code.isBlank()
-                ? (problem.platform != null ? problem.platform + " " : "") + problem.code
-                : key;
-
-        int earned = 0;
-        String now = Instant.now().toString();
-
-        if (solved && !pet.rewardedProblemIds.contains(key)) {
-            int baseFish = fishForProblem(problem);
-            pet.rewardedProblemIds.add(key);
-            pet.fish += baseFish;
-            pet.totalFishEarned += baseFish;
-            earned += baseFish;
-            appendLog(pet, new PetLog("earn", baseFish, 0, sourceLabel + " " + label, now));
-        }
-
-        String noteKey = "note:" + key;
-        if (hasReviewNotes && !pet.rewardedProblemIds.contains(noteKey)) {
-            pet.rewardedProblemIds.add(noteKey);
-            pet.fish += 1;
-            pet.totalFishEarned += 1;
-            earned += 1;
-            appendLog(pet, new PetLog("earn", 1, 0, "认真复盘奖励 · " + label, now));
-        }
-        return earned;
+    static int rewardForSolve(PetState pet, Problem problem, String key, String source) {
+        ensure(pet);
+        if (key == null || key.isBlank() || !pet.rewardedProblemIds.add(key)) return 0;
+        int fish = fishForProblem(problem);
+        pet.fish += fish;
+        pet.totalFishEarned += fish;
+        String code = problem == null ? key : problem.platform + " " + problem.code;
+        appendLog(pet, new PetLog("earn", fish, 0, source + " · " + code, Instant.now().toString()));
+        return fish;
     }
 
-    public static int rewardForCfSync(Workspace workspace, Set<String> newlySolved, boolean initialSync,
+    static int bonus(PetState pet, String key, String reason, boolean star) {
+        if (!pet.bonusKeys.add(key)) return 0;
+        PetLog log = new PetLog("earn", 0, 0, reason, Instant.now().toString());
+        if (star) {
+            pet.stars++;
+            log.deltaStars = 1;
+        } else {
+            pet.snacks++;
+            log.deltaSnacks = 1;
+        }
+        appendLog(pet, log);
+        return 1;
+    }
+
+    public static Rewards review(PetState pet, Problem problem, Feedback feedback, boolean verified) {
+        ensure(pet);
+        String code = problem == null ? feedback.problemId : problem.code;
+        int fish = "stuck".equals(feedback.outcome) ? 0 : rewardForSolve(pet, problem, feedback.problemId, "完成训练");
+        boolean recorded = List.of(Objects.toString(feedback.mistakeNote, ""), Objects.toString(feedback.confirmedCause, ""),
+                Objects.toString(feedback.editorialNotes, ""), Objects.toString(feedback.note, "")).stream()
+                .anyMatch(text -> text.codePoints().filter(Character::isLetterOrDigit).limit(2).count() >= 2);
+        int snacks = recorded && !pet.rewardedProblemIds.contains("note:" + feedback.problemId)
+                ? bonus(pet, "review:" + feedback.id, "认真复盘 · " + code, false) : 0;
+        int stars = verified ? bonus(pet, "retest:" + feedback.problemId, "独立复测 · " + code, true) : 0;
+        return new Rewards(fish, snacks, stars);
+    }
+
+    public static int rewardForCfSync(PetState pet, Set<String> newlySolved, boolean initialSync,
                                       Map<String, Problem> catalogById) {
         if (newlySolved == null || newlySolved.isEmpty()) return 0;
-        PetState pet = ensure(workspace);
-        String now = Instant.now().toString();
-        List<String> unrewarded = new ArrayList<>();
-        for (String pid : newlySolved) {
-            if (pid != null && !pid.isBlank() && !pet.rewardedProblemIds.contains(pid)) {
-                unrewarded.add(pid);
-            }
-        }
-        if (unrewarded.isEmpty()) return 0;
-
+        ensure(pet);
         if (initialSync) {
-            pet.rewardedProblemIds.addAll(unrewarded);
-            int bonus = Math.min(5, Math.max(1, unrewarded.size()));
-            pet.fish += bonus;
-            pet.totalFishEarned += bonus;
-            appendLog(pet, new PetLog("earn", bonus, 0, "CF 首次同步启航礼包（" + unrewarded.size() + " 题）", now));
-            return bonus;
+            pet.rewardedProblemIds.addAll(newlySolved);
+            return 0;
         }
-
-        int totalEarned = 0;
-        int cap = 15;
-        for (String pid : unrewarded) {
-            pet.rewardedProblemIds.add(pid);
-            if (totalEarned >= cap) continue;
-            Problem p = catalogById == null ? null : catalogById.get(pid);
-            int gain = Math.min(cap - totalEarned, fishForProblem(p));
-            if (gain <= 0) continue;
-            pet.fish += gain;
-            pet.totalFishEarned += gain;
-            totalEarned += gain;
-            String label = p != null && p.code != null ? "CF " + p.code : pid;
-            appendLog(pet, new PetLog("earn", gain, 0, "CF 同步新 AC · " + label, now));
+        int total = 0;
+        for (String id : newlySolved) {
+            total += rewardForSolve(pet, catalogById == null ? null : catalogById.get(id), id, "CF 新通过");
         }
-        return totalEarned;
+        return total;
     }
 
-    public static Map<String, Object> feed(Workspace workspace, int requestedCount) {
-        PetState pet = ensure(workspace);
-        int count = Math.max(1, Math.min(5, requestedCount));
-        if (pet.fish <= 0) {
+    public static Map<String, Object> feed(PetState pet, String item, int count) {
+        ensure(pet);
+        int remaining = switch (item) {
+            case "fish" -> pet.fish;
+            case "snack" -> pet.snacks;
+            case "star" -> pet.stars;
+            default -> throw new IllegalArgumentException("未知食物");
+        };
+        String label = "star".equals(item) ? "星果" : "snack".equals(item) ? "点心" : "小鱼干";
+        if (count < 1 || count > 5 || remaining < count) {
             Map<String, Object> empty = new LinkedHashMap<>();
             empty.put("ok", false);
-            empty.put("empty", true);
-            empty.put("message", "小鱼干罐头空啦！快去过一道题或写一份复盘给毛怪赚小鱼干吧～");
-            empty.put("pet", view(workspace));
+            empty.put("empty", remaining == 0);
+            empty.put("message", label + "库存不足，可先完成一道练习或复盘。");
+            empty.put("pet", view(pet));
             return empty;
         }
-        int actual = Math.min(count, pet.fish);
+        int actual = count;
         int oldLevel = pet.level;
         int oldStage = stageForLevel(oldLevel);
         Set<String> oldBalloons = new HashSet<>(unlockedBalloonIds(oldLevel));
 
-        int expGained = actual * EXP_PER_FISH;
-        pet.fish -= actual;
-        pet.totalFishFed += actual;
+        int expGained = actual * ("star".equals(item) ? 40 : "snack".equals(item) ? 10 : EXP_PER_FISH);
+        switch (item) {
+            case "fish" -> { pet.fish -= actual; pet.totalFishFed += actual; }
+            case "snack" -> pet.snacks -= actual;
+            case "star" -> pet.stars -= actual;
+        }
         pet.exp += expGained;
         pet.energy = Math.min(100, pet.energy + actual * ENERGY_PER_FISH);
         pet.lastFedAt = Instant.now().toString();
@@ -225,33 +214,19 @@ public class PetService {
                 .filter(id -> !oldBalloons.contains(id))
                 .toList();
 
-        String reason = actual > 1
-                ? "连喂 " + actual + " 条小鱼干"
-                : "投喂小鱼干";
-        if (evolved) {
-            reason += " · 进化为「" + stageInfo(newStage).name() + "」";
-        } else if (leveledUp) {
-            reason += " · 升至 Lv." + newLevel;
-        }
-        appendLog(pet, new PetLog("feed", -actual, expGained, reason, pet.lastFedAt));
-
-        String message;
-        if (evolved) {
-            StageInfo st = stageInfo(newStage);
-            message = "✨ 咔哧咔哧！毛怪进化成「" + st.name() + "」（Lv." + newLevel + "）啦！" + st.subtitle() + "！";
-        } else if (leveledUp) {
-            message = "🎉 吃饱升级！毛怪升到了 Lv." + newLevel + "，元气满格陪你冲下一发 AC！";
-            if (!newlyUnlockedBalloons.isEmpty()) {
-                String skinName = BALLOON_SKINS.stream()
-                        .filter(s -> s.id().equals(newlyUnlockedBalloons.get(0)))
-                        .map(BalloonSkin::name)
-                        .findFirst().orElse("新气球");
-                message += " 还解锁了「" + skinName + "」哦！";
-            }
-        } else {
-            message = actual > 1
-                    ? "咔哧咔哧！一口气炫了 " + actual + " 条香脆小鱼干，EXP +" + expGained + "，元气满满！"
-                    : "咔哧咔哧！好香的小鱼干，EXP +" + expGained + "！继续刷题投喂我呀～";
+        String reason = "投喂" + label + (actual > 1 ? " × " + actual : "");
+        if (evolved) reason += " · 进化为" + stageInfo(newStage).name();
+        else if (leveledUp) reason += " · 升至 Lv." + newLevel;
+        PetLog log = new PetLog("feed", "fish".equals(item) ? -actual : 0, expGained, reason, pet.lastFedAt);
+        if ("star".equals(item)) log.deltaStars = -actual;
+        if ("snack".equals(item)) log.deltaSnacks = -actual;
+        appendLog(pet, log);
+        String message = "吃掉" + label + "，经验 +" + expGained + "！";
+        if (leveledUp) message += "毛怪升到 Lv." + newLevel + "。";
+        if (evolved) message += "解锁「" + stageInfo(newStage).name() + "」！";
+        if (!newlyUnlockedBalloons.isEmpty()) {
+            message += "新外观 · " + BALLOON_SKINS.stream().filter(s -> newlyUnlockedBalloons.contains(s.id()))
+                    .map(BalloonSkin::name).collect(java.util.stream.Collectors.joining("、"));
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -266,12 +241,12 @@ public class PetService {
         out.put("newStage", newStage);
         out.put("newlyUnlockedBalloons", newlyUnlockedBalloons);
         out.put("message", message);
-        out.put("pet", view(workspace));
+        out.put("pet", view(pet));
         return out;
     }
 
-    public static Map<String, Object> customize(Workspace workspace, String theme, String balloonColor) {
-        PetState pet = ensure(workspace);
+    public static Map<String, Object> customize(PetState pet, String theme, String balloonColor) {
+        ensure(pet);
         pet.theme = "light";
         if (balloonColor != null && !balloonColor.isBlank()) {
             String c = balloonColor.strip().toLowerCase(Locale.ROOT);
@@ -281,7 +256,7 @@ public class PetService {
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
-        out.put("pet", view(workspace));
+        out.put("pet", view(pet));
         return out;
     }
 
@@ -292,8 +267,8 @@ public class PetService {
                 .toList();
     }
 
-    public static Map<String, Object> view(Workspace workspace) {
-        PetState pet = ensure(workspace);
+    public static Map<String, Object> view(PetState pet) {
+        ensure(pet);
         int stage = stageForLevel(pet.level);
         StageInfo info = stageInfo(stage);
         int levelStartExp = cumulativeExpBefore(pet.level);
@@ -324,6 +299,8 @@ public class PetService {
 
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("fish", pet.fish);
+        map.put("snacks", pet.snacks);
+        map.put("stars", pet.stars);
         map.put("totalFishEarned", pet.totalFishEarned);
         map.put("totalFishFed", pet.totalFishFed);
         map.put("exp", pet.exp);
@@ -339,7 +316,7 @@ public class PetService {
         map.put("theme", pet.theme);
         map.put("balloonColor", pet.balloonColor);
         map.put("lastFedAt", pet.lastFedAt);
-        map.put("rewardedCount", pet.rewardedProblemIds.size());
+        map.put("rewardedCount", pet.rewardedProblemIds.stream().filter(id -> !id.startsWith("note:")).count());
         map.put("balloonSkins", skins);
         map.put("stages", stages);
         map.put("recentLogs", pet.recentLogs);

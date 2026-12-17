@@ -21,6 +21,18 @@
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-test</artifactId><scope>test</scope></dependency>
   </dependencies>
   <build>
+    <finalName>acm-coach</finalName>
+    <resources>
+      <resource>
+        <directory>src/main/resources</directory>
+        <excludes><exclude>static/**</exclude></excludes>
+      </resource>
+      <!-- Vite already clears dist on build. Include only the current UI bundle. -->
+      <resource>
+        <directory>../frontend/dist</directory>
+        <targetPath>static</targetPath>
+      </resource>
+    </resources>
     <plugins><plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins>
   </build>
 </project>

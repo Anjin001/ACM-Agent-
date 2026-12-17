@@ -10,13 +10,14 @@ const props = defineProps<{
   borderless?: boolean
 }>()
 
-const range = ref<'half' | 'year'>('half')
+const range = ref<'week' | 'half' | 'year'>('week')
 const pinned = ref<ActivityDay | null>(null)
 const tooltip = ref<{ day: ActivityDay; x: number; y: number } | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
 
 const visibleDays = computed(() => {
   const list = props.days || []
+  if (range.value === 'week') return list.slice(-7)
   if (range.value === 'half' && list.length > 182) {
     return list.slice(list.length - 182)
   }
@@ -41,6 +42,10 @@ const rangeAc = computed(() =>
 const rangeActiveDays = computed(() =>
   visibleDays.value.filter((d) => d.cfSubmissions > 0 || d.reviews > 0).length,
 )
+
+function weekday(day: ActivityDay) {
+  return '日一二三四五六'[new Date(day.date + 'T00:00:00Z').getUTCDay()]
+}
 
 function level(day: ActivityDay): number {
   const score = day.cfAccepted * 2 + (day.cfSubmissions - day.cfAccepted) + day.reviews * 2
@@ -88,7 +93,7 @@ function togglePin(day: ActivityDay) {
       <div>
         <h3>训练活跃热力图</h3>
         <p class="heatmap-sub">
-          {{ range === 'half' ? '近半年（26 周）' : '近一年（52 周）' }}累计
+          {{ range === 'week' ? '近 7 天' : range === 'half' ? '近半年（26 周）' : '近一年（52 周）' }}累计
           <strong class="mono">{{ rangeActions }}</strong> 次提交与复盘，
           <strong class="mono">{{ rangeAc }}</strong> 次 AC，活跃
           <strong class="mono">{{ rangeActiveDays }}</strong> 天
@@ -97,9 +102,11 @@ function togglePin(day: ActivityDay) {
       <div class="heatmap-controls">
         <div v-if="!borderless" class="heatmap-pills mono">
           <span class="hm-pill"><Flame :size="14" class="flame-ic" />连击 <strong>{{ streak ?? 0 }}</strong> 天</span>
-          <span class="hm-pill"><CalendarCheck2 :size="14" class="cal-ic" />活跃 <strong>{{ activeDays ?? 0 }}</strong> 天</span>
+          <span class="hm-pill"><CalendarCheck2 :size="14" class="cal-ic" />近 90 天活跃 <strong>{{ activeDays ?? 0 }}</strong> 天</span>
         </div>
         <div class="range-switch" role="tablist" aria-label="热力图时间范围">
+          <button type="button" role="tab" :aria-selected="range === 'week'" :class="{active: range === 'week'}"
+            @click="range = 'week'; pinned = null">近 7 天</button>
           <button
             type="button"
             role="tab"
@@ -135,16 +142,18 @@ function togglePin(day: ActivityDay) {
         </span>
       </div>
 
-      <div class="heatmap-scroll">
+      <div v-if="range === 'week'" class="heatmap-short">
+        <button v-for="day in visibleDays" :key="day.date" type="button" :aria-pressed="pinned?.date === day.date"
+          :aria-label="day.date + '，提交 ' + day.cfSubmissions + ' 次，通过 ' + day.cfAccepted + ' 次，复盘 ' + day.reviews + ' 次'"
+          @click="togglePin(day)">
+          <span>周{{ weekday(day) }}</span><i class="heatmap-cell" :class="'lv-' + level(day)" />
+          <b>{{ day.cfSubmissions + day.reviews }}</b>
+        </button>
+      </div>
+      <div v-else class="heatmap-scroll">
         <div class="heatmap-body" :class="{ yearly: range === 'year' }">
           <div class="weekday-axis" aria-hidden="true">
-            <span />
-            <span>一</span>
-            <span />
-            <span>三</span>
-            <span />
-            <span>五</span>
-            <span />
+            <span v-for="(day, idx) in weeks[0]" :key="day.date">{{ idx % 2 ? '' : weekday(day) }}</span>
           </div>
           <div class="heatmap-matrix">
             <div
@@ -185,7 +194,7 @@ function togglePin(day: ActivityDay) {
         <span class="pinned-date mono">{{ pinned.date }}</span>
         <span>
           CF 提交 <strong class="mono">{{ pinned.cfSubmissions }}</strong> 次 ·
-          通过 <strong class="mono ac-num">{{ pinned.cfAccepted }}</strong> 题 ·
+          通过 <strong class="mono ac-num">{{ pinned.cfAccepted }}</strong> 次 ·
           站内复盘 <strong class="mono">{{ pinned.reviews }}</strong> 条
         </span>
       </div>
@@ -195,7 +204,7 @@ function togglePin(day: ActivityDay) {
     </div>
 
     <div class="heatmap-foot">
-      <span>悬停查看当日提交与复盘，点击任意方格固定明细</span>
+      <span>{{ range === 'week' ? '数字为每日提交与复盘次数，点击查看详情' : '悬停查看提交与复盘，点击固定明细' }}</span>
       <div class="heatmap-legend">
         <span>少</span>
         <i class="heatmap-cell lv-0" />
@@ -470,4 +479,11 @@ button.heatmap-cell.pinned {
   display: inline-block;
   border-radius: 3px;
 }
+.heatmap-short {display:grid; grid-template-columns:repeat(7,minmax(0,1fr));gap:6px;}
+.heatmap-short button {display:grid;justify-items:center;gap:7px;padding:9px 0;background:var(--bg);border-radius:10px;border:1px solid transparent;color:var(--ink-soft);font-size:12px;}
+.heatmap-short button:hover,.heatmap-short button[aria-pressed=true] {border-color:#139672;}
+.heatmap-short i {width:72%;height:7px;min-height:0;aspect-ratio:auto;}
+.heatmap-controls,.heatmap-foot,.heatmap-head {flex-wrap:wrap;}
+.heatmap-head > * {min-width:0;}
+@media(max-width:480px){.heatmap-short{gap:3px;}.heatmap-short button{font-size:11px;}}
 </style>

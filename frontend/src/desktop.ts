@@ -95,7 +95,7 @@ export interface PickedCodeFile {
 }
 
 export interface DesktopNavigateAction {
-  type: 'drawer' | 'view' | 'refresh-state'
+  type: 'drawer' | 'view' | 'refresh-state' | 'refresh-pet'
   drawer?: 'upsolving' | 'runner' | 'coach' | 'templates' | 'settings'
   view?: 'home' | 'library' | 'ability'
   problem?: CapturedProblem

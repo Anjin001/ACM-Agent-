@@ -48,6 +48,8 @@ import TaskList from './components/TaskList.vue'
 import AbilityAssessment from './components/AbilityAssessment.vue'
 import LearningPage from './components/LearningPage.vue'
 import MemoryPanel from './components/MemoryPanel.vue'
+import CoachSchedule from './components/CoachSchedule.vue'
+import { outcomeLabel } from './utils/review'
 import CodeWorkspace from './components/CodeWorkspace.vue'
 import TimedAssessment from './components/TimedAssessment.vue'
 import ProblemLibrary from './components/ProblemLibrary.vue'
@@ -81,10 +83,10 @@ import type {
   PetView,
 } from './types'
 
-type MainView = 'home' | 'library' | 'ability' | 'practice'
+type MainView = 'coach' | 'home' | 'library' | 'ability' | 'practice'
 type DrawerKind = 'upsolving' | 'runner' | 'coach' | 'templates' | 'settings' | null
 type LibraryTab = 'catalog' | 'cf' | 'topics'
-type CoachDrawerTab = 'journal' | 'workspace'
+type CoachTab = 'journal' | 'workspace' | 'memory'
 type TemplateDrawerTab = 'templates' | 'history'
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
@@ -129,6 +131,7 @@ const runnerProblem = ref<CapturedProblem | null>(null)
 const state = ref<AppState | null>(null)
 const topics = computed(() => state.value?.topics || [])
 const libraryTopic = ref('all')
+const libraryCompletion = ref('all')
 const libraryMinRating = ref(0)
 const libraryMaxRating = ref(0)
 const libraryDrillLabel = ref('')
@@ -138,7 +141,18 @@ const drawer = ref<DrawerKind>(null)
 const scheduleExpanded = ref(false)
 const scheduleMode = ref<'list' | 'week'>('list')
 const libraryTab = ref<LibraryTab>('catalog')
-const coachTab = ref<CoachDrawerTab>('journal')
+const coachTab = ref<CoachTab>('workspace')
+const journalSearch = ref('')
+const journalStatus = ref('')
+const confirmedChecks = ref<Record<string, boolean>>({})
+const stalePlan = ref(false)
+const quietPet = ref(localStorage.getItem('xunlian-quiet-pet') === 'yes')
+watch(quietPet, (on) => localStorage.setItem('xunlian-quiet-pet', on ? 'yes' : 'no'))
+const coachTabs = [
+  { key: 'workspace', name: '对话与计划' },
+  { key: 'memory', name: '长期记忆' },
+  { key: 'journal', name: '复盘记录' },
+] as const
 const templateTab = ref<TemplateDrawerTab>('templates')
 const abilityTab = ref<'diagnosis' | 'learning' | 'timed'>('diagnosis')
 const practiceTaskId = ref('')
@@ -187,12 +201,10 @@ function applyHash(rawHash: string) {
   } else if (h === 'ability') {
     view.value = 'ability'
     drawer.value = null
-  } else if (h === 'code') {
-    coachTab.value = 'workspace'
-    drawer.value = 'coach'
-  } else if (h === 'review') {
-    coachTab.value = 'journal'
-    drawer.value = 'coach'
+  } else if (['coach', 'code', 'memory', 'review'].includes(h)) {
+    view.value = 'coach'
+    coachTab.value = h === 'review' ? 'journal' : h === 'memory' ? 'memory' : 'workspace'
+    drawer.value = null
   } else if (h === 'settings') {
     drawer.value = 'settings'
   } else {
@@ -207,13 +219,25 @@ const fatal = ref('')
 const toast = ref<{ text: string; error: boolean } | null>(null)
 let toastTimer: ReturnType<typeof setTimeout>
 let pollTimer: ReturnType<typeof setInterval>
+let dayTimer: ReturnType<typeof setInterval>
 let polling = false
 let previousFocus: HTMLElement | null = null
 const desktopCleanups: Array<() => void> = []
 
-const modal = ref<'feedback' | 'adjust' | 'auth' | 'account' | null>(null)
+const modal = ref<'feedback' | 'auth' | 'account' | 'retest' | null>(null)
+interface RetestPreview {
+  revision: number
+  draftId: string
+  slot: {
+    problemId: string; code: string; title: string; rating: number | null
+    date: string; day: number; minutes: number; available: number; extraMinutes: number
+    topic: string; cause: string
+  }
+}
+const retest = ref<(RetestPreview & { claimId: string }) | null>(null)
 const activeTask = ref<Task | null>(null)
 const feedback = ref({
+  checkedTarget: false,
   outcome: '',
   minutes: '' as number | string,
   note: '',
@@ -221,7 +245,7 @@ const feedback = ref({
   mistakeNote: '',
 })
 const showExtraReview = ref(false)
-const instruction = ref('针对最近参考题解才完成的题，再安排一次独立练习。')
+const instruction = ref('')
 const authMode = ref<'login' | 'register'>('register')
 const credentials = ref({ username: '', password: '' })
 const pendingTemplateIntent = ref<TemplateIntent | null>(null)
@@ -248,6 +272,15 @@ watch(
     profileLoading.value = false
     upsolving.value = []
     memoryLoaded.value = false
+    memoryData.value = { observations: [], events: [] }
+    instruction.value = state.value?.workspace.proposal?.instruction || ''
+    stalePlan.value = false
+    journalSearch.value = ''
+    journalStatus.value = ''
+    confirmedChecks.value = {}
+    retest.value = null
+    if (modal.value === 'retest') modal.value = null
+    void loadMemory()
     focusedTaskId.value = ''
     void loadProfileModel()
     void loadUpsolving()
@@ -315,7 +348,7 @@ const canAssess = computed(() => {
   )
 })
 const completed = computed(() =>
-  tasks.value.filter((task) => ['independent', 'editorial', 'synced', 'assisted'].includes(task.status)),
+  tasks.value.filter((task) => ['independent', 'editorial', 'synced', 'assisted', 'unverified'].includes(task.status)),
 )
 const problemMap = computed(
   () =>
@@ -323,25 +356,30 @@ const problemMap = computed(
       (state.value?.problems || []).map((problem) => [problem.id, problem]),
     ) as Record<string, Problem>,
 )
-const todayIndex = (new Date().getDay() + 6) % 7
-const currentPlanWeek = computed(() => {
-  if (!plan.value) return true
-  const monday = new Date()
-  monday.setDate(monday.getDate() - todayIndex)
-  return (
-    plan.value.weekStart ===
-    [
-      monday.getFullYear(),
-      String(monday.getMonth() + 1).padStart(2, '0'),
-      String(monday.getDate()).padStart(2, '0'),
-    ].join('-')
-  )
-})
+// Keep a long-running desktop session on the same training day as the server.
+function trainingDate() {
+  return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+}
+const today = ref(trainingDate())
+const todayIndex = computed(() => (new Date(today.value).getUTCDay() + 6) % 7)
+const currentPlanWeek = computed(() => !plan.value ||
+  plan.value.weekStart === new Date(Date.parse(today.value) - todayIndex.value * 86400_000).toISOString().slice(0, 10))
+function updateTrainingDay() {
+  const date = trainingDate()
+  if (date === today.value) return
+  today.value = date
+  focusedTaskId.value = ''
+  if (workspace.value?.proposal) stalePlan.value = true
+  if (state.value) {
+    void loadMemory()
+    void loadProfileModel()
+    void refreshAssessmentState().catch(() => notify('日期已切换，训练数据需要刷新', true))
+  }
+}
 const nextTask = computed(
   () =>
-    tasks.value.find((task) => task.status === 'todo' && task.day >= todayIndex) ||
+    tasks.value.find((task) => task.status === 'todo' && task.day >= todayIndex.value) ||
     tasks.value.find((task) => task.status === 'todo') ||
-    tasks.value[0] ||
     null,
 )
 const heroTask = computed(() => {
@@ -351,18 +389,27 @@ const heroTask = computed(() => {
   }
   return nextTask.value
 })
+const focusLabel = computed(() => {
+  const task = heroTask.value
+  if (!currentPlanWeek.value) return '往期计划'
+  if (!task) return '本周训练'
+  if (task.status !== 'todo') return outcomeLabel(task.status)
+  if (task.reviewClaimId) return '换题复测'
+  return task.day === todayIndex.value ? '今日训练' : task.day < todayIndex.value ? '待补练习' : '接下来练'
+})
 const heroProblem = computed(() =>
   heroTask.value ? problemMap.value[heroTask.value.problemId] || null : null,
 )
 const nextProblem = computed(() =>
   nextTask.value ? problemMap.value[nextTask.value.problemId] || null : null,
 )
-const todayAcCount = computed(() => {
-  const days = profileModel.value?.activityHeatmap || []
-  if (!days.length) return 0
-  const latest = days[days.length - 1]
-  return latest.cfAccepted + latest.reviews
-})
+const todayAcCount = computed(() => state.value?.todayAc ?? 0)
+const activeMemories = computed(() => memoryData.value.observations.filter(o => o.active && o.status !== 'stable'))
+const scheduledChecks = computed(() => currentPlanWeek.value
+  ? tasks.value.filter(t => t.status === 'todo' && t.reviewClaimId).map(t => t.reviewClaimId!)
+  : [])
+const pendingChecks = computed(() => activeMemories.value.filter(o => o.due && !scheduledChecks.value.includes(o.id)))
+const nextCheck = computed(() => pendingChecks.value[0])
 const trainedMinutes = computed(() =>
   (workspace.value?.feedback || []).reduce((sum, item) => sum + item.minutes, 0),
 )
@@ -397,7 +444,7 @@ const activePlanDays = computed(() =>
           ? plan.value.dailyMinutes
           : workspace.value?.profile.dailyMinutes || [])[index] ?? 0,
     }))
-    .filter((d) => d.dayTasks.length > 0 || (d.index === todayIndex && currentPlanWeek.value)),
+    .filter((d) => d.dayTasks.length > 0 || (d.index === todayIndex.value && currentPlanWeek.value)),
 )
 const restPlanDays = computed(() =>
   weekdays
@@ -410,9 +457,69 @@ const restPlanDays = computed(() =>
           : workspace.value?.profile.dailyMinutes || [])[index] ?? 0,
       hasTask: tasks.value.some((t) => t.day === index),
     }))
-    .filter((d) => !d.hasTask && !(d.index === todayIndex && currentPlanWeek.value)),
+    .filter((d) => !d.hasTask && !(d.index === todayIndex.value && currentPlanWeek.value)),
 )
-const recentFeedback = computed(() => [...(workspace.value?.feedback || [])].reverse())
+const recentFeedback = computed(() => [...(workspace.value?.feedback || [])].sort((a,b) =>
+  Number(b.outcome === 'unverified') - Number(a.outcome === 'unverified') || b.createdAt.localeCompare(a.createdAt)))
+const filteredReviews = computed(() => {
+  const query = journalSearch.value.trim().toLowerCase()
+  return recentFeedback.value.filter(f => {
+    if (journalStatus.value && journalStatus.value !== f.outcome) return false
+    const p = problemMap.value[f.problemId]
+    return [p?.code,p?.title,f.problemId,f.note,f.mistakeNote,f.editorialNotes,f.causes?.join(' '),outcomeLabel(f.outcome),formatDate(f.createdAt)]
+      .join(' ').toLowerCase().includes(query)
+  })
+})
+function openCoach(tab: CoachTab = 'workspace') {
+  const withinCoach = view.value === 'coach'
+  drawer.value = null
+  view.value = 'coach'
+  coachTab.value = tab
+  location.hash = tab === 'memory' ? 'memory' : tab === 'journal' ? 'review' : 'coach'
+  window.scrollTo(0, 0)
+  if (withinCoach && tab === 'memory') void loadMemory()
+}
+function locateReview(problemId: string) {
+  journalStatus.value = ''
+  journalSearch.value = problemId
+  openCoach('journal')
+}
+function memoryChanged() {
+  if (workspace.value?.proposal) stalePlan.value = true
+  void loadMemory()
+}
+function scheduleRetest(id: string) {
+  const owner = state.value?.username
+  act('retest-preview', async () => {
+    const choice = await api<RetestPreview>('/memory/' + id + '/retest', 'POST', {
+      revision: state.value!.revision, preview: true,
+    })
+    if (state.value?.username !== owner) return
+    retest.value = { ...choice, claimId: id }
+    modal.value = 'retest'
+  })
+}
+function confirmRetest() {
+  const choice = retest.value
+  if (!choice) return
+  const { slot, claimId } = choice
+  act('retest', async () => {
+    const result = await api<AppState>('/memory/' + claimId + '/retest', 'POST', {
+      revision: choice.revision, problemId: slot.problemId, day: slot.day,
+      extraMinutes: slot.extraMinutes, discardDraftId: choice.draftId,
+    })
+    modal.value = null
+    retest.value = null
+    if (result.username !== state.value?.username) return
+    adopt(result, false)
+    const onHome = view.value === 'home'
+    switchView('home')
+    const added = tasks.value.find(t => t.status === 'todo' && t.reviewClaimId === claimId)
+    if (added) focusedTaskId.value = added.id
+    notify('已排入' + weekdays[slot.day] + ' · ' + slot.code + ' · 可在本周计划撤销')
+    if (onHome) void loadMemory()
+  })
+}
 
 const drawerMeta = computed(() => {
   switch (drawer.value) {
@@ -426,12 +533,6 @@ const drawerMeta = computed(() => {
       return {
         title: '桌面样例工具与收题',
         subtitle: '桌面工具会调用本机编译器，请仅运行你信任的代码。AI 生成的代码请在单题陪练的隔离对拍中运行。',
-        wide: true,
-      }
-    case 'coach':
-      return {
-        title: '复盘档案与教练工作台',
-        subtitle: '查看逐题复盘、校正长期教练记忆，或扫描本地 C/C++ 代码目录。',
         wide: true,
       }
     case 'templates':
@@ -461,8 +562,8 @@ function openDrawer(kind: DrawerKind, subTab?: string) {
   if (kind === 'templates') {
     templateTab.value = subTab === 'history' ? 'history' : 'templates'
   } else if (kind === 'coach') {
-    coachTab.value = subTab === 'workspace' ? 'workspace' : 'journal'
-    if (!memoryLoaded.value) void loadMemory()
+    openCoach(subTab === 'journal' ? 'journal' : 'workspace')
+    return
   }
   drawer.value = kind
 }
@@ -493,8 +594,9 @@ function openQuickCommand() {
     commandPaletteOpen.value = true
   }
 }
-function drillToProblems(payload: { topic?: string; minRating?: number; maxRating?: number; label: string }) {
+function drillToProblems(payload: { topic?: string; minRating?: number; maxRating?: number; completion?: string; label: string }) {
   libraryTopic.value = payload.topic || 'all'
+  libraryCompletion.value = payload.completion || 'all'
   libraryMinRating.value = payload.minRating || 0
   libraryMaxRating.value = payload.maxRating || 0
   libraryDrillLabel.value = payload.label
@@ -503,6 +605,7 @@ function drillToProblems(payload: { topic?: string; minRating?: number; maxRatin
 }
 function clearLibraryDrill() {
   libraryTopic.value = 'all'
+  libraryCompletion.value = 'all'
   libraryMinRating.value = 0
   libraryMaxRating.value = 0
   libraryDrillLabel.value = ''
@@ -529,6 +632,7 @@ function handleHash() {
 watch(view, (value, previous) => {
   if (previous === 'library' && value !== 'library') clearLibraryDrill()
   if (value === 'ability' || value === 'home') void loadProfileModel()
+  if (value === 'coach' || value === 'home') void loadMemory()
   if (value === 'library' || value === 'home') void loadUpsolving()
 })
 watch(modal, async (value, oldValue) => {
@@ -551,7 +655,13 @@ function notify(text: string, error = false) {
   )
 }
 function adopt(value: AppState, updateDraft = true) {
+  const previous = state.value
   state.value = value
+  if (previous && previous.username !== value.username) {
+    window.xunlianDesktop?.notifyEvent?.({ type: 'account-changed' })
+  } else if (JSON.stringify(previous?.pet) !== JSON.stringify(value.pet)) {
+    window.xunlianDesktop?.notifyEvent?.({ type: 'pet-sync' })
+  }
   if (updateDraft) draft.value = structuredClone(value.workspace.profile)
   syncJob.value = value.syncJob
 }
@@ -579,30 +689,39 @@ async function loadProfileModel() {
   }
 }
 async function loadUpsolving() {
-  if (!state.value || upsolvingLoading.value) return
+  if (!state.value) return
+  const owner = state.value.username
   upsolvingLoading.value = true
   try {
-    upsolving.value = await api<UpsolvingItem[]>('/cf/upsolving')
+    const items = await api<UpsolvingItem[]>('/cf/upsolving')
+    if (owner === state.value?.username) upsolving.value = items
   } catch {
     // non-fatal
   } finally {
     upsolvingLoading.value = false
   }
 }
+let memoryRequest = 0
 async function loadMemory() {
-  if (memoryBusy.value === 'memory') return
+  if (!state.value) return
+  const request = ++memoryRequest
   memoryBusy.value = 'memory'
   try {
-    memoryData.value = await api<{ observations: Observation[]; events: MemoryEvent[] }>('/memory')
+    const data = await api<{ observations: Observation[]; events: MemoryEvent[] }>('/memory')
+    if (request !== memoryRequest) return
+    memoryData.value = data
     memoryLoaded.value = true
   } catch (error) {
-    notify(error instanceof Error ? error.message : '记忆读取失败', true)
+    if (request === memoryRequest) notify(error instanceof Error ? error.message : '记忆读取失败', true)
   } finally {
-    memoryBusy.value = ''
+    if (request === memoryRequest) memoryBusy.value = ''
   }
 }
-function correctMemory(id: string, statement: string, active: boolean) {
+function correctMemory(id: string, statement: string | undefined, active: boolean) {
   act('memory', async () => {
+    memoryRequest++
+    memoryBusy.value = ''
+    stalePlan.value = !!workspace.value?.proposal
     memoryData.value = await api<{ observations: Observation[]; events: MemoryEvent[] }>(
       `/memory/${id}`,
       'PATCH',
@@ -615,6 +734,9 @@ function correctMemory(id: string, statement: string, active: boolean) {
 function removeMemory(id: string) {
   if (!window.confirm('删除这条教练记忆？删除后不可恢复。')) return
   act('memory', async () => {
+    memoryRequest++
+    memoryBusy.value = ''
+    stalePlan.value = !!workspace.value?.proposal
     await api(`/memory/${id}`, 'DELETE')
     await loadMemory()
     await loadProfileModel()
@@ -623,6 +745,9 @@ function removeMemory(id: string) {
 }
 function addMemory(kind: string, statement: string) {
   act('memory', async () => {
+    memoryRequest++
+    memoryBusy.value = ''
+    stalePlan.value = !!workspace.value?.proposal
     memoryData.value = await api<{ observations: Observation[]; events: MemoryEvent[] }>(
       '/memory',
       'POST',
@@ -645,30 +770,20 @@ async function act(name: string, action: () => Promise<void>) {
   }
 }
 function generate() {
-  if (!state.value) return
-  if (
-    tasks.value.some((task) => task.status === 'todo') &&
-    !window.confirm('重新排一批待做题目？已有复盘会保留，旧版本自动归档到历史。')
-  )
-    return
-  act('generate', async () => {
-    adopt(await api<AppState>('/plan/generate', 'POST', { revision: state.value!.revision }))
-    selectedDay.value = -1
-    focusedTaskId.value = ''
-    void loadUpsolving()
-    notify(`本周计划已更新（${tasks.value.length} 题）`)
-  })
+  openCoach('workspace')
+  if (!workspace.value?.proposal) propose()
 }
 function addProblemToPlan(problemId: string, reason?: string) {
   if (!state.value) return
   act('add-task', async () => {
-    adopt(
-      await api<AppState>('/plan/tasks', 'POST', {
-        revision: state.value!.revision,
-        problemId,
-        reason,
-      }),
-    )
+    const params = { revision: state.value!.revision, problemId, reason }
+    try {
+      adopt(await api<AppState>('/plan/tasks', 'POST', params))
+    } catch (error) {
+      if (!(error instanceof ApiError) || !error.message.includes('剩余时间不足')) throw error
+      if (!window.confirm(error.message + ' 确认今天额外加练？')) return
+      adopt(await api<AppState>('/plan/tasks', 'POST', { ...params, allowOvertime: true }))
+    }
     void loadUpsolving()
     notify('已加入本周计划')
   })
@@ -700,6 +815,7 @@ function openFeedback(task: Task) {
   )
   feedback.value = previous
     ? {
+        checkedTarget: previous.checkedTarget ?? false,
         outcome: previous.outcome,
         minutes: previous.minutes,
         note: previous.note,
@@ -707,6 +823,7 @@ function openFeedback(task: Task) {
         mistakeNote: previous.mistakeNote ?? '',
       }
     : {
+        checkedTarget: false,
         outcome: '',
         minutes: task.minutes || 35,
         note: '',
@@ -740,13 +857,14 @@ function saveFeedback() {
     ? problemMap.value[activeTask.value.problemId]?.title || activeTask.value.problemId
     : ''
   act('feedback', async () => {
-    const result = await api<AppState & { utilityReceipt?: string; petReward?: number }>('/feedback', 'POST', {
+    const result = await api<AppState & { utilityReceipt?: string; petReward?: number; rewards?: { snacks: number; stars: number } }>('/feedback', 'POST', {
       revision: state.value!.revision,
       taskId: activeTask.value!.id,
       ...feedback.value,
     })
     adopt(result)
     modal.value = null
+    if (focusedTaskId.value === activeTask.value?.id) focusedTaskId.value = ''
     void loadProfileModel()
     if (memoryLoaded.value) void loadMemory()
     const fishEarned = Number(result.petReward || 0)
@@ -759,34 +877,74 @@ function saveFeedback() {
         text: `漂亮！完成了 ${problemTitle}，毛怪为你放飞 AC 气球！${fishTip}`,
       })
     }
-    const baseMsg = result.utilityReceipt || '复盘已保存'
-    notify(fishEarned > 0 ? `${baseMsg} · 毛怪获得 +${fishEarned} 条小鱼干` : baseMsg)
+    const earned = [
+      fishEarned ? '小鱼干 +' + fishEarned : '',
+      result.rewards?.snacks ? '点心 +1' : '',
+      result.rewards?.stars ? '星果 +1' : '',
+    ].filter(Boolean)
+    const corrected = result.workspace.feedback.find(f => f.taskId === activeTask.value?.id)
+    const status = corrected?.outcome === 'assisted' && outcome === 'independent' ? '本题用过提示，已记录为有帮助通过' : '复盘已保存'
+    notify([status, ...earned].join(' · '))
   })
 }
-function propose() {
-  act('adjust', async () => {
+async function propose() {
+  let ready = false
+  await act('adjust', async () => {
     adopt(
       await api<AppState>('/plan/proposal', 'POST', {
         revision: state.value!.revision,
         instruction: instruction.value,
       }),
     )
-    notify('已生成调整预览')
+    stalePlan.value = false
+    notify('已生成草稿，原计划保持不变')
+    ready = true
+  })
+  if (ready && window.innerWidth <= 940) {
+    await nextTick()
+    document.querySelector('.plan-sheet')?.scrollIntoView({ block: 'start' })
+  }
+}
+function dismissDraft() {
+  const draftId = workspace.value?.proposal?.id
+  if (!draftId) return
+  act('discard', async () => {
+    adopt(await api<AppState>('/plan/proposal/' + draftId + '?revision=' + state.value!.revision, 'DELETE'), false)
+    stalePlan.value = false
+    notify('已放弃草稿，原计划未变')
   })
 }
-function acceptProposal() {
+function confirmPass(id: string, help: 'none' | 'used') {
+  act('confirm', async () => {
+    const next = await api<AppState & { stars?: number }>('/feedback/' + id + '/confirm', 'POST', {
+      revision: state.value!.revision, help, checkedTarget: !!confirmedChecks.value[id],
+    })
+    adopt(next, false)
+    const result = next.workspace.feedback.find(f => f.id === id)
+    const text = help === 'none' && result?.outcome === 'assisted'
+      ? '通过前有同题提示记录，已计为有帮助通过' : '已确认 · ' + outcomeLabel(result?.outcome || '')
+    notify(text + (next.stars ? ' · 星果 +1' : ''))
+    void loadProfileModel()
+    void loadMemory()
+  })
+}
+function acceptProposal(updateDefaults: boolean) {
+  if (stalePlan.value || !workspace.value?.proposal || workspace.value.proposal.instruction !== instruction.value.trim()) return
   act('accept', async () => {
     adopt(
       await api<AppState>('/plan/accept', 'POST', {
         revision: state.value!.revision,
         proposalId: workspace.value!.proposal!.id,
+        instruction: instruction.value,
+        updateDefaults,
       }),
     )
     modal.value = null
     selectedDay.value = -1
     focusedTaskId.value = ''
     void loadUpsolving()
-    notify('已应用调整方案')
+    instruction.value = ''
+    notify(updateDefaults ? '计划已应用，并已更新默认时间' : '已应用本周计划，默认时间未变')
   })
 }
 function undo() {
@@ -958,7 +1116,16 @@ function enterPractice(id: string, showStress = false) {
 }
 function refreshPracticeState() {
   act('practice', async () => {
-    adopt(await api<AppState>('/state'), false)
+    const before = state.value?.pet
+    const result = await api<AppState>('/state')
+    adopt(result, false)
+    if (heroTask.value?.status !== 'todo') focusedTaskId.value = ''
+    if (before && result.pet) {
+      const rewards = [[result.pet.fish - before.fish, '小鱼干'], [result.pet.snacks - before.snacks, '点心'], [result.pet.stars - before.stars, '星果']] as const
+      const text = rewards.filter(([amount]) => amount > 0).map(([amount, name]) => name + ' +' + amount).join(' · ')
+      if (text) notify('获得 ' + text)
+    }
+    void loadMemory()
     void loadProfileModel()
   })
 }
@@ -980,11 +1147,15 @@ function handleLearningUpdate(next: AppState) {
 const showOnboarding = computed(
   () => !!state.value && !state.value.demo && !onboardingDismissed.value && (!canAssess.value || !tasks.value.length),
 )
-const topRecurringMistake = computed(() => profileModel.value?.recurringMistakes?.[0] || null)
+const topRecurringMistake = computed(() => {
+  const item = activeMemories.value.find(o => o.status === 'recurring')
+  return item ? { name: item.topic + ' · ' + item.cause, count: item.problemCount, reminder: item.reminder } : null
+})
 function addTopic(name: string) {
   setTopics([...workspace.value!.profile.topics, name])
 }
 function browseTopic(name: string) {
+  clearLibraryDrill()
   libraryTopic.value = name
   libraryTab.value = 'catalog'
   switchView('library')
@@ -1008,7 +1179,7 @@ async function pollSync() {
           celebrateKey.value++
           window.xunlianDesktop?.notifyEvent?.({
             type: 'celebrate',
-            text: `CF 同步检测到 ${nextSolved - prevSolved} 题新 AC！毛怪为你放飞气球并入账小鱼干！`,
+            text: `CF 同步检测到 ${nextSolved - prevSolved} 题新 AC！库存以成长记录为准。`,
           })
         }
       }
@@ -1058,7 +1229,7 @@ function logout() {
 }
 function dayDate(day: number) {
   const date = plan.value?.weekStart ? new Date(`${plan.value.weekStart}T12:00:00`) : new Date()
-  if (!plan.value) date.setDate(date.getDate() - todayIndex)
+  if (!plan.value) date.setDate(date.getDate() - todayIndex.value)
   date.setDate(date.getDate() + day)
   return date
 }
@@ -1114,11 +1285,10 @@ function onGlobalKeydown(event: KeyboardEvent) {
 }
 
 onMounted(async () => {
-  void load().then(() => {
-    void loadProfileModel()
-    void loadUpsolving()
-    if (drawer.value === 'coach') void loadMemory()
-  })
+  // The username watcher fetches memory, profile and upsolving on initial load and on account switches.
+  void load()
+  dayTimer = setInterval(updateTrainingDay, 60000)
+  window.addEventListener('focus', updateTrainingDay)
   pollTimer = setInterval(pollSync, 1500)
   window.addEventListener('hashchange', handleHash)
   window.addEventListener('keydown', onGlobalKeydown)
@@ -1153,7 +1323,15 @@ onMounted(async () => {
       desktopCleanups.push(
         desk.onNavigateAction((action) => {
           if (action.problem) runnerProblem.value = action.problem
-          if (action.type === 'refresh-state') void load()
+          if (action.type === 'refresh-state') {
+            void refreshAssessmentState().then(() => Promise.all([loadMemory(), loadProfileModel()]))
+              .catch(() => notify('训练数据刷新失败，请稍后重试。', true))
+          } else if (action.type === 'refresh-pet') {
+            const owner = state.value?.username
+            void api<PetView>('/pet/state').then((pet) => {
+              if (owner === state.value?.username) handlePetUpdated(pet)
+            }).catch(() => notify('毛怪背包刷新失败，请稍后重试。', true))
+          }
           else if (action.type === 'drawer' && action.drawer) openDrawer(action.drawer)
           else if (action.type === 'view' && action.view) switchView(action.view)
         }),
@@ -1164,6 +1342,8 @@ onMounted(async () => {
 
 onUnmounted(() => {
   clearInterval(pollTimer)
+  clearInterval(dayTimer)
+  window.removeEventListener('focus', updateTrainingDay)
   clearTimeout(toastTimer)
   window.removeEventListener('hashchange', handleHash)
   window.removeEventListener('keydown', onGlobalKeydown)
@@ -1201,6 +1381,12 @@ onUnmounted(() => {
           >
             <Home :size="19" />
             <span>主场</span>
+          </button>
+
+          <button type="button" class="rail-btn" :class="{ active: view === 'coach' }"
+            :aria-current="view === 'coach' ? 'page' : undefined" title="教练对话与训练计划" @click="openCoach()">
+            <MessageSquare :size="19" /><span>教练</span>
+            <em v-if="pendingChecks.length" class="rail-dot mono">{{ pendingChecks.length }}</em>
           </button>
 
           <button
@@ -1355,7 +1541,7 @@ onUnmounted(() => {
             type="button"
             class="topbar-action-btn primary"
             :disabled="!!busy"
-            @click="plan ? (modal = 'adjust') : generate()"
+            @click="openCoach()"
           >
             <SlidersHorizontal :size="13" />
             <span>{{ plan ? '调整计划' : '生成计划' }}</span>
@@ -1404,8 +1590,8 @@ onUnmounted(() => {
           <section v-if="showOnboarding" class="panel onboarding-strip" aria-label="新账号快速引导">
             <div class="onboarding-head">
               <div>
-                <strong>3 步开启你的 ACM 个性化训练闭环</strong>
-                <span class="muted small-text ml-6">完成后将自动生成能力雷达与本周排期</span>
+                <strong>安排第一次训练</strong>
+                <span class="muted small-text ml-6">也可以直接体验下方微练习</span>
               </div>
               <button type="button" class="text-button" @click="onboardingDismissed = true">暂不需要</button>
             </div>
@@ -1427,15 +1613,15 @@ onUnmounted(() => {
               <button type="button" class="onboard-step" :class="{ done: tasks.length > 0 }" :disabled="!!busy" @click="generate">
                 <span class="step-idx mono">{{ tasks.length ? '✓' : '3' }}</span>
                 <div>
-                  <strong>一键生成本周训练计划</strong>
+                  <strong>预览本周训练计划</strong>
                   <small>{{ tasks.length ? `已排入 ${tasks.length} 道题` : '按你的薄弱点与时间预算排题' }}</small>
                 </div>
               </button>
             </div>
           </section>
 
-          <!-- TOP PANORAMA: 无框经典绿热力图 + 破框悬浮毛怪 -->
-          <section class="studio-hero-panorama" aria-label="训练热力全景与毛怪伴侣">
+          <!-- 当前起点、目标与今日训练 -->
+          <section class="studio-hero-panorama" aria-label="训练起点和目标">
             <div class="hero-heatmap-zone">
               <div class="hero-title-cluster">
                 <h1>{{ workspace!.profile.name }}</h1>
@@ -1474,40 +1660,19 @@ onUnmounted(() => {
                 </template>
               </p>
 
-              <ActivityHeatmap
-                borderless
-                :days="profileModel?.activityHeatmap || []"
-                :streak="profileModel?.currentStreak"
-                :active-days="profileModel?.activeDays90"
-              />
             </div>
-
-            <MaoGuaiCompanionCard
-              :streak="profileModel?.currentStreak ?? 0"
-              :today-ac="todayAcCount"
-              :solved-count="canAssess ? workspace!.sync.solvedCount : 0"
-              :feedback="workspace!.feedback"
-              :profile-model="profileModel"
-              :upsolving="upsolving"
-              :next-task="heroTask"
-              :next-problem="heroProblem"
-              :celebrate-key="celebrateKey"
-              :desktop-mode="desktopMode"
-              :pet="state.pet || null"
-              @toggle-pet="toggleDesktopPet"
-              @pet-updated="handlePetUpdated"
-              @start-task="openPractice"
-              @add-upsolving="addProblemToPlan"
-            />
+            <div class="home-shortcuts">
+              <button class="button outline" @click="openCoach()"><MessageSquare :size="15" />和教练聊聊</button>
+              <button class="text-button" @click="quietPet = !quietPet">{{ quietPet ? '显示毛怪' : '收起毛怪' }}</button>
+            </div>
           </section>
 
-          <!-- MIDDLE LIVELY ASYMMETRIC FEATURE PILLARS (清晰 4 大功能 + 跳跃色彩节奏) -->
-          <section class="studio-pillars-grid" aria-label="核心训练入口">
+          <section class="today-grid" :class="{ quiet: quietPet }" aria-label="今天的训练">
             <!-- Left 6 Cols: High-Contrast Dark Focus Stage -->
             <article class="focus-pillar-card kinetic-tile">
               <div class="focus-pillar-top">
-                <span class="focus-kicker">此刻聚焦 · 本周 {{ completed.length }}/{{ tasks.length }}</span>
-                <div v-if="tasks.length" class="week-beads" role="tablist" aria-label="切换本周聚焦题">
+                <span class="focus-kicker">{{ focusLabel }} · {{ currentPlanWeek ? '本周' : '本期' }} {{ completed.length }}/{{ tasks.length }}</span>
+                <div v-if="tasks.length" class="week-beads" role="group" aria-label="切换本周聚焦题">
                   <button
                     v-for="(t, i) in tasks"
                     :key="t.id"
@@ -1515,9 +1680,11 @@ onUnmounted(() => {
                     class="week-bead"
                     :class="{
                       active: heroTask?.id === t.id,
-                      done: ['independent', 'editorial', 'synced', 'assisted'].includes(t.status),
+                      done: ['independent', 'editorial', 'synced', 'assisted', 'unverified'].includes(t.status),
                     }"
                     :title="`第 ${i + 1} 题：${problemMap[t.problemId]?.title || t.problemId}`"
+                    :aria-label="(problemMap[t.problemId]?.code || t.problemId) + ' 切换聚焦题'"
+                    :aria-pressed="heroTask?.id === t.id"
                     @click="focusedTaskId = t.id"
                   />
                 </div>
@@ -1535,27 +1702,75 @@ onUnmounted(() => {
                 </div>
               </div>
               <div v-else class="focus-pillar-body">
-                <h2>本周题目已全部推进完毕！</h2>
-                <p class="focus-rationale">去右侧拉出「CF 补题清单」攻克历史遗留题，或点右上角「换一批题」开启新一轮冲刺。</p>
+                <h2>{{ plan ? '当前没有待做题' : '开始第一道练习' }}</h2>
+                <p class="focus-rationale">从站内小练习开始，或让教练按你的时间和目标排题。不用先绑定 CF。</p>
+                <div class="focus-pillar-actions">
+                  <button class="focus-cta" @click="abilityTab = 'learning'; switchView('ability')">试试微练习</button>
+                  <button class="focus-ghost" @click="generate">生成计划草稿</button>
+                </div>
               </div>
 
               <div v-if="heroTask && heroProblem" class="focus-pillar-actions">
-                <button type="button" class="focus-cta shine-btn" @click="openPractice(heroTask)">
-                  <Play :size="14" />立即陪练
+                <button v-if="taskPractices[heroTask.id] || !reviewedTaskIds.includes(heroTask.id)"
+                  type="button" class="focus-cta shine-btn" @click="openPractice(heroTask)">
+                  <Play :size="14" />{{ taskPractices[heroTask.id]?.finishedAt ? '查看练习' : taskPractices[heroTask.id] ? '继续陪练' : '立即陪练' }}
                 </button>
-                <button type="button" class="focus-ghost" @click="openPractice(heroTask, true)">
+                <button v-if="!reviewedTaskIds.includes(heroTask.id)" type="button" class="focus-ghost" @click="openPractice(heroTask, true)">
                   <Terminal :size="14" />自动对拍
                 </button>
                 <a :href="heroProblem.url" target="_blank" rel="noopener noreferrer" class="focus-ghost">
                   原题<ArrowUpRight :size="14" />
                 </a>
-                <button type="button" class="focus-ghost" @click="openFeedback(heroTask)">
-                  <MessageSquare :size="14" />复盘
+                <button v-if="!taskPractices[heroTask.id]?.finishedAt" type="button" class="focus-ghost" @click="openFeedback(heroTask)">
+                  <MessageSquare :size="14" />{{ reviewedTaskIds.includes(heroTask.id) ? '查看复盘' : '复盘' }}
                 </button>
               </div>
             </article>
 
-            <!-- Right 6 Cols: 3 Live Interactive Feature Widgets -->
+            <MaoGuaiCompanionCard
+              v-if="!quietPet"
+              :key="state.username"
+              :streak="profileModel?.currentStreak ?? 0"
+              :today-ac="todayAcCount"
+              :solved-count="canAssess ? workspace!.sync.solvedCount : 0"
+              :feedback="workspace!.feedback"
+              :profile-model="profileModel"
+              :upsolving="upsolving"
+              :next-task="heroTask?.status === 'todo' ? heroTask : nextTask"
+              :next-problem="heroTask?.status === 'todo' ? heroProblem : nextProblem"
+              :celebrate-key="celebrateKey"
+              :desktop-mode="desktopMode"
+              :pet="state.pet || null"
+              @toggle-pet="toggleDesktopPet"
+              @pet-updated="handlePetUpdated"
+              @start-task="openPractice"
+              @add-upsolving="addProblemToPlan"
+            />
+          </section>
+
+          <section class="memory-ribbon" aria-label="教练提醒">
+            <div><Sparkles :size="17" /><strong>{{ nextCheck ? '换题复测' : '教练记忆' }}</strong>
+              <span v-if="nextCheck">{{ nextCheck.topic }} · {{ nextCheck.cause }}，已在 {{ nextCheck.problemCount }} 道题中出现</span>
+              <span v-else-if="topRecurringMistake">{{ topRecurringMistake.reminder }}</span>
+              <span v-else>{{ activeMemories.length }} 条有效记录 · 完成复盘后，可以更正教练的判断。</span>
+            </div>
+            <div>
+              <button v-if="nextCheck" class="text-button" :disabled="!!busy" @click="scheduleRetest(nextCheck.id)">安排复测</button>
+              <button class="text-button" @click="openCoach('memory')">查看记忆 <ArrowRight :size="13" /></button>
+            </div>
+          </section>
+
+          <section class="studio-pillars-grid" aria-label="训练工具与记录">
+            <details class="panel heatmap-disclosure">
+              <summary>训练日历 · 近 90 天活跃 {{ profileModel?.activeDays90 || 0 }} 天</summary>
+              <ActivityHeatmap
+                borderless
+                :days="profileModel?.activityHeatmap || []"
+                :streak="profileModel?.currentStreak"
+                :active-days="profileModel?.activeDays90"
+              />
+            </details>
+
             <div class="launch-tiles-grid">
               <!-- Widget 1: CF Upsolving Live Queue -->
               <div class="launch-tile tile-amber kinetic-tile widget-tile">
@@ -1629,20 +1844,20 @@ onUnmounted(() => {
                   </p>
                   <p v-if="topRecurringMistake" class="mistake-alert-line">
                     <AlertTriangle :size="13" />
-                    高频错因「{{ topRecurringMistake.name }}」({{ topRecurringMistake.count }} 次)：{{ topRecurringMistake.reminder }}
+                    高频错因「{{ topRecurringMistake.name }}」({{ topRecurringMistake.count }} 题)：{{ topRecurringMistake.reminder }}
                   </p>
                 </div>
                 <div class="widget-wide-actions">
-                  <button type="button" class="tile-action-badge" @click="openDrawer('coach', 'journal')">复盘记忆</button>
-                  <button type="button" class="tile-action-badge ghost" @click="openDrawer('templates', 'templates')">
-                    方案库 ({{ workspace!.history.length }})
+                  <button type="button" class="tile-action-badge" @click="openDrawer('coach', 'journal')">查看复盘</button>
+                  <button type="button" class="tile-action-badge ghost" @click="openDrawer('templates', 'history')">
+                    计划历史 ({{ workspace!.history.length }})
                   </button>
                 </div>
               </div>
             </div>
           </section>
 
-          <!-- BOTTOM CLEAN RHYTHM BAR + EXPANDABLE FULL WEEKLY SCHEDULE -->
+          <!-- 本周计划 -->
           <section class="studio-schedule-section">
             <div class="schedule-rhythm-head">
               <div class="schedule-rhythm-left">
@@ -1661,7 +1876,7 @@ onUnmounted(() => {
                   <Download :size="14" />导出
                 </button>
                 <button class="button outline compact-btn" :disabled="!!busy" @click="generate">
-                  <Plus :size="14" />换一批题
+                  <Plus :size="14" />预览新计划
                 </button>
                 <button
                   type="button"
@@ -1684,7 +1899,7 @@ onUnmounted(() => {
                 class="rhythm-task-chip"
                 :class="{
                   focused: heroTask?.id === task.id,
-                  done: ['independent', 'editorial', 'synced', 'assisted'].includes(task.status),
+                  done: ['independent', 'editorial', 'synced', 'assisted', 'unverified'].includes(task.status),
                 }"
                 @click="focusedTaskId = task.id"
               >
@@ -1851,6 +2066,7 @@ onUnmounted(() => {
             :topics="topics"
             :revision="state.revision"
             :initial-topic="libraryTopic"
+            :initial-completion="libraryCompletion"
             :initial-min-rating="libraryMinRating"
             :initial-max-rating="libraryMaxRating"
             :drill-label="libraryDrillLabel"
@@ -1921,6 +2137,90 @@ onUnmounted(() => {
           </AbilityAssessment>
         </div>
 
+        <div v-if="view === 'coach'" class="page-stage coach-page">
+          <div class="coach-top">
+            <div><h1>训练教练</h1><p>{{ workspace!.profile.goal }}</p></div>
+            <nav class="coach-tabs" aria-label="教练工作区">
+              <button v-for="t in coachTabs" :key="t.key" type="button" :class="{ active: coachTab === t.key }"
+                :aria-pressed="coachTab === t.key" @click="openCoach(t.key)">
+                {{ t.name }}<b v-if="t.key === 'memory' && pendingChecks.length" title="待复测">{{ pendingChecks.length }} 待测</b>
+              </button>
+            </nav>
+          </div>
+          <div v-show="coachTab === 'workspace'" class="coach-columns">
+            <CodeWorkspace :key="state.username" v-model:instruction="instruction"
+              :ai-configured="!state.demo && state.aiConfigured" :demo="state.demo" :level="trainingLevel ?? 0"
+              :review-count="recentFeedback.length" :memory-count="activeMemories.length"
+              :focus-id="heroProblem?.id" :focus-code="heroProblem?.code"
+              :previewing="busy === 'adjust'" :plan-reply="workspace!.proposal?.reason || ''"
+              @notify="notify" @refresh="memoryChanged" @settings="openDrawer('settings')"
+              @memory="openCoach('memory')" @preview="propose" />
+            <CoachSchedule :key="state.username" :plan="plan" :proposal="workspace!.proposal" :problems="problemMap"
+              :instruction="instruction" :busy="busy" :stale="stalePlan" :level="trainingLevel ?? 0"
+              :topics="workspace!.profile.topics" :can-undo="!!workspace!.history.length"
+              @preview="propose" @discard="dismissDraft" @accept="acceptProposal" @undo="undo" @practice="openPractice"
+              @settings="openDrawer('settings')" />
+          </div>
+          <MemoryPanel v-if="coachTab === 'memory'" :key="state.username"
+            :observations="memoryData.observations" :events="memoryData.events"
+            :scheduled="scheduledChecks" :busy="memoryBusy || busy"
+            @correct="correctMemory" @remove="removeMemory" @add="addMemory" @refresh="loadMemory"
+            @retest="scheduleRetest" @locate="locateReview" />
+          <template v-if="coachTab === 'journal'">
+          <section class="panel review-panel">
+            <div class="panel-heading">
+              <h2>复盘记录 <span class="count-label mono">{{ filteredReviews.length }}</span></h2>
+              <span class="muted small-text">共训练 {{ trainedMinutes }} 分钟 · 待确认记录优先</span>
+            </div>
+            <div class="review-filters">
+              <button :class="{chosen: !journalStatus}" @click="journalStatus = ''">全部 · {{ recentFeedback.length }}</button>
+              <button v-for="outcome in ['independent','assisted','editorial','unverified','stuck']" :key="outcome"
+                :class="{ chosen: journalStatus === outcome }" :aria-pressed="journalStatus === outcome"
+                @click="journalStatus = journalStatus === outcome ? '' : outcome">
+                {{ outcomeLabel(outcome) }} · {{ recentFeedback.filter(f => f.outcome === outcome).length }}
+              </button>
+            </div>
+            <input v-model.trim="journalSearch" type="search" aria-label="搜索复盘" placeholder="搜索题号、错因、心得或日期" />
+            <article v-for="item in filteredReviews" :key="item.id" class="review-entry">
+              <div class="review-status" :class="item.outcome">
+                <CheckCircle2 v-if="item.outcome === 'independent'" :size="15" />
+                <BookOpen v-else-if="item.outcome === 'editorial'" :size="15" />
+                <CircleHelp v-else :size="15" />
+              </div>
+              <div class="review-body">
+                <div class="review-title">
+                  <h3>{{ problemMap[item.problemId]?.title || item.problemId }}</h3>
+                  <span class="status-label" :class="item.outcome">
+                    {{ outcomeLabel(item.outcome) }}
+                  </span>
+                </div>
+                <div v-if="item.outcome === 'unverified'" class="pending-review">
+                  <p>这道题已经通过。补充通过前的求助情况后，教练才会把它计入独立率。</p>
+                  <label v-if="item.reviewClaimId && !item.checkedTarget" class="confirm-retest">
+                    <input v-model="confirmedChecks[item.id]" type="checkbox" />我独立检查过这次复测的目标
+                  </label>
+                  <button class="button outline" :disabled="!!busy" @click="confirmPass(item.id,'none')">我独立完成了</button>
+                  <button class="button outline" :disabled="!!busy" @click="confirmPass(item.id,'used')">我用过提示或题解</button>
+                </div>
+                <p v-if="item.mistakeNote">卡点 · {{ item.mistakeNote }}</p>
+                <p v-if="item.note">{{ item.note }}</p>
+                <p v-if="item.editorialNotes">题解 · {{ item.editorialNotes }}</p>
+                <p v-if="item.firstHelpAt" class="muted small-text">本次有教练或毛怪的同题提示记录</p>
+                <div v-if="item.causes && item.causes.length" class="cause-tags">
+                  <span v-for="cause in item.causes" :key="cause">{{ cause }}</span>
+                </div>
+                <div class="task-meta mono">
+                  <span>{{ problemMap[item.problemId]?.code }}</span>
+                  <span class="icon-text"><Clock3 :size="12" />{{ item.minutes }}m</span>
+                  <time>{{ formatDate(item.createdAt) }}</time>
+                </div>
+              </div>
+            </article>
+            <div v-if="!filteredReviews.length" class="empty-state">暂无符合条件的复盘。</div>
+          </section>
+          </template>
+        </div>
+
         <!-- ==================== 单题陪练 ==================== -->
         <PracticeSession
           v-if="view === 'practice' && practiceTaskId"
@@ -1962,7 +2262,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="edge-tab edge-indigo"
-          :class="{ active: drawer === 'coach' }"
+          :class="{ active: view === 'coach' }"
           @click="openDrawer('coach', 'journal')"
         >
           <span>复</span><span>盘</span>
@@ -2007,23 +2307,14 @@ onUnmounted(() => {
           <button type="button" :class="{ active: drawer === 'runner' }" @click="openDrawer('runner')">
             <Terminal :size="13" />本地对拍
           </button>
-          <button type="button" :class="{ active: drawer === 'coach' }" @click="openDrawer('coach', coachTab)">
-            <Code2 :size="13" />复盘与代码
+          <button type="button" :class="{ active: view === 'coach' }" @click="openDrawer('coach', coachTab)">
+            <Code2 :size="13" />教练与代码
           </button>
           <button type="button" :class="{ active: drawer === 'templates' }" @click="openDrawer('templates', templateTab)">
             <Bookmark :size="13" />方案库
           </button>
           <button type="button" :class="{ active: drawer === 'settings' }" @click="openDrawer('settings')">
             <Settings2 :size="13" />设置
-          </button>
-        </div>
-
-        <div v-if="drawer === 'coach'" class="subtab-bar compact-tabs" role="tablist">
-          <button type="button" :class="{ active: coachTab === 'journal' }" @click="coachTab = 'journal'">
-            复盘与记忆
-          </button>
-          <button type="button" :class="{ active: coachTab === 'workspace' }" @click="coachTab = 'workspace'">
-            本地代码目录
           </button>
         </div>
 
@@ -2102,90 +2393,6 @@ onUnmounted(() => {
             </article>
           </div>
         </section>
-      </template>
-
-      <!-- Drawer 4: Reviews, Coach Memory & Local Code Directory -->
-      <template v-else-if="drawer === 'coach'">
-        <template v-if="coachTab === 'journal'">
-          <section class="panel review-summary">
-            <div class="panel-heading">
-              <h2>复盘汇总</h2>
-              <button v-if="plan" class="button primary compact-btn" @click="drawer = null; modal = 'adjust'">
-                按复盘调计划
-              </button>
-            </div>
-            <div class="review-number mono">
-              <strong>{{ trainedMinutes }}</strong><span>分钟累计</span>
-            </div>
-            <div class="summary-strip-3">
-              <span>独立完成 <strong class="mono">{{ recentFeedback.filter((i) => i.outcome === 'independent').length }}</strong></span>
-              <span>参考题解 <strong class="mono">{{ recentFeedback.filter((i) => i.outcome === 'editorial').length }}</strong></span>
-              <span>仍在探索 <strong class="mono">{{ recentFeedback.filter((i) => i.outcome === 'stuck').length }}</strong></span>
-            </div>
-          </section>
-
-          <MemoryPanel
-            :observations="memoryData.observations"
-            :events="memoryData.events"
-            :busy="memoryBusy"
-            @correct="correctMemory"
-            @remove="removeMemory"
-            @add="addMemory"
-            @refresh="loadMemory"
-          />
-
-          <section class="panel review-panel">
-            <div class="panel-heading">
-              <h2>复盘记录 <span class="count-label mono">{{ recentFeedback.length }}</span></h2>
-              <span class="muted small-text">最新在前</span>
-            </div>
-            <article v-for="item in recentFeedback" :key="item.id" class="review-entry">
-              <div class="review-status" :class="item.outcome">
-                <CheckCircle2 v-if="item.outcome === 'independent'" :size="15" />
-                <BookOpen v-else-if="item.outcome === 'editorial'" :size="15" />
-                <CircleHelp v-else :size="15" />
-              </div>
-              <div class="review-body">
-                <div class="review-title">
-                  <h3>{{ problemMap[item.problemId]?.title || item.problemId }}</h3>
-                  <span class="status-label" :class="item.outcome">
-                    {{
-                      item.outcome === 'independent'
-                        ? '独立完成'
-                        : item.outcome === 'editorial'
-                          ? '参考题解'
-                          : item.outcome === 'assisted'
-                            ? '有帮助通过'
-                            : '仍在探索'
-                    }}
-                  </span>
-                </div>
-                <p>{{ item.note || item.mistakeNote || '已记录本次用时与结果。' }}</p>
-                <div v-if="item.causes && item.causes.length" class="cause-tags">
-                  <span v-for="cause in item.causes" :key="cause">{{ cause }}</span>
-                </div>
-                <div class="task-meta mono">
-                  <span>{{ problemMap[item.problemId]?.code }}</span>
-                  <span class="icon-text"><Clock3 :size="12" />{{ item.minutes }}m</span>
-                  <time>{{ formatDate(item.createdAt) }}</time>
-                </div>
-              </div>
-            </article>
-            <div v-if="!recentFeedback.length" class="empty-state">暂无复盘记录。</div>
-          </section>
-        </template>
-
-        <template v-else>
-          <CodeWorkspace
-            :key="state.username"
-            :ai-configured="state.aiConfigured"
-            @notify="notify"
-            @refresh="loadMemory"
-          />
-          <div v-if="state.demo" class="notice">
-            演示空间仅展示示例代码报告，登录个人账号后可扫描本机 C/C++ 代码目录。
-          </div>
-        </template>
       </template>
 
       <!-- Drawer 5: Profile & Model Settings -->
@@ -2344,10 +2551,33 @@ onUnmounted(() => {
 
     <!-- ==================== 弹窗系统 ==================== -->
     <div v-if="modal" class="modal-backdrop" @click="closeModal">
-      <section class="modal" :class="{ 'wide-modal': modal === 'adjust' }" role="dialog" aria-modal="true">
+      <section class="modal" role="dialog" aria-modal="true">
         <button class="modal-close icon-button" :disabled="!!busy" aria-label="关闭弹窗" @click="closeModal()">
           <X :size="16" />
         </button>
+
+        <template v-if="modal === 'retest' && retest">
+          <h2>确认换题复测</h2>
+          <p class="modal-subtitle">{{ retest.slot.topic }} · {{ retest.slot.cause }}　选一道没做过的题验证。</p>
+          <div class="retest-choice">
+            <strong>{{ retest.slot.code }} · {{ retest.slot.title }}</strong>
+            <span>{{ weekdays[retest.slot.day] }} {{ retest.slot.date }} · 预计 {{ retest.slot.minutes }} 分钟
+              <template v-if="retest.slot.rating"> · CF {{ retest.slot.rating }}</template>
+            </span>
+            <p v-if="retest.slot.extraMinutes">
+              当天还剩 {{ retest.slot.available }} 分钟。需要增加 {{ retest.slot.extraMinutes }} 分钟，仅调整本周这一天，保留其他任务。
+            </p>
+            <p v-else>当天还剩 {{ retest.slot.available }} 分钟，现有时间够用，其他任务保持原样。</p>
+          </div>
+          <p class="modal-subtitle">独立完成后，在复盘中确认已检查「{{ retest.slot.cause }}」，可获得一枚星果。</p>
+          <p v-if="retest.draftId" class="draft-warning">加入复测将放弃尚未应用的计划草稿。</p>
+          <div class="retest-buttons">
+            <button class="button outline" :disabled="!!busy" @click="closeModal()">取消</button>
+            <button class="button primary" :disabled="!!busy" @click="confirmRetest">
+              {{ busy === 'retest' ? '正在安排…' : retest.slot.extraMinutes ? '确认加练 ' + retest.slot.extraMinutes + ' 分钟' : '加入本周计划' }}
+            </button>
+          </div>
+        </template>
 
         <template v-if="modal === 'feedback' && activeTask">
           <h2>记录复盘</h2>
@@ -2362,6 +2592,7 @@ onUnmounted(() => {
                 v-for="option in [
                   { id: 'independent', label: '独立 AC' },
                   { id: 'editorial', label: '参考题解' },
+                  { id: 'assisted', label: '有帮助通过' },
                   { id: 'stuck', label: '仍在卡题' },
                 ]"
                 :key="option.id"
@@ -2372,6 +2603,10 @@ onUnmounted(() => {
               </label>
             </div>
 
+            <label v-if="activeTask.reviewClaimId" class="confirm-retest">
+              <input v-model="feedback.checkedTarget" type="checkbox" />
+              已核对上次的易错点，本题没有再犯。到期后独立通过可获星果。
+            </label>
             <div class="field-label">快捷错因标签（点选）</div>
             <div class="quick-mistake-chips">
               <button
@@ -2411,67 +2646,10 @@ onUnmounted(() => {
               </label>
             </template>
 
-            <button class="button primary full-width" :disabled="!!busy" type="submit">
+            <button class="button primary full-width" :disabled="!!busy || !feedback.outcome" type="submit">
               {{ busy === 'feedback' ? '保存中' : '保存复盘' }}
             </button>
           </form>
-        </template>
-
-        <template v-if="modal === 'adjust'">
-          <h2>自然语言调整计划</h2>
-          <p class="modal-subtitle">支持时间约束（如「周六 30 分钟，周四没时间」）与薄弱专题巩固。</p>
-          <form @submit.prevent="propose">
-            <label>
-              调整指令
-              <textarea v-model="instruction" rows="3" maxlength="1500" />
-            </label>
-            <button class="button outline full-width" :disabled="!!busy" type="submit">
-              <LoaderCircle v-if="busy === 'adjust'" :size="14" class="spinning" />
-              {{ busy === 'adjust' ? '生成中' : '生成对比预览' }}
-            </button>
-          </form>
-
-          <div v-if="workspace!.proposal" class="proposal">
-            <div class="proposal-heading">
-              <strong>方案对比</strong>
-              <span class="quiet-badge">{{ workspace!.proposal.engine === 'model' ? 'AI 模型' : '规则引擎' }}</span>
-            </div>
-            <p>{{ workspace!.proposal.reason }}</p>
-            <p v-if="workspace!.proposal.plan.timeEcho" class="proposal-time mono">
-              时间解析：{{ workspace!.proposal.plan.timeEcho }}
-            </p>
-            <ul v-if="workspace!.proposal.basis && workspace!.proposal.basis.length" class="basis-list">
-              <li v-for="(item, index) in workspace!.proposal.basis" :key="index">
-                <span>依据</span>{{ item }}
-              </li>
-            </ul>
-            <div class="proposal-comparison">
-              <div>
-                <small>当前</small>
-                <strong class="mono">{{ tasks.filter((t) => t.status === 'todo').length }} 题</strong>
-                <span class="mono">{{ scheduledMinutes }}m</span>
-              </div>
-              <ArrowRight :size="16" />
-              <div>
-                <small>调整后</small>
-                <strong class="mono">{{ workspace!.proposal.plan.tasks.filter((t) => t.status === 'todo').length }} 题</strong>
-                <span class="mono">{{ workspace!.proposal.plan.tasks.reduce((s, t) => s + t.minutes, 0) }}m</span>
-              </div>
-            </div>
-            <ul class="proposal-tasks">
-              <li
-                v-for="task in workspace!.proposal.plan.tasks.filter((t) => t.status === 'todo')"
-                :key="task.id"
-              >
-                <span>{{ weekdays[task.day] }}</span>
-                <strong>{{ problemMap[task.problemId]?.title || task.problemId }}</strong>
-                <small class="mono">{{ task.minutes }}m</small>
-              </li>
-            </ul>
-            <button class="button primary full-width" :disabled="!!busy" @click="acceptProposal">
-              应用方案
-            </button>
-          </div>
         </template>
 
         <template v-if="modal === 'auth'">

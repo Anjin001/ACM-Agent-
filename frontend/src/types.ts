@@ -28,6 +28,7 @@ export interface Task {
   id: string
   problemId: string
   resumedPracticeId?: string | null
+  reviewClaimId?: string | null
   day: number
   minutes: number
   status: string
@@ -44,9 +45,16 @@ export interface Plan {
   modelMessage?: string
   basis?: string[]
   timeEcho?: string
+  requestedTopics?: string[]
+  context?: string[]
+  constraintNotice?: string
+  temporaryBudget?: boolean
   tasks: Task[]
 }
 export interface Feedback {
+  checkedTarget?: boolean
+  firstHelpAt?: number
+  reviewClaimId?: string | null
   id: string
   taskId: string
   problemId: string
@@ -59,6 +67,7 @@ export interface Feedback {
   mistakeNote?: string
 }
 export interface Proposal {
+  instruction: string
   id: string
   baseVersion: number
   plan: Plan
@@ -165,11 +174,15 @@ export interface PetStageInfo {
 export interface PetLog {
   action: 'earn' | 'feed' | string
   deltaFish: number
+  deltaSnacks: number
+  deltaStars: number
   deltaExp: number
   reason: string
   createdAt: string
 }
 export interface PetView {
+  snacks: number
+  stars: number
   fish: number
   totalFishEarned: number
   totalFishFed: number
@@ -192,6 +205,7 @@ export interface PetView {
   recentLogs: PetLog[]
 }
 export interface AppState {
+  todayAc: number
   revision: number
   workspace: Workspace
   username: string
@@ -231,6 +245,16 @@ export interface ProblemPage {
 }
 
 export interface Observation {
+  topic: string
+  cause: string
+  status: 'observing' | 'recurring' | 'improving' | 'stable' | 'recorded'
+  reminder: string
+  dueOn: string
+  due: boolean
+  problemCount: number
+  practiceCount: number
+  validations: number
+  evidence: { feedbackId: string; problemId: string; code: string; createdAt: string; role: string; detail: string }[]
   id: string
   kind: 'goal' | 'error_pattern' | 'code_issue' | 'strength' | 'constraint' | string
   statement: string
@@ -347,6 +371,8 @@ export interface RatingBucket {
 }
 
 export interface DifficultyCell {
+  independent: number
+  assisted: number
   band: string
   minRating: number
   solved: number
@@ -376,6 +402,7 @@ export interface UpsolvingItem {
 }
 
 export interface ProfileModel {
+  pendingConfirmation: number
   abilityAreas: AbilityArea[]
   skillGroups: { name: string; skills: { name: string; recent: number; recentIndependent: number; previous: number; previousIndependent: number; accepted: number; source: string }[] }[]
   recurringMistakes: { name: string; count: number; lastProblem: string; lastNote: string; reminder: string }[]

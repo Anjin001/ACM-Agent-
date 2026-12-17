@@ -26,9 +26,6 @@ try {
     }
     & npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
-    $static = "$projectRoot/backend/src/main/resources/static"
-    New-Item -ItemType Directory -Force -Path $static | Out-Null
-    Copy-Item -Path "$projectRoot/frontend/dist/*" -Destination $static -Recurse -Force
 } finally { Pop-Location }
 
 Push-Location "$projectRoot/backend"

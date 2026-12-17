@@ -1,0 +1,486 @@
+package cn.xunlian;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.web.MockHttpSession;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.concurrent.*;
+
+import static cn.xunlian.Models.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+
+/** Regression checks against an isolated database. No platform or paid AI calls. */
+@SpringBootTest
+@AutoConfigureMockMvc
+class CoachGrowthTest {
+    static final String NONCE = UUID.randomUUID().toString();
+    @DynamicPropertySource
+    static void isolate(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", () -> "jdbc:sqlite:" +
+                Path.of("target", "growth-" + NONCE + ".db").toAbsolutePath() +
+                "?journal_mode=WAL&busy_timeout=5000&foreign_keys=on");
+        registry.add("xunlian.ai-settings-directory", () -> "target/growth-settings-" + NONCE);
+        registry.add("cf.api-base", () -> "http://127.0.0.1:1/api/");
+    }
+
+    @Autowired CoachStore store;
+    @Autowired MemoryStore memories;
+    @Autowired CoachMemory coach;
+    @Autowired PetStore pets;
+    @Autowired Planner planner;
+    @Autowired ProblemLibrary library;
+    @Autowired TopicService topics;
+    @Autowired ProfileModeler modeler;
+    @Autowired MockMvc http;
+    @Autowired ObjectMapper json;
+    @Autowired JdbcTemplate db;
+
+    private record Student(MockHttpSession session, String name, long id) {}
+    private Student student() throws Exception {
+        MockHttpSession session = new MockHttpSession();
+        String name = "u_" + UUID.randomUUID().toString().substring(0,8);
+        request(session, post("/api/auth/register"), Map.of("username", name, "password", "fixture-pass-2026"), 200);
+        return new Student(session, name, (Long)session.getAttribute("userId"));
+    }
+
+    private JsonNode request(MockHttpSession session, MockHttpServletRequestBuilder req, Object data, int status) throws Exception {
+        req.session(session);
+        if (data != null) req.contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsBytes(data));
+        var response = http.perform(req).andReturn().getResponse();
+        String body = response.getContentAsString(StandardCharsets.UTF_8);
+        assertThat(response.getStatus()).as(body.substring(0, Math.min(body.length(), 190))).isEqualTo(status);
+        return json.readTree(body);
+    }
+
+    private JsonNode update(Student u, String route, Map<String,Object> fields, int status) throws Exception {
+        Map<String,Object> data = new HashMap<>(fields);
+        data.put("revision", store.snapshot(u.id).revision());
+        return request(u.session, post("/api/" + route), data, status);
+    }
+
+    private Workspace settings(Student u, int level, int minutes, String handle) throws Exception {
+        Snapshot s = store.snapshot(u.id);
+        Profile p = s.workspace().profile;
+        p.level = level;
+        p.manualLevel = handle.isBlank();
+        p.handle = handle;
+        p.dailyMinutes = Collections.nCopies(7, minutes);
+        request(u.session, put("/api/profile"), Map.of("revision", s.revision(), "profile", p), 200);
+        return store.snapshot(u.id).workspace();
+    }
+
+    private Task add(Student u, String problem) throws Exception {
+        update(u, "plan/tasks", Map.of("problemId", problem, "allowOvertime", true), 200);
+        return store.snapshot(u.id).workspace().plan.tasks.stream().filter(t -> t.problemId.equals(problem)).findFirst().orElseThrow();
+    }
+
+    private JsonNode review(Student u, Task task, String outcome, String mistake, boolean checked) throws Exception {
+        return update(u, "feedback", Map.of("taskId", task.id, "outcome", outcome, "note", "", "minutes", 40,
+                "mistakeNote", mistake, "checkedTarget", checked), 200);
+    }
+
+    private Observation claim(Student u, String cause) {
+        return memories.list(u.id, false).stream().filter(o -> cause.equals(o.cause)).findFirst().orElseThrow();
+    }
+
+    @Test
+    void levelAndTopicCoverageIncludesEveryBaselineProblem() throws Exception {
+        Student u = student();
+        Workspace w = settings(u, 1900, 300, "");
+        for (int level : List.of(1000, 1500, 1900, 2200)) {
+            w.profile.level = level;
+            for (var topics : List.of(List.of("二分", "搜索"), List.of("动态规划"), List.of("字符串"), List.of("计算几何"))) {
+                w.profile.topics = topics;
+                Plan plan = planner.generate(u.id, w, "", List.of());
+                var candidates = Planner.modelPool(w, plan, planner.candidates(u.id, w));
+                assertThat(candidates).isNotEmpty().hasSizeLessThanOrEqualTo(60).extracting(p -> p.rating).contains(level);
+                assertThat(candidates).extracting(p -> p.id).doesNotHaveDuplicates()
+                        .containsAll(plan.tasks.stream().map(t -> t.problemId).toList());
+                assertThat(plan.tasks).isNotEmpty().allSatisfy(t -> assertThat(store.problem(t.problemId).rating).isBetween(level - 200, level + 200));
+            }
+        }
+    }
+
+    @Test
+    void temporaryPlanHonorsTopicRejectsChangedInputsAndKeepsDefaultsAfterUndo() throws Exception {
+        Student u = student();
+        settings(u, 1900, 120, "");
+        Task t = add(u, "CF-706-B");
+        review(u, t, "stuck", "忘记检查二分边界", false);
+        String intent = "这周只练字符串，每天 90 分钟";
+        var draft = update(u, "plan/proposal", Map.of("instruction", intent), 200).at("/workspace/proposal");
+        assertThat(draft.at("/plan/requestedTopics/0").asText()).isEqualTo("字符串");
+        assertThat(draft.at("/plan/explanation").asText()).doesNotContain("优先巩固二分", "优先巩固搜索");
+        assertThat(draft.at("/plan/dailyMinutes/6").asInt()).isEqualTo(90);
+        update(u, "plan/accept", Map.of("proposalId", draft.get("id"), "instruction", "改为图论"), 400);
+        request(u.session, post("/api/memory"), Map.of("statement", "暂时不使用题解", "kind", "constraint"), 200);
+        update(u, "plan/accept", Map.of("proposalId", draft.get("id"), "instruction", intent), 400);
+        draft = update(u, "plan/proposal", Map.of("instruction", intent), 200).at("/workspace/proposal");
+        update(u, "plan/accept", Map.of("proposalId", draft.get("id"), "instruction", intent), 200);
+        var w = store.snapshot(u.id).workspace();
+        assertThat(w.profile.dailyMinutes).containsOnly(120);
+        assertThat(w.plan.dailyMinutes).containsOnly(90);
+        assertThat(w.plan.temporaryBudget).isTrue();
+        assertThat(w.plan.tasks).filteredOn(x -> "todo".equals(x.status))
+                .allSatisfy(x -> assertThat(topics.matches(store.problem(x.problemId), "字符串")).isTrue());
+        update(u, "plan/undo", Map.of(), 200);
+        assertThat(store.snapshot(u.id).workspace().profile.dailyMinutes).containsOnly(120);
+        draft = update(u, "plan/proposal", Map.of("instruction", "每天 80 分钟"), 200).at("/workspace/proposal");
+        update(u, "plan/accept", Map.of("proposalId", draft.get("id"), "updateDefaults", true), 200);
+        assertThat(store.snapshot(u.id).workspace().profile.dailyMinutes).containsOnly(80);
+    }
+
+    @Test
+    void noBudgetNeedsExplicitOvertime() throws Exception {
+        Student u = student();
+        settings(u, 1500, 0, "");
+        update(u, "plan/tasks", Map.of("problemId", "CF-706-B"), 400);
+        assertThat(add(u, "CF-706-B").reason).contains("额外加练");
+    }
+
+    @Test
+    void editingOneReviewReplacesEvidenceKeepsMuteAndAwardsOnlyOnce() throws Exception {
+        Student u = student();
+        Task task = add(u, "CF-706-B");
+        assertThat(review(u, task, "stuck", "二分边界", false).at("/rewards/snacks").asInt()).isEqualTo(1);
+        String id = claim(u,"边界").id;
+        memories.correct(u.id, id, "重复值时需要取左端点", false);
+        for (int i = 0; i < 3; i++) {
+            assertThat(review(u, task, "stuck", "二分边界", false).at("/rewards/snacks").asInt()).isZero();
+        }
+        Observation item = claim(u,"边界");
+        assertThat(item.id).isEqualTo(id);
+        assertThat(item.statement).isEqualTo("重复值时需要取左端点");
+        assertThat(item.active).isFalse();
+        assertThat(item.problemCount).isOne();
+        assertThat(item.evidence).hasSize(1);
+        assertThat(coach.context(u.id,"二分",10)).isEmpty();
+        review(u, task, "stuck", "时间复杂度超限 TLE", false);
+        assertThat(memories.list(u.id, false)).noneMatch(o -> id.equals(o.id));
+        assertThat(claim(u,"复杂度").problemCount).isOne();
+        assertThat(pets.view(u.id)).containsEntry("snacks",1).containsEntry("fish",3);
+        assertThat(store.snapshot(u.id).workspace().feedback).hasSize(1);
+    }
+
+    @Test
+    void loginAndProfileEditsDoNotResurrectOutdatedClaims() throws Exception {
+        Student u = student();
+        settings(u, 1500, 90, "TestHandle");
+        var goal = memories.list(u.id,true).stream().filter(o -> "goal".equals(o.kind)).findFirst().orElseThrow();
+        memories.correct(u.id,goal.id,null,false);
+        request(u.session, post("/api/auth/login"), Map.of("username",u.name,"password","fixture-pass-2026"), 200);
+        assertThat(memories.list(u.id,true)).noneMatch(o -> goal.id.equals(o.id));
+        settings(u, 1500, 90, "");
+        assertThat(memories.list(u.id,false)).noneMatch(o -> o.statement.contains("TestHandle"));
+        var other = student();
+        request(other.session, patch("/api/memory/" + goal.id),Map.of("active",true),404);
+        assertThat(memories.list(u.id,true)).noneMatch(o -> goal.id.equals(o.id));
+    }
+
+    private Feedback evidence(Student u,String id,int daysAgo,String outcome,String cause,String target) {
+        Feedback f = new Feedback();
+        f.id = UUID.randomUUID().toString();
+        f.problemId = id;
+        f.createdAt = LocalDate.now(Nlp.ZONE).minusDays(daysAgo).atStartOfDay(Nlp.ZONE).toInstant().toString();
+        f.outcome = outcome;
+        f.minutes = 50;
+        f.confirmedCause = cause;
+        f.checkedTarget = true;
+        f.reviewClaimId = target;
+        f.causes = coach.observeFeedback(u.id, f,store.problem(id));
+        return f;
+    }
+
+    @Test
+    void twoIndependentSpacedChecksRetireReminderAndNextMistakeRestoresIt() throws Exception {
+        Student u = student();
+        evidence(u,"CF-706-B",10,"stuck","二分边界",null);
+        String id = claim(u,"边界").id;
+        var early = evidence(u,"CF-474-B",9,"independent","",id);
+        assertThat(coach.recordValidation(u.id,early,store.problem(early.problemId))).isFalse();
+        var assisted = evidence(u,"CF-474-B",7,"assisted","",id);
+        assertThat(coach.recordValidation(u.id,assisted,store.problem(assisted.problemId))).isFalse();
+        assertThat(claim(u,"边界").validations).isZero();
+        var one = evidence(u,"LG-P2249",6,"independent","",id);
+        assertThat(coach.recordValidation(u.id,one,store.problem(one.problemId))).isTrue();
+        assertThat(claim(u,"边界").status).isEqualTo("improving");
+        assertThat(coach.recordValidation(u.id,one,store.problem(one.problemId))).isFalse();
+        var two = evidence(u,"CF-706-B",1,"independent","",id);
+        assertThat(coach.recordValidation(u.id,two,store.problem(two.problemId))).isFalse();
+        two = evidence(u,"CF-279-B",1,"independent","",id);
+        assertThat(coach.recordValidation(u.id,two,store.problem(two.problemId))).isTrue();
+        assertThat(claim(u,"边界").status).isEqualTo("stable");
+        assertThat(memories.list(u.id,true)).noneMatch(o -> id.equals(o.id));
+        evidence(u,"CF-706-B",0,"stuck","二分边界",null);
+        assertThat(claim(u,"边界").validations).isZero();
+        assertThat(claim(u,"边界").problemCount).isOne();
+        assertThat(claim(u,"边界").practiceCount).isEqualTo(2);
+    }
+
+    @Test
+    void retestUsesAnotherProblemAndGivesOneStarOnlyForExplicitIndependentCheck() throws Exception {
+        Student u = student();
+        settings(u, 1200, 300, "");
+        evidence(u,"CF-706-B",4,"stuck","二分边界",null);
+        Observation item = claim(u,"边界");
+        String route = "memory/" + item.id + "/retest";
+        update(u, route, Map.of(),200);
+        update(u, route, Map.of(),400);
+        var task = store.snapshot(u.id).workspace().plan.tasks.get(0);
+        assertThat(task.reviewClaimId).isEqualTo(item.id);
+        assertThat(task.problemId).isNotEqualTo("CF-706-B");
+        assertThat(review(u,task,"independent","",true).at("/rewards/stars").asInt()).isOne();
+        assertThat(review(u,task,"independent","",true).at("/rewards/stars").asInt()).isZero();
+        assertThat(claim(u,"边界").validations).isOne();
+        assertThat(pets.view(u.id)).containsEntry("stars",1);
+        assertThat(pets.feed(u.id, "star",1,"retest-star-first")).containsEntry("expGained",40).containsEntry("leveledUp",true);
+    }
+
+    @Test
+    void aNewDraftAndModelPoolKeepOpenPracticeAndReservedRetestWhileStaleDraftFails() throws Exception {
+        Student u = student();
+        settings(u, 1200, 300, "");
+        Task open = add(u, "CF-474-B");
+        String stale = update(u,"plan/proposal",Map.of("instruction","只练字符串"),200)
+                .at("/workspace/proposal/id").asText();
+        request(u.session,post("/api/practice"),Map.of("taskId", open.id),200);
+        update(u, "plan/accept", Map.of("proposalId", stale), 400);
+        evidence(u,"CF-706-B",4,"stuck","二分边界",null);
+        Observation claim = claim(u, "边界");
+        update(u, "memory/" + claim.id + "/retest", Map.of(), 400);
+        update(u, "memory/" + claim.id + "/retest", Map.of("discardDraftId", stale), 200);
+        Task scheduled = store.snapshot(u.id).workspace().plan.tasks.stream()
+                .filter(t -> claim.id.equals(t.reviewClaimId)).findFirst().orElseThrow();
+        assertThat(scheduled.problemId).isNotIn(open.problemId, "CF-706-B");
+        String id = update(u,"plan/proposal",Map.of("instruction","只练字符串，每天 90 分钟"),200)
+                .at("/workspace/proposal/id").asText();
+        Workspace w = store.snapshot(u.id).workspace();
+        var plan = w.proposal.plan;
+        assertThat(plan.tasks).extracting(t -> t.id).containsOnlyOnce(open.id, scheduled.id);
+        assertThat(plan.constraintNotice).contains("保留", "2 题", String.valueOf(open.minutes + scheduled.minutes));
+        assertThat(Planner.modelPool(w, plan, store.problems())).extracting(p -> p.id)
+                .doesNotContain(open.problemId, scheduled.problemId);
+        update(u, "plan/accept", Map.of("proposalId",id), 200);
+        var actual = request(u.session, post("/api/practice"), Map.of("taskId",scheduled.id), 200);
+        assertThat(actual.at("/practice/reviewClaimId").asText()).isEqualTo(claim.id);
+        var finish = Map.of("result","accepted","externalHelp","none","minutes",30,"checkedTarget",true);
+        for (int i = 0; i < 2; i++) {
+            request(u.session, post("/api/practice/" + scheduled.id + "/finish"), finish, 200);
+        }
+        assertThat(claim(u,"边界").validations).isOne();
+        assertThat(pets.view(u.id)).containsEntry("stars",1);
+    }
+
+    @Test
+    void retestProposalNeverWritesUntilExactOvertimeAndDraftAreConfirmed() throws Exception {
+        Student u = student();
+        settings(u,1200,1,"");
+        evidence(u,"CF-706-B",4,"stuck","二分边界",null);
+        String route = "memory/" + claim(u,"边界").id + "/retest";
+        String draft = update(u, "plan/proposal", Map.of("instruction","这周只练字符串"), 200)
+                .at("/workspace/proposal/id").asText();
+        Snapshot before = store.snapshot(u.id);
+        var preview = update(u, route, Map.of("preview",true), 200);
+        assertThat(preview.path("draftId").asText()).isEqualTo(draft);
+        assertThat(store.snapshot(u.id).revision()).isEqualTo(before.revision());
+        assertThat(store.snapshot(u.id).workspace().plan).isNull();
+        var slot = preview.path("slot");
+        int day = slot.get("day").asInt(), extra = slot.get("extraMinutes").asInt();
+        assertThat(slot.get("minutes").asInt()).isEqualTo(1 + extra);
+        assertThat(extra).isPositive();
+        update(u,route,Map.of("discardDraftId",draft),400);
+        Map<String,Object> fields = new HashMap<>();
+        fields.put("day",day);
+        fields.put("problemId",slot.get("problemId").asText());
+        fields.put("extraMinutes",extra);
+        update(u,route,fields,400);
+        fields.put("discardDraftId",draft);
+        fields.put("extraMinutes",extra + 1);
+        update(u,route,fields,400);
+        assertThat(store.snapshot(u.id).revision()).isEqualTo(before.revision());
+        fields.put("extraMinutes",extra);
+        update(u,route,fields,200);
+        Workspace w = store.snapshot(u.id).workspace();
+        assertThat(w.proposal).isNull();
+        assertThat(w.plan.temporaryBudget).isTrue();
+        assertThat(w.plan.dailyMinutes.get(day)).isEqualTo(extra + 1);
+        assertThat(w.plan.dailyMinutes.stream().mapToInt(Integer::intValue).sum()).isEqualTo(7 + extra);
+        assertThat(w.profile.dailyMinutes).containsOnly(1);
+    }
+
+    @Test
+    void punctuationAloneDoesNotEarnReviewReward() throws Exception {
+        Student u = student();
+        Task task = add(u, "CF-706-B");
+        assertThat(review(u,task,"stuck","……   !!",false).at("/rewards/snacks").asInt()).isZero();
+        assertThat(review(u,task,"stuck","漏了空区间",false).at("/rewards/snacks").asInt()).isOne();
+    }
+
+    @Test
+    void coachAndPetHintsCountAsAssistedButUnknownPassDoesNotLowerAbility() throws Exception {
+        Student u = student();
+        Task plain = add(u, "CF-706-B");
+        review(u,plain,"unverified","",false);
+        var model = request(u.session,get("/api/profile/model"),null,200);
+        assertThat(model.get("pendingConfirmation").asInt()).isOne();
+        assertThat(model.get("samples").asInt()).isZero();
+        Task active = add(u, "CF-474-B");
+        request(u.session,post("/api/practice"),Map.of("taskId",active.id),200);
+        request(u.session,post("/api/pet/hint"),Map.of("question","怎么切入？","problemId",active.problemId),200);
+        request(u.session,post("/api/practice/" + active.id + "/finish"),
+                Map.of("result","accepted","externalHelp","none","minutes",32),200);
+        assertThat(store.snapshot(u.id).workspace().feedback.get(1).outcome).isEqualTo("assisted");
+        Task next = add(u,"CF-279-B");
+        request(u.session,post("/api/code/workspace/chat"),Map.of("question","提示一下思路","problemId",next.problemId),200);
+        review(u,next,"independent","",false);
+        assertThat(store.snapshot(u.id).workspace().feedback.get(2).outcome).isEqualTo("assisted");
+    }
+
+    @Test
+    void storingAQuestionAboutAnActiveProblemCannotHideTheHint() throws Exception {
+        Student u = student();
+        Task task = add(u, "CF-474-B");
+        request(u.session, post("/api/code/workspace/chat"),
+                Map.of("question", "提示一下这道题的思路", "problemId", task.problemId, "remember", true), 200);
+        review(u, task, "independent", "", false);
+        assertThat(store.snapshot(u.id).workspace().feedback.get(0).outcome).isEqualTo("assisted");
+    }
+
+    @Test
+    void feedRetriesAndLastItemRaceDoNotChangePlanRevisionOrAnotherAccount() throws Exception {
+        Student u = student(), other = student();
+        long revision = store.snapshot(u.id).revision();
+        var data = Map.of("item","fish","count",2,"requestId","one-logical-feed");
+        request(u.session,post("/api/pet/feed"),data,200);
+        assertThat(request(u.session,post("/api/pet/feed"),data,200).path("replayed").asBoolean()).isTrue();
+        request(u.session,post("/api/pet/feed"),Map.of("item","fish","count",1,"requestId","one-logical-feed"),409);
+        request(u.session,post("/api/pet/feed"),Map.of("item","fish","count",-1,"requestId","bad-number"),400);
+        assertThat(pets.view(u.id)).containsEntry("fish",1).containsEntry("exp",40);
+        CountDownLatch gate = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<Map<String,Object>>> calls = new ArrayList<>();
+            for (String key : List.of("feed-in-pet","feed-in-web")) calls.add(pool.submit(() -> {
+                gate.await();
+                return pets.feed(u.id,"fish",1,key);
+            }));
+            gate.countDown();
+            int successes = 0;
+            for (var call : calls) if (Boolean.TRUE.equals(call.get(10,TimeUnit.SECONDS).get("ok"))) successes++;
+            assertThat(successes).isOne();
+        } finally { pool.shutdownNow(); }
+        assertThat(pets.view(u.id)).containsEntry("fish",0).containsEntry("exp",60);
+        assertThat(pets.view(other.id)).containsEntry("fish",3).containsEntry("exp",0);
+        assertThat(store.snapshot(u.id).revision()).isEqualTo(revision);
+    }
+
+    private SyncInfo synced() {
+        SyncInfo info = new SyncInfo();
+        info.handle = "FixtureCoach";
+        info.syncedAt = Instant.now().toString();
+        info.rating = 1900;
+        return info;
+    }
+
+    @Test
+    void cfInitialHistoryBackfillAndResyncCannotMintExtraRewards() throws Exception {
+        Student u = student();
+        settings(u, 1100, 120, "FixtureCoach");
+        store.saveSync(u.id,"FixtureCoach",List.of(new Submission(200,"CF-706-B","OK",200)),synced());
+        assertThat(Planner.trainingLevel(store.snapshot(u.id).workspace())).isEqualTo(1900);
+        assertThat(pets.view(u.id)).containsEntry("fish",3);
+        store.saveSync(u.id,"FixtureCoach",List.of(new Submission(100,"CF-474-B","OK",100)),synced());
+        assertThat(pets.view(u.id)).containsEntry("fish",3);
+        var live = new Submission(300,"CF-279-B","OK",300);
+        for(int i=0;i<2;i++) store.saveSync(u.id,"FixtureCoach",List.of(live),synced());
+        int expected = 3 + PetService.fishForProblem(store.problem("CF-279-B"));
+        assertThat(pets.view(u.id)).containsEntry("fish",expected);
+        assertThat(pets.solve(u.id,store.problem("CF-279-B"),"IDE")).isZero();
+        assertThat(pets.solve(u.id,store.problem("CF-706-B"),"IDE")).isZero();
+    }
+
+    @Test
+    void genericHashingNeedsStringEvidenceToEnterStringPlans() {
+        assertThat(topics.fromSourceTags(List.of("math","hashing"))).contains("哈希与映射").doesNotContain("字符串哈希");
+        assertThat(topics.fromSourceTags(List.of("strings","hashing"))).contains("字符串哈希");
+        assertThat(topics.matches(store.problem("CF-1899-D"),"字符串")).isFalse();
+        assertThat(topics.matches(store.problem("LG-P3370"),"字符串")).isTrue();
+    }
+
+    @Test
+    void matrixAndDrillUseAllTagsWithDistinctIndependentCounts() throws Exception {
+        Student u = student();
+        var w = store.snapshot(u.id).workspace();
+        String area = "查找与决策";
+        var tags = ProfileModeler.areaTags(area);
+        var p = store.problems().stream().filter(q -> "CF".equals(q.platform) && q.rating != null &&
+                q.tags.contains("贪心") && !q.tags.contains("二分")).findFirst().orElseThrow();
+        w.feedback.add(evidence(u,p.id,1,"independent","",null));
+        var row = modeler.areaDifficultyMatrix(w,store.problems(),Set.of(),Set.of()).stream()
+                .filter(a -> area.equals(a.area())).findFirst().orElseThrow();
+        assertThat(row.totalSolved()).isOne();
+        assertThat(row.cells().stream().mapToInt(DifficultyCell::independent).sum()).isOne();
+        var result = library.search(u.id,p.code,"CF","area:" + area,"all",p.rating,p.rating,1,100,false);
+        assertThat(result.items()).anyMatch(r -> p.id.equals(r.problem().id))
+                .allSatisfy(r -> assertThat(r.problem().tags).containsAnyElementsOf(tags));
+    }
+
+    @Test
+    void confirmUnknownPassKeepsRewardsIsAccountScopedAndRespectsLoggedHelp() throws Exception {
+        Student u = student();
+        Task task = add(u, "CF-706-B");
+        review(u, task, "unverified", "", false);
+        Feedback original = store.snapshot(u.id).workspace().feedback.get(0);
+        String route = "feedback/" + original.id + "/confirm";
+        var before = pets.view(u.id);
+        update(student(), route, Map.of("help", "none"),404);
+        update(u, route, Map.of("help", "none"),200);
+        update(u, route, Map.of("help", "used"),400);
+        assertThat(store.snapshot(u.id).workspace().feedback.get(0).outcome).isEqualTo("independent");
+        assertThat(pets.view(u.id)).containsEntry("fish", before.get("fish")).containsEntry("snacks", before.get("snacks"));
+        var b = add(u,"CF-474-B");
+        request(u.session,post("/api/pet/hint"),Map.of("problemId",b.problemId,"question","怎么解"),200);
+        review(u,b,"unverified","",false);
+        var row = store.snapshot(u.id).workspace().feedback.get(1);
+        update(u,"feedback/" + row.id + "/confirm",Map.of("help","none"),200);
+        assertThat(store.snapshot(u.id).workspace().feedback.get(1).outcome).isEqualTo("assisted");
+    }
+
+    @Test
+    void discardDraftDoesNotChangeCommittedTasks() throws Exception {
+        Student u = student();
+        Task task = add(u,"CF-706-B");
+        String id = update(u,"plan/proposal",Map.of("instruction","本周休息"),200).at("/workspace/proposal/id").asText();
+        request(u.session,delete("/api/plan/proposal/" + id).param("revision",String.valueOf(store.snapshot(u.id).revision())),null,200);
+        assertThat(store.snapshot(u.id).workspace().proposal).isNull();
+        assertThat(store.snapshot(u.id).workspace().plan.tasks).extracting(t -> t.id).containsExactly(task.id);
+    }
+
+    @Test
+    void legacyPetInventoryMigratesOnceAndPreservesEarnedExperience() throws Exception {
+        Student u = student();
+        db.update("DELETE FROM pet_accounts WHERE user_id=?", u.id);
+        var w = json.valueToTree(store.snapshot(u.id).workspace());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) w).putObject("pet").put("fish",9).put("exp",100);
+        db.update("UPDATE workspaces SET payload=? WHERE user_id=?",json.writeValueAsString(w),u.id);
+        pets.migrate();
+        pets.migrate();
+        assertThat(pets.view(u.id)).containsEntry("fish",9).containsEntry("exp",100).containsEntry("level",3);
+    }
+}

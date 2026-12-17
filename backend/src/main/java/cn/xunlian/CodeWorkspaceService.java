@@ -38,16 +38,20 @@ public class CodeWorkspaceService {
     private final CodeReviewer reviewer;
     private final AiCoach ai;
     private final MemoryStore memory;
+    private final CoachMemory coachMemory;
+    private final TopicService topics;
     private final Map<Long, FolderScan> scans = new ConcurrentHashMap<>();
 
     public CodeWorkspaceService(JdbcTemplate db, TransactionTemplate tx, CoachStore store,
-                                CodeReviewer reviewer, AiCoach ai, MemoryStore memory) {
+                                CodeReviewer reviewer, AiCoach ai, MemoryStore memory, CoachMemory coachMemory, TopicService topics) {
         this.db = db;
         this.tx = tx;
         this.store = store;
         this.reviewer = reviewer;
         this.ai = ai;
         this.memory = memory;
+        this.coachMemory = coachMemory;
+        this.topics = topics;
     }
 
     public record StartScan(String folder, int fileCount, boolean useModel) {}
@@ -85,7 +89,7 @@ public class CodeWorkspaceService {
     }
 
     public record Analyze(String folder, List<SourceFile> files, boolean useModel) {}
-    public record Ask(String workspaceId, long revision, String question, boolean useModel, boolean remember, String sourceFile, Integer sourceLine) {}
+    public record Ask(String workspaceId, long revision, String question, boolean useModel, boolean remember, String sourceFile, Integer sourceLine, String problemId) {}
     public record Evidence(String topic, String file, int line, String observation) {}
     public record Message(String role, String text, String engine, boolean remembered, List<String> evidenceUsed) {}
 
@@ -106,6 +110,9 @@ public class CodeWorkspaceService {
         public List<Evidence> evidence = new ArrayList<>();
         public List<String> gaps = new ArrayList<>();
         public List<Message> messages = new ArrayList<>();
+        // Chat history remains readable locally. A change of memory starts a new model context.
+        public String memoryVersion = "";
+        public int contextFrom;
     }
 
     public Report current(long userId) {
@@ -179,7 +186,11 @@ public class CodeWorkspaceService {
             }
             if (scans.get(account.id()) != scan) throw conflict();
             tx.executeWithoutResult(status -> {
-                if (previous != null) report.messages.addAll(previous.messages);
+                if (previous != null) {
+                    report.messages.addAll(previous.messages);
+                    report.memoryVersion = previous.memoryVersion;
+                    report.contextFrom = previous.contextFrom;
+                }
                 save(account.id(), previous, report);
                 rememberFolder(account.id(), report);
             });
@@ -286,7 +297,7 @@ public class CodeWorkspaceService {
     }
 
     private void rememberFolder(long userId, Report report) {
-        for (TopicCount topic : report.topics) rememberSignal(userId, report, topic, "strength", "观察到专题");
+        for (TopicCount topic : report.topics) rememberSignal(userId, report, topic, "exposure", "观察到专题");
         for (TopicCount issue : report.recurringIssues) rememberSignal(userId, report, issue, "code_issue", "多文件出现待复核问题");
     }
 
@@ -376,11 +387,23 @@ public class CodeWorkspaceService {
         trace.add(Objects.toString(report.folder, "").isBlank() ? "检查本地代码报告 · 暂无目录扫描报告"
                 : "读取目录 " + report.folder + " 的扫描报告 · " + report.files.size() + " 个文件");
         if (workspace.assessment != null || !workspace.assessmentHistory.isEmpty()) trace.add("读取限时短测结果");
-        var remembered = memory.list(account.id(), true).stream().limit(10).map(item -> item.statement).toList();
+        Problem linked = coachMemory.questionProblem(question, input.problemId());
+        var remembered = coachMemory.context(account.id(), question + (linked == null ? "" : String.join(" ", linked.tags)), 10);
+        var recent = Planner.distinctProblems(coachMemory.visibleFeedback(account.id(), workspace));
+        String memoryVersion = coachMemory.version(account.id());
+        if (!memoryVersion.equals(report.memoryVersion)) report.contextFrom = report.messages.size();
+        report.memoryVersion = memoryVersion;
+        if (linked != null) trace.add("关联题目 · " + linked.code + " " + linked.title);
         trace.add("检索有效教练记忆 · " + remembered.size() + " 条");
         if (source != null) trace.add("读取用户选中的源码 · " + source.file() + ":" + source.firstLine());
         String engine = input.useModel() ? "fallback" : "rules";
-        String answer = rulesReply(account, workspace, cf, report, question);
+        String answer = rulesReply(account, workspace, cf, report, question, recent);
+        if (linked != null) {
+            answer = "这道 " + linked.code + " 可以从" + String.join("、", linked.tags) + "入手。"
+                    + "先列最小样例，再根据数据范围推算可接受的复杂度。你是卡在思路、实现还是验证？";
+        }
+        if (!remembered.isEmpty() && (linked != null || question.matches("(?s).*(我说过|你记得|记忆|你了解|提到过).*")))
+            answer += "\n结合之前的记录 · " + remembered.get(0);
         if (input.useModel()) {
             JsonNode reply = ai.workspaceReply(account, """
                     你是 ACM 教练。围绕目录报告和对话回答用户，区分可见证据、自述和待验证推断。
@@ -393,11 +416,13 @@ public class CodeWorkspaceService {
                     "gaps", report.gaps, "evidence", report.evidence, "nextQuestion", report.nextQuestion),
                     "trainingData", Map.of("profile", workspace.profile, "codeforces", cf,
                             "effectiveTrainingLevel", Planner.trainingLevel(workspace),
-                            "feedback", workspace.feedback.stream().skip(Math.max(0, workspace.feedback.size() - 8)).toList(),
-                            "mistakes", AbilityDetails.mistakes(workspace.feedback), "memory", remembered,
+                            "feedback", recent.stream().skip(Math.max(0, recent.size() - 8)).toList(),
+                            "mistakes", AbilityDetails.mistakes(recent), "memory", remembered,
+                            "problem", linked == null ? Map.of() : linked,
+                            "plan", workspace.plan == null ? List.of() : workspace.plan.tasks,
                             "timedEvidence", workspace.assessment == null ? List.of() : workspace.assessment.results),
                     "sourceExcerpt", source == null ? "" : source,
-                    "recentDialogue", report.messages.stream().skip(Math.max(0, report.messages.size() - 8)).toList(),
+                    "recentDialogue", report.messages.stream().skip(Math.max(report.contextFrom, report.messages.size() - 8)).toList(),
                     "userMessage", question));
             String modelAnswer = clip(reply.path("answer").asText(), 2200);
             if (!modelAnswer.isBlank()) {
@@ -411,83 +436,116 @@ public class CodeWorkspaceService {
         long expectedRevision = report.revision;
         report.messages.add(new Message("user", question, "", input.remember(), List.of()));
         report.messages.add(new Message("coach", answer, engine, false, trace));
-        if (report.messages.size() > 30) report.messages.subList(0, report.messages.size() - 30).clear();
+        if (account.demo()) {
+            report.revision = expectedRevision;
+            if (linked != null) coachMemory.recordHelp(account.id(), workspace, linked, "coach");
+            return report;
+        }
+        if (report.messages.size() > 30) {
+            int drop = report.messages.size() - 30;
+            report.messages.subList(0, drop).clear();
+            report.contextFrom = Math.max(0, report.contextFrom - drop);
+        }
         report.revision++;
         Report updated = report;
         tx.executeWithoutResult(status -> {
+            // A linked response includes a problem-specific hint, even when the question is
+            // also saved as a preference. Remembering the message must not hide that help.
+            if (linked != null) coachMemory.recordHelp(account.id(), workspace, linked, "coach");
+            if (input.remember()) {
+                memory.upsert(account.id(), "constraint", "学员自述：" + question, "来自教练对话",
+                        "code_workspace", updated.id, 1.0);
+                updated.memoryVersion = coachMemory.version(account.id());
+            }
             if (first) save(account.id(), null, updated);
             else update(account.id(), updated, updated.id, expectedRevision);
-            if (input.remember()) {
-                memory.upsert(account.id(), "constraint", "学员自述：" + question, "来自目录教练对话",
-                        "code_workspace", updated.id, 1.0);
-            }
         });
         return report;
     }
 
     /** 规则教练的本地回复：识别专题关键词，结合 CF 通过题与站内复盘给出针对性回答。 */
-    private String rulesReply(Account account, Workspace workspace, Map<String, Object> cf, Report report, String question) {
+    private String rulesReply(Account account, Workspace workspace, Map<String,Object> cf, Report report,
+                              String question, List<Feedback> visible) {
         int level = Planner.trainingLevel(workspace);
         boolean synced = Boolean.TRUE.equals(cf.get("synced"));
-        // 专题名 -> 匹配标签（与 ProfileModeler.AREAS 保持一致）
-        Map<String, List<String>> areas = new LinkedHashMap<>();
-        areas.put("基础实现", List.of("模拟"));
-        areas.put("查找与决策", List.of("二分", "双指针", "贪心"));
-        areas.put("搜索与图论", List.of("搜索", "图论"));
-        areas.put("动态规划", List.of("动态规划"));
-        areas.put("数据结构", List.of("数据结构"));
-        areas.put("数学", List.of("数学"));
-        areas.put("字符串", List.of("字符串"));
-        areas.put("计算几何", List.of("计算几何"));
-        String matched = null;
-        List<String> matchedTags = null;
-        for (var entry : areas.entrySet()) {
-            if (question.contains(entry.getKey())) {
-                matched = entry.getKey();
-                matchedTags = entry.getValue();
-                break;
+        String q = question.toLowerCase(Locale.ROOT).replaceAll("(?<![a-z])dp(?![a-z])", "动态规划");
+        Optional<ProfileModeler.Area> area = ProfileModeler.AREAS.stream()
+                .filter(a -> q.contains(a.name()) || a.tags().stream().anyMatch(q::contains)).findFirst();
+        if (q.matches("(?s).*(失误|卡点|共性|易错|错因|常错|错误|弱点|薄弱|要注意|反复|复盘|问题在哪).*")) {
+            return mistakeReply(account.id(), area.isEmpty() ? visible : visible.stream().filter(f -> {
+                Problem p = store.problem(f.problemId);
+                return p != null && topics.covers(p, area.get().tags());
+            }).toList());
+        }
+        if (q.matches("(?s).*(目录|代码|写过|源码|本地|文件).*")) {
+            if (Objects.toString(report.folder, "").isBlank())
+                return "还没读取本地目录。你可以在下方选择代码目录，我会先列出常用算法和可核对的文件，再结合复盘判断哪些能力需要复测。";
+            String examples = report.evidence.stream().limit(3)
+                    .map(e -> e.topic() + " · " + e.file() + " 第 " + e.line() + " 行")
+                    .collect(java.util.stream.Collectors.joining("\n"));
+            return "已读取 " + report.folder + "，共 " + Math.max(report.scannedFiles, report.files.size()) + " 个文件。\n"
+                    + report.summary + (examples.isBlank() ? "" : "\n" + examples)
+                    + "\n这些记录只能说明你接触过相关写法。"
+                    + Objects.toString(report.nextQuestion, "");
+        }
+        if (area.isPresent()) {
+            var a = area.get();
+            List<String> tags = q.contains(a.name()) ? a.tags() : a.tags().stream().filter(q::contains).toList();
+            List<Feedback> rows = visible.stream().filter(f -> {
+                Problem p = store.problem(f.problemId);
+                return p != null && topics.covers(p, tags);
+            }).toList();
+            long confirmed = rows.stream().filter(f -> !"unverified".equals(f.outcome)).count();
+            long passed = rows.stream().filter(f -> "independent".equals(f.outcome)).count();
+            StringBuilder answer = new StringBuilder(String.join("、", tags));
+            if (synced) {
+                Set<String> accepted = store.solved(account.id(), workspace.sync.handle);
+                long solved = store.problems().stream().filter(p -> accepted.contains(p.id) && topics.covers(p, tags)).count();
+                answer.append("在题库中匹配到 ").append(solved).append(" 道 CF 通过题。");
+            }
+            answer.append("有 ").append(confirmed).append(" 道题能判断是否独立完成，其中 ").append(passed).append(" 道独立完成。");
+            if (confirmed < 3) answer.append("样本较少，建议先用陌生题验证。");
+            answer.append("\n").append(mistakeReply(account.id(), rows));
+            return answer.toString();
+        }
+        boolean manual = workspace.profile.manualLevel;
+        String source = synced ? "CF 当前 Rating " + Objects.toString(workspace.sync.rating, "暂无")
+                + "，已通过 " + workspace.sync.solvedCount + " 题。" : "暂无已同步的 CF 记录。";
+        var last = visible.stream().skip(Math.max(0, visible.size() - 8)).filter(f -> !"unverified".equals(f.outcome)).toList();
+        int independent = (int) last.stream().filter(f -> "independent".equals(f.outcome)).count();
+        int band = Math.max(800, 100 * Math.round(level / 100f));
+        return source + (manual ? "你选择了手动起点 " : "当前训练起点 ") + level + "。\n"
+                + (last.isEmpty() ? "还缺少可判断独立性的复盘。" : "最近 " + last.size() + " 道有明确记录的题中，独立完成 " + independent + " 道。")
+                + "建议先做一道 " + band + " 分附近的陌生题，记录首次想到解法和通过的时间。"
+                + (last.size() >= 3 && independent * 4 >= last.size() * 3 ? "如果仍能独立完成，再上探 100 分。" : "卡住时先写下缺少的条件，再看提示。");
+    }
+
+    private String mistakeReply(long user, List<Feedback> rows) {
+        List<Feedback> recent = rows.stream().skip(Math.max(0, rows.size() - 8)).toList();
+        if (recent.isEmpty()) return "还没有可用的复盘。做完一道题后，记下哪里卡住，以及下次要补测的输入。";
+        Set<String> ids = new HashSet<>();
+        recent.forEach(f -> ids.add(f.id));
+        Map<String,Set<String>> examples = new LinkedHashMap<>();
+        Map<String,String> reminders = new HashMap<>();
+        for (Observation o : memory.list(user, true)) {
+            if (o.cause.isBlank()) continue;
+            for (MemoryEvidence e : o.evidence) {
+                if (!"example".equals(e.role()) || !ids.contains(e.feedbackId())) continue;
+                examples.computeIfAbsent(o.cause, k -> new LinkedHashSet<>()).add(e.code());
+                reminders.put(o.cause, o.reminder);
             }
         }
-        if (matched == null) {
-            outer:
-            for (var entry : areas.entrySet()) {
-                for (String tag : entry.getValue()) {
-                    if (question.contains(tag)) {
-                        matched = entry.getKey();
-                        matchedTags = entry.getValue();
-                        break outer;
-                    }
-                }
-            }
+        if (examples.isEmpty()) return "最近 " + recent.size() + " 道题没有可用的已确认错因。下一次复盘时，可以写下触发错误的最小样例。";
+        var frequent = examples.entrySet().stream().sorted(Comparator.<Map.Entry<String,Set<String>>>comparingInt(e -> e.getValue().size())
+                .reversed().thenComparing(Map.Entry::getKey)).limit(2).toList();
+        StringBuilder answer = new StringBuilder("最近 ").append(recent.size()).append(" 道有复盘的题中，");
+        answer.append(frequent.get(0).getValue().size() > 1 ? "重复出现的失误值得先查。" : "暂时没发现重复失误，下面是单次观察。");
+        for (var row : frequent) {
+            String codes = row.getValue().stream().limit(3).collect(java.util.stream.Collectors.joining("、"));
+            answer.append("\n").append(row.getKey()).append(" · ").append(row.getValue().size()).append(" 题（")
+                    .append(codes).append("）。").append(reminders.get(row.getKey()));
         }
-        Set<String> acceptedIds = synced ? store.solved(account.id(), workspace.sync.handle) : Set.of();
-        StringBuilder sb = new StringBuilder();
-        if (matched != null) {
-            int total = 0;
-            int solvedInArea = 0;
-            int feedbackInArea = 0;
-            for (Problem problem : store.problems()) {
-                if (problem.tags == null || Collections.disjoint(matchedTags, problem.tags)) continue;
-                total++;
-                if (acceptedIds.contains(problem.id)) solvedInArea++;
-            }
-            for (Feedback feedback : workspace.feedback) {
-                Problem problem = store.problem(feedback.problemId);
-                if (problem != null && problem.tags != null && !Collections.disjoint(matchedTags, problem.tags)) feedbackInArea++;
-            }
-            sb.append("关于「").append(matched).append("」：题库共有 ").append(total).append(" 道题。");
-            if (synced) sb.append("你已在 CF 通过其中 ").append(solvedInArea).append(" 道。");
-            sb.append("站内复盘 ").append(feedbackInArea).append(" 道。");
-            sb.append(feedbackInArea < 3
-                    ? " 建议在周计划里加入该专题、完成后写下复盘，能力评估即可给出等级。"
-                    : " 可继续关注失误点，向更高难度迁移。");
-        } else {
-            sb.append("当前训练参考难度 ").append(level).append("。");
-            sb.append(synced ? "已读取 CF 账号（Rating " + workspace.sync.rating + "，通过 " + workspace.sync.solvedCount + " 题）。" : "尚未关联 CF 账号，可先在个人设置同步。");
-            sb.append("你可以直接问某个专题（如「数学」「动态规划」「图论」），我会结合你的 CF 通过情况和复盘给出针对性建议。");
-        }
-        if (!report.nextQuestion.isBlank()) sb.append(" 另外，").append(report.nextQuestion);
-        return sb.toString();
+        return answer.append("\n你想先用一道新题检查哪一项？可以在长期记忆里安排换题复测。").toString();
     }
 
     public void clear(long userId, String id, long revision) {

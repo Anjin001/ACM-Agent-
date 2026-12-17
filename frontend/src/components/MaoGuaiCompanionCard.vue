@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
-import { Send, Fish, MessageCircle, X, Monitor, Sparkles, Play, Plus, Award } from 'lucide-vue-next'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { Send, Fish, Cookie, Star, MessageCircle, X, Monitor, Sparkles, Play, Plus, Award } from 'lucide-vue-next'
 import MaoGuaiMascot, { type PetMood } from './MaoGuaiMascot.vue'
 import { api } from '../api'
 import { computeAchievements } from '../utils/review'
-import type { Feedback, PetView, Problem, ProfileModel, Task, UpsolvingItem } from '../types'
+import type { Feedback, PetLog, PetView, Problem, ProfileModel, Task, UpsolvingItem } from '../types'
 
 const props = defineProps<{
   streak: number
@@ -34,6 +34,20 @@ const levelupKey = ref(0)
 const question = ref('')
 const asking = ref(false)
 const feeding = ref(false)
+const includeNext = ref(false)
+let retry: { item: string, requestId: string } | null = null
+let replyVersion = 0
+let disposed = false
+let feedTimer: ReturnType<typeof setTimeout>
+const bag = computed(() => [
+  { id: 'fish', label: '小鱼干', icon: Fish, count: props.pet?.fish ?? 0, exp: 20, source: '首次完成新题' },
+  { id: 'snack', label: '点心', icon: Cookie, count: props.pet?.snacks ?? 0, exp: 10, source: '记录错因和自检' },
+  { id: 'star', label: '星果', icon: Star, count: props.pet?.stars ?? 0, exp: 40, source: '独立完成到期复测' },
+] as const)
+function logDesc(row: PetLog) {
+  return [[row.deltaFish, '小鱼干'], [row.deltaSnacks, '点心'], [row.deltaStars, '星果'], [row.deltaExp, '经验']]
+    .filter(([v]) => v).map(([v, what]) => (Number(v) > 0 ? '+' : '') + v + ' ' + what).join(' · ')
+}
 const activePopover = ref<'ask' | 'grow' | null>(null)
 const customBubble = ref('')
 const customNextCheck = ref('')
@@ -79,7 +93,6 @@ const currentMood = computed<PetMood>(() => manualMood.value || autoMood.value)
 const petLevel = computed(() => props.pet?.level ?? 1)
 const petStage = computed(() => props.pet?.stage ?? 1)
 const petStageName = computed(() => props.pet?.stageName ?? '奶团毛怪')
-const petFish = computed(() => props.pet?.fish ?? 0)
 const petBalloon = computed(() => props.pet?.balloonColor ?? 'green')
 const petProgressPct = computed(() => Math.max(0, Math.min(100, Math.round((props.pet?.progress ?? 0) * 100))))
 
@@ -120,20 +133,36 @@ watch(
   () => props.celebrateKey,
   (val, oldVal) => {
     if (val !== oldVal) {
-      flashMood('happy', '漂亮！又完成一题，小鱼干已入罐，点「投喂」奖励毛怪吧！', 5200)
+      flashMood('happy', '又完成了一题！看看背包，选份食物一起庆祝吧。', 5200)
       pokeKey.value++
     }
   },
 )
 
+function resetBubble() {
+  ++replyVersion
+  clearTimeout(moodResetTimer)
+  manualMood.value = null
+  customBubble.value = ''
+  customNextCheck.value = ''
+}
+watch(() => props.nextTask?.problemId, () => {
+  includeNext.value = false
+  resetBubble()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  resetBubble()
+  clearTimeout(feedTimer)
+})
 function flashMood(mood: PetMood, line: string, duration = 4200) {
+  if (disposed) return
+  ++replyVersion
   manualMood.value = mood
   customBubble.value = line
   customNextCheck.value = ''
   clearTimeout(moodResetTimer)
-  moodResetTimer = setTimeout(() => {
-    manualMood.value = null
-  }, duration)
+  moodResetTimer = setTimeout(resetBubble, duration)
 }
 
 function handlePoke() {
@@ -156,8 +185,9 @@ function syncPetToDesktop(pet: PetView) {
   window.xunlianDesktop?.notifyEvent?.({ type: 'pet-sync', pet })
 }
 
-async function feedTreat() {
-  if (feeding.value) return
+async function feedTreat(item: 'fish' | 'snack' | 'star') {
+  if (feeding.value || asking.value) return
+  if (retry?.item !== item) retry = { item, requestId: crypto.randomUUID() }
   feeding.value = true
   rapidPokes = []
   try {
@@ -168,41 +198,37 @@ async function feedTreat() {
       evolved?: boolean
       message?: string
       pet?: PetView
-    }>('/pet/feed', 'POST', { count: 1 })
+    }>('/pet/feed', 'POST', { count: 1, ...retry })
+    if (disposed) return
+    retry = null
     if (res.pet) syncPetToDesktop(res.pet)
     if (!res.ok) {
-      flashMood('hungry', res.message || '小鱼干罐头空啦，快去做一道题赚小鱼干吧～', 4200)
+      flashMood('hungry', res.message || '背包里的食物已经用完了。', 4200)
       return
     }
     feedKey.value++
     if (res.evolved || res.leveledUp) {
-      setTimeout(() => {
-        levelupKey.value++
-        flashMood('levelup', res.message || '毛怪升级进化啦！', 5600)
-      }, 320)
+      levelupKey.value++
+      flashMood('levelup', res.message || '毛怪升级啦！', 5200)
     } else {
-      setTimeout(() => {
-        flashMood('eating', res.message || '咔哧咔哧！小鱼干真香！', 2400)
-      }, 300)
+      flashMood('eating', res.message || '咔哧咔哧，好吃！', 3200)
     }
   } catch {
-    flashMood('idle', '刚才没连上服务，小鱼干还在罐头里没丢哦～', 3200)
+    flashMood('idle', '还没收到投喂结果，再点同一种食物重试。', 4800)
   } finally {
-    setTimeout(() => {
-      feeding.value = false
-    }, 360)
+    if (!disposed) feedTimer = setTimeout(() => { feeding.value = false }, 480)
   }
 }
 
 async function updateCustomize(patch: { balloonColor?: string }) {
   try {
     const res = await api<{ ok: boolean; pet?: PetView }>('/pet/customize', 'POST', patch)
-    if (res.pet) {
+    if (!disposed && res.pet) {
       syncPetToDesktop(res.pet)
       pokeKey.value++
     }
   } catch {
-    // ignore transient error
+    flashMood('idle', '暂时无法更新配色，请重试。')
   }
 }
 
@@ -218,6 +244,8 @@ function sendQuickPrompt(text: string) {
 async function askHint() {
   const q = question.value.trim()
   if (!q || asking.value) return
+  resetBubble()
+  const version = replyVersion
   asking.value = true
   manualMood.value = 'thinking'
   customBubble.value = '毛怪戴上眼镜帮你看切入点…'
@@ -225,13 +253,15 @@ async function askHint() {
   try {
     const res = await api<{ reply: string; nextCheck?: string }>('/pet/hint', 'POST', {
       question: q,
-      problemId: props.nextTask?.problemId || '',
+      problemId: includeNext.value ? props.nextTask?.problemId || '' : '',
     })
+    if (version !== replyVersion) return
+    manualMood.value = null
     customBubble.value = res.reply
     customNextCheck.value = res.nextCheck || ''
     question.value = ''
   } catch {
-    customBubble.value = '刚才没连上后端，再试一次或者告诉我题号（如 455A）吧！'
+    if (version === replyVersion) flashMood('idle', '连接中断，请稍后重试。')
   } finally {
     asking.value = false
   }
@@ -239,7 +269,7 @@ async function askHint() {
 </script>
 
 <template>
-  <aside class="floating-pet-stage" aria-label="毛怪刷题伴侣">
+  <aside class="floating-pet-stage" aria-label="毛怪刷题伴侣" @keydown.esc="activePopover = null">
     <div class="floating-pet-row">
       <div class="floating-bubble">
         <div class="bubble-growth-bar">
@@ -249,7 +279,7 @@ async function askHint() {
           <div class="growth-track"><div class="growth-fill" :style="{ width: petProgressPct + '%' }" /></div>
         </div>
 
-        <p>{{ bubbleText }}</p>
+        <p role="status">{{ bubbleText }}</p>
         <small v-if="customNextCheck">自检：{{ customNextCheck }}</small>
         <div v-if="!customBubble && (upsolving.length > 0 || (nextTask && nextProblem))" class="bubble-cta-row">
           <button
@@ -270,18 +300,16 @@ async function askHint() {
           </button>
         </div>
         <div class="floating-bubble-pills">
-          <button type="button" class="pet-pill fish" :disabled="feeding" @click="feedTreat">
-            <Fish :size="12" />投喂 <span class="mono">{{ petFish }}</span>
-          </button>
           <button
             type="button"
             class="pet-pill"
             :class="{ active: activePopover === 'grow' }"
+            :aria-expanded="activePopover === 'grow'"
             @click="togglePopover('grow')"
           >
             <Sparkles :size="12" />成长
           </button>
-          <button type="button" class="pet-pill primary" @click="togglePopover('ask')">
+          <button type="button" class="pet-pill primary" :aria-expanded="activePopover === 'ask'" @click="togglePopover('ask')">
             <MessageCircle :size="12" />{{ activePopover === 'ask' ? '收起' : '问思路' }}
           </button>
           <button v-if="desktopMode" type="button" class="pet-pill desktop" @click="emit('toggle-pet')">
@@ -304,12 +332,31 @@ async function askHint() {
       </div>
     </div>
 
+    <div class="pet-bag" aria-label="背包，点击食物投喂">
+      <button v-for="food in bag" :key="food.id" type="button" :class="food.id"
+        :title="food.source + '可获得' + food.label + '，投喂一次增加 ' + food.exp + ' 经验'"
+        :aria-label="'投喂' + food.label + '，库存 ' + food.count + '，增加 ' + food.exp + ' 经验'"
+        :disabled="feeding || asking || !food.count" @click="feedTreat(food.id)">
+        <span><component :is="food.icon" :size="17" />{{ food.label }} <b class="mono">×{{ food.count }}</b></span>
+        <small>{{ food.count ? '投喂 +' + food.exp + ' 经验' : food.source }}</small>
+      </button>
+    </div>
     <div v-if="activePopover === 'grow'" class="pet-popover">
       <div class="popover-head">
         <span>毛怪成长 · Lv.{{ petLevel }} {{ petStageName }}</span>
         <button type="button" aria-label="关闭" @click="activePopover = null"><X :size="14" /></button>
       </div>
 
+      <div class="grow-earn">
+        <span v-for="food in bag" :key="food.id"><component :is="food.icon" :size="14" />{{ food.source }} · {{ food.label }} +{{ food.exp }} 经验</span>
+        <span>食物不会过期，休息也不会掉级。</span>
+      </div>
+      <div v-if="pet?.recentLogs?.length" class="grow-block">
+        <strong class="grow-label">最近收支</strong>
+        <div v-for="(row, i) in pet.recentLogs.slice(0, 8)" :key="i" class="grow-log">
+          <span>{{ row.reason }}</span><strong>{{ logDesc(row) }}</strong>
+        </div>
+      </div>
       <div class="grow-stages">
         <div
           v-for="st in pet?.stages || []"
@@ -385,6 +432,9 @@ async function askHint() {
           <Send :size="14" />
         </button>
       </form>
+      <label v-if="nextProblem" class="ask-target"><input v-model="includeNext" type="checkbox" />
+        针对 {{ nextProblem.code }} 提示</label>
+      <small class="ask-note">指定题目或输入题号会记录一次求助。泛问知识点不影响独立完成统计。</small>
       <div class="ask-chips">
         <button
           v-for="prompt in quickPrompts"
@@ -402,19 +452,24 @@ async function askHint() {
 
 <style scoped>
 .floating-pet-stage {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  justify-content: flex-end;
-  gap: 8px;
-  flex-shrink: 0;
+  position:relative;
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+  gap:14px;
+  container-type:inline-size;
+  border:1px solid #26a38830;
+  border-radius:20px;
+  padding:17px;
+  background:radial-gradient(ellipse at 94% 10%,#f9ecbc69,transparent 48%),
+    radial-gradient(circle,#149f8024 1px,transparent 1.2px) 0 0 / 15px 15px,
+    linear-gradient(135deg,#e1f8ef,#e6f4fb 88%);
 }
-.floating-pet-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 10px;
+:global(:root[data-theme='dark'] .floating-pet-stage) {
+  background:radial-gradient(ellipse at 90% 10%,#15796877,transparent 55%),
+    radial-gradient(circle,#d9fff524 1px,transparent 1.2px) 0 0 / 15px 15px,#152f39;
 }
+.floating-pet-row { display:flex; align-items:center; gap:8px; flex:1; }
 .floating-sprite {
   flex-shrink: 0;
   filter: drop-shadow(0 12px 20px rgba(15, 23, 42, 0.14));
@@ -426,7 +481,8 @@ async function askHint() {
 }
 
 .floating-bubble {
-  max-width: 266px;
+  min-width: 0;
+  flex:1;
   padding: 11px 13px;
   border-radius: 18px 18px 4px 18px;
   background: rgba(255, 255, 255, 0.95);
@@ -435,7 +491,6 @@ async function askHint() {
   box-shadow: 0 12px 28px rgba(15, 23, 42, 0.08);
   display: grid;
   gap: 7px;
-  margin-bottom: 12px;
 }
 
 .bubble-growth-bar {
@@ -515,14 +570,6 @@ async function askHint() {
   background: #0f172a;
   color: #ffffff;
 }
-.pet-pill.fish {
-  background: #fef3c7;
-  color: #92400e;
-}
-.pet-pill.fish:hover {
-  background: #f59e0b;
-  color: #451a03;
-}
 .pet-pill.primary {
   background: #0f172a;
   color: #ffffff;
@@ -544,7 +591,10 @@ async function askHint() {
   right: 0;
   top: calc(100% + 6px);
   z-index: 30;
-  width: min(356px, 88vw);
+  width: min(420px, 100%);
+  max-height:min(59vh,520px);
+  overflow:auto;
+  overscroll-behavior:contain;
   padding: 13px 14px;
   border-radius: 18px;
   background: rgba(255, 255, 255, 0.97);
@@ -771,19 +821,42 @@ async function askHint() {
   color: #166534;
 }
 
-@media (max-width: 720px) {
-  .floating-pet-stage {
-    align-items: flex-start;
-  }
-  .floating-pet-row {
-    flex-direction: row-reverse;
-  }
-  .floating-bubble {
-    margin-bottom: 0;
-  }
-  .pet-popover {
-    right: auto;
-    left: 0;
-  }
+.pet-bag {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;}
+.pet-bag button {
+  display:grid;align-content:center;gap:4px;padding:9px 2px;
+  background:var(--surface);border:1px solid var(--border);border-radius:13px;
+  color:var(--ink);box-shadow:0 2px 5px #052b3007;transition:transform .15s,box-shadow .15s;
+}
+.pet-bag button:enabled:hover {transform:translateY(-2px);box-shadow:0 4px 10px #046e5f18;border-color:#3fae87;}
+.pet-bag button:disabled {opacity:.85;cursor:default;background:color-mix(in srgb,var(--surface),transparent 20%);}
+.pet-bag span,.grow-earn span,.ask-target {display:flex;align-items:center;justify-content:center;gap:4px;font-size:12px;font-weight:650;}
+.pet-bag small {color:var(--muted);font-size:11.5px;}
+.pet-bag .fish svg {color:#208dcc;fill:#3daef438;}
+.pet-bag .snack svg {color:#b06b23;fill:#ffbd4b48;}
+.pet-bag .star svg {color:#ae63cf;fill:#cf76ee38;}
+.grow-earn {background:var(--bg);padding:9px;border-radius:10px;display:grid;gap:4px;}
+.grow-earn span,.ask-target {justify-content:start;gap:6px;line-height:1.5;color:var(--ink-soft);}
+.ask-target input {width:16px;height:16px;}
+.ask-note {color:var(--muted);font-size:12px;line-height:1.6;}
+.grow-log {display:flex;align-items:center;justify-content:space-between;gap:5px;font-size:12px;padding:5px 0;line-height:1.5;color:var(--ink-soft);overflow-wrap:anywhere;}
+.grow-log strong {color:var(--ink);white-space:nowrap;}
+.growth-stage {color:var(--ink);}
+.growth-exp {color:var(--muted);}
+.floating-bubble p {overflow-wrap:anywhere;max-height:160px;overflow:auto;white-space:pre-line;}
+@container (max-width:410px) {
+  .floating-sprite {width:108px;}
+  .floating-sprite :deep(button) {max-width:100%;max-height:108px;}
+  .floating-bubble {padding:10px;}
+}
+@container (max-width:335px) {
+  .floating-sprite {width:72px;}
+  .floating-sprite :deep(button) {max-height:72px;}
+  .pet-bag {gap:4px;}
+  .pet-bag span {gap:2px;font-size:11px;}
+  .pet-bag small {font-size:10px;}
+  .pet-bag span svg {width:12px;}
+  .floating-bubble-pills {gap:3px;}
+  .pet-pill {padding:6px;}
+  .grow-stages {grid-template-columns:1fr 1fr;}
 }
 </style>

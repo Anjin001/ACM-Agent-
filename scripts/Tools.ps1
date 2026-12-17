@@ -76,3 +76,21 @@ function Find-Maven {
     Expand-Archive -LiteralPath $archive -DestinationPath $cache -Force
     return (Join-Path $cache 'apache-maven-3.9.11/bin/mvn.cmd')
 }
+
+# A git pull can change either half of the packaged application. Ignore generated assets.
+function Test-CoachBuildNeeded {
+    param([string]$ProjectRoot, [string]$Jar)
+    if (-not (Test-Path -LiteralPath $Jar -PathType Leaf)) { return $true }
+    $built = (Get-Item -LiteralPath $Jar).LastWriteTimeUtc
+    foreach ($relative in @('backend/pom.xml', 'backend/src/main/java', 'backend/src/main/resources',
+                             'frontend/index.html', 'frontend/package.json', 'frontend/package-lock.json',
+                             'frontend/src', 'frontend/public', 'frontend/vite.config.ts')) {
+        $source = Join-Path $ProjectRoot $relative
+        if (-not (Test-Path -LiteralPath $source)) { continue }
+        $newer = Get-ChildItem -LiteralPath $source -Recurse -File |
+            Where-Object { $_.FullName -notmatch '[\\/]resources[\\/]static[\\/]' -and $_.LastWriteTimeUtc -gt $built } |
+            Select-Object -First 1
+        if ($newer) { return $true }
+    }
+    return $false
+}

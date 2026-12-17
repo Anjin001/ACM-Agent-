@@ -60,6 +60,7 @@ interface View {
     startedAt: number
     finishedAt: number | null
     plannedMinutes: number
+    reviewClaimId?: string | null
     reason: string
     hints: { text: string; at: number }[]
     analysisUsed: boolean
@@ -178,6 +179,7 @@ const minutes = ref<number | ''>('')
 const note = ref('')
 const mistakeNote = ref('')
 const confirmedCause = ref('')
+const checkedTarget = ref(false)
 const reviewSuggestion = ref<ReviewSuggestion>()
 const suggesting = ref(false)
 const keepCode = ref(false)
@@ -258,6 +260,7 @@ function loadDraft() {
     if (Number.isFinite(d.minutes) && d.minutes >= 1 && d.minutes <= 600) minutes.value = d.minutes
     if (typeof d.note === 'string') note.value = d.note.slice(0, 1500)
     if (typeof d.mistakeNote === 'string') mistakeNote.value = d.mistakeNote.slice(0, 400)
+    checkedTarget.value = d.checkedTarget === true
     if (typeof d.confirmedCause === 'string') confirmedCause.value = d.confirmedCause.slice(0, 400)
     const suggestion = d.reviewSuggestion
     if (
@@ -288,6 +291,7 @@ watch(
     note,
     mistakeNote,
     confirmedCause,
+    checkedTarget,
     reviewSuggestion,
     followParent,
     followQuestion,
@@ -310,6 +314,7 @@ watch(
           note: note.value,
           mistakeNote: mistakeNote.value,
           confirmedCause: confirmedCause.value,
+          checkedTarget: checkedTarget.value,
           reviewSuggestion: reviewSuggestion.value,
           followParent: followParent.value,
           followQuestion: followQuestion.value,
@@ -546,6 +551,7 @@ function finish() {
       note: note.value,
       mistakeNote: mistakeNote.value,
       confirmedCause: confirmedCause.value,
+          checkedTarget: checkedTarget.value,
     }
     try {
       detail.value = await api<View>(base.value + '/finish', 'POST', submission)
@@ -553,6 +559,7 @@ function finish() {
         rawDraft() === sentDraft &&
         note.value === submission.note &&
         mistakeNote.value === submission.mistakeNote &&
+        checkedTarget.value === submission.checkedTarget &&
         confirmedCause.value === submission.confirmedCause &&
         minutes.value === submission.minutes &&
         externalHelp.value === submission.externalHelp
@@ -1190,6 +1197,10 @@ onUnmounted(() => {
               </div>
 
               <form class="practice-form" @submit.prevent="finish">
+                <label v-if="detail.practice.reviewClaimId" class="confirm-retest">
+                  <input v-model="checkedTarget" type="checkbox" />
+                  我已经核对上次的易错点，本题没有再犯。到期后独立通过可获星果。
+                </label>
                 <div class="review-two-col">
                   <div v-if="accepted" class="accepted-banner">
                     <CheckCircle2 :size="15" />本次 CF 提交已确认 AC

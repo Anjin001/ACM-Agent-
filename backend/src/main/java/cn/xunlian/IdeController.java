@@ -26,15 +26,17 @@ import static cn.xunlian.Models.*;
 public class IdeController {
     private final CoachStore store;
     private final CoachMemory memory;
+    private final PetStore pets;
     private final PracticeProblemContext problemContext;
     private final ObjectMapper json;
     private final String cfApiBase;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(8)).build();
 
-    public IdeController(CoachStore store, CoachMemory memory, PracticeProblemContext problemContext,
+    public IdeController(PetStore pets, CoachStore store, CoachMemory memory, PracticeProblemContext problemContext,
                          ObjectMapper json, @Value("${cf.api-base:https://codeforces.com/api/}") String cfApiBase) {
         this.store = store;
         this.memory = memory;
+        this.pets = pets;
         this.problemContext = problemContext;
         this.json = json;
         this.cfApiBase = cfApiBase.endsWith("/") ? cfApiBase : cfApiBase + "/";
@@ -51,7 +53,7 @@ public class IdeController {
 
     @GetMapping("/runtime")
     public Map<String, Object> runtime() {
-        return Map.of("desktopProtocol", "client-evidence-v1", "stressWorkbench", true);
+        return Map.of("desktopProtocol", "client-evidence-v1", "stressWorkbench", true, "petInventory", true);
     }
 
     @GetMapping("/tasks")
@@ -101,6 +103,7 @@ public class IdeController {
     }
 
     @PostMapping("/submit-record")
+    @org.springframework.transaction.annotation.Transactional
     public Map<String, Object> recordSubmission(@RequestBody SubmitRecordRequest body, HttpServletRequest request) {
         long userId = ensureUserId(request);
         Problem problem = resolveProblem(body.problemId());
@@ -136,13 +139,13 @@ public class IdeController {
                 || workspace.practices.values().stream().anyMatch(p -> p.finishedAt == null && problem.id.equals(p.problemId))
                 || workspace.feedback.stream().anyMatch(f -> targetTaskId.equals(f.taskId)));
         boolean ojAccepted = Set.of("OK", "AC", "ACCEPTED").contains(Objects.toString(body.ojVerdict(), "").strip().toUpperCase(Locale.ROOT));
-        boolean localAccepted = "AC".equalsIgnoreCase(Objects.toString(body.localVerdict(), "").strip()) && body.markCompleted();
         boolean workspaceDirty = false;
         if (body.markCompleted() && ojAccepted && matchedTask != null && !preserved && !store.account(userId).demo()) {
             matchedTask.status = "unverified";
             Feedback fb = new Feedback();
             fb.id = UUID.randomUUID().toString();
             fb.taskId = targetTaskId;
+            fb.reviewClaimId = matchedTask.reviewClaimId;
             fb.problemId = problem.id;
             fb.outcome = "unverified";
             fb.minutes = Math.max(1, Math.min(300, body.minutes() == null ? Math.max(5, matchedTask.minutes / 2) : body.minutes()));
@@ -161,12 +164,7 @@ public class IdeController {
             taskUpdated = true;
         }
 
-        int fishEarned = 0;
-        if (ojAccepted || localAccepted) {
-            String src = ojAccepted ? "OJ AC" : "本地全样例通过";
-            fishEarned = PetService.rewardForSolve(workspace, problem, problem.id, src, true, false);
-            if (fishEarned > 0) workspaceDirty = true;
-        }
+        int fishEarned = ojAccepted ? pets.solve(userId, problem, "原站通过") : 0;
         if (workspaceDirty) {
             store.save(userId, snapshot.revision(), workspace);
         }
@@ -180,7 +178,7 @@ public class IdeController {
         out.put("taskStatus", matchedTask == null ? "" : matchedTask.status);
         out.put("revision", latest.revision());
         out.put("petReward", fishEarned);
-        out.put("pet", PetService.view(latest.workspace()));
+        out.put("pet", pets.view(userId));
         out.put("message", preserved ? detail + "。保留已有陪练或复盘，不覆盖完成状态。" : detail);
         return out;
     }

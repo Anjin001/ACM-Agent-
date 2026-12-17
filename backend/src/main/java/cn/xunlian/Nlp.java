@@ -35,6 +35,10 @@ public final class Nlp {
         Map<Integer, Integer> overrides = new LinkedHashMap<>();
         List<String> notes = new ArrayList<>();
 
+        if (s.matches("(?s).*(本周|这周|这星期|整周)(?:剩下的?|所有|全部|的|都|训练|计划|先|暂停|暂时|想|要|只|安排|一律|直接)*?(?:休息|取消|不练|暂停)(?:训练|计划|了|吧|一周|[，。,.!！\\s]|$).*")) {
+            for (int day = 0; day < 7; day++) overrides.put(day, 0);
+            return new TimeIntent(overrides, List.of("本周暂停训练"), true);
+        }
         boolean daily = s.matches("(?s).*(每天|天天|每日).*");
         int dailyMinutes = duration(s);
         if (daily && dailyMinutes > 0) {
@@ -76,14 +80,19 @@ public final class Nlp {
             notes.add("周末各 " + weekend + " 分钟");
         }
 
-        Matcher relative = Pattern.compile("(今天|今晚|明天|明晚|后天|大后天)").matcher(s);
-        if (relative.find()) {
+        Matcher relative = Pattern.compile("(今天|今晚|明天|明晚|大后天|后天)").matcher(s);
+        while (relative.find()) {
             int day = today.getDayOfWeek().getValue() - 1;
-            if (relative.group(1).startsWith("明")) day = (day + 1) % 7;
-            else if (relative.group(1).startsWith("后")) day = (day + 2) % 7;
-            else if (relative.group(1).startsWith("大后")) day = (day + 3) % 7;
-            int minutes = duration(window(s, relative.start(), relative.end()));
-            if (minutes > 0) {
+            if (relative.group(1).startsWith("明")) day++;
+            else if (relative.group(1).startsWith("后")) day += 2;
+            else if (relative.group(1).startsWith("大后")) day += 3;
+            if (day >= 7) continue;
+            String tail = segment(s, relative.end());
+            int minutes = duration(tail);
+            if (isRest(tail)) {
+                overrides.put(day, 0);
+                notes.add(WEEKDAY_LABELS[day] + "休息");
+            } else if (minutes > 0) {
                 overrides.put(day, minutes);
                 notes.add(WEEKDAY_LABELS[day] + " " + minutes + " 分钟");
             }
@@ -117,9 +126,9 @@ public final class Nlp {
     static {
         CAUSE_LEXICON.put("边界", List.of("边界", "越界", "开区间", "闭区间", "端点", "等号", "最后一组", "多组数据", "off-by-one"));
         CAUSE_LEXICON.put("复杂度", List.of("超时", "tle", "复杂度", "剪枝", "常数", "卡时限", "跑不过", "n方"));
-        CAUSE_LEXICON.put("审题", List.of("题意", "读错", "看漏", "没看清", "范围", "输入格式", "理解偏"));
-        CAUSE_LEXICON.put("实现", List.of("手误", "初始化", "未初始化", "打错", "写错", "变量名", "细节", "下标"));
-        CAUSE_LEXICON.put("算法", List.of("不会", "没思路", "想不到", "没见过", "模板", "题解", "正解"));
+        CAUSE_LEXICON.put("审题", List.of("题意", "读错", "看漏", "漏看", "没看清", "范围", "输入格式", "理解偏"));
+        CAUSE_LEXICON.put("实现", List.of("手误", "初始化", "未初始化", "打错", "写错", "变量名", "细节", "下标", "未清空", "没清空", "溢出", "未开 long long"));
+        CAUSE_LEXICON.put("算法", List.of("不会", "没思路", "想不到", "没见过", "模板", "题解", "状态转移卡壳", "正解"));
         CAUSE_LEXICON.put("时间", List.of("时间不够", "来不及", "赶时间", "太慢", "没时间写"));
     }
 
@@ -178,6 +187,7 @@ public final class Nlp {
     }
 
     private static int weekdayIndex(String ch) {
+        if ("天".equals(ch)) return 6;
         int index = WEEKDAY_CHARS.indexOf(ch);
         return index < 0 ? 0 : index;
     }

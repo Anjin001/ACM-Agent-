@@ -2,11 +2,13 @@
 
 面向软件项目管理课程的本地迭代版。覆盖专题学习、理解题诊断、代码验证、公开做题记录、周计划与复盘调整，并包含能力评估、限时短测、教练记忆与本地代码工作区。
 
+新版入口见 [教练记忆与毛怪养成](docs/教练记忆与毛怪养成.md)。桌面端在系统托盘退出旧版后，双击「启动桌面客户端.bat」。网页版和桌面端可任选其一，请避免新旧服务同时写入同一训练库。
+
 ## 快速启动
 
 在 Windows 双击根目录的 `启动.bat`，然后访问 [训练工作台](http://127.0.0.1:18080)。首次进入课程演示空间，可以从左下角创建独立账号。
 
-首次构建需要联网，要求 Node.js 22.12+、npm、JDK 17+。脚本会寻找 `JAVA_HOME`、PATH、常见安装目录，以及用户缓存 `~/.cache/acm-coach-tools` 中的 JDK；都找不到时会自动下载 JDK 17 到该缓存。Maven 同样优先使用已有版本，缺少时下载到用户缓存。也可自行安装 JDK 17+ 并设置 `JAVA_HOME`，脚本会优先使用。首次构建会安装前端依赖、构建页面，并运行 39 项后端测试（含训练方案库 3 项、随机轮换与历史恢复 1 项）。`frontend/node_modules` 存在且 `package-lock.json` 未变时会跳过依赖安装。
+首次构建需要联网，要求 Node.js 22.12+、npm、JDK 17+。脚本会寻找 `JAVA_HOME`、PATH、常见安装目录，以及用户缓存 `~/.cache/acm-coach-tools` 中的 JDK；都找不到时会自动下载 JDK 17 到该缓存。Maven 同样优先使用已有版本，缺少时下载到用户缓存。也可自行安装 JDK 17+ 并设置 `JAVA_HOME`，脚本会优先使用。首次构建会安装前端依赖、构建页面，并运行后端回归测试。`frontend/node_modules` 存在且 `package-lock.json` 未变时会跳过依赖安装。
 
 ```powershell
 # 构建并运行测试
@@ -120,7 +122,7 @@ node scripts/smoke.mjs
 | 设置与同步 | `PUT /profile` | 保存目标、handle、每日时间预算 |
 | | `POST /sync`、`GET /sync` | 启动 CF 同步任务、查询任务进度 |
 | 计划 | `POST /plan/generate` | 按专题与剩余日期生成本周计划 |
-| | `POST /plan/proposal` | 按自然语言指令生成调整方案（不落库） |
+| | `POST /plan/proposal` | 保存待确认草稿，保留原计划 |
 | | `POST /plan/accept`、`POST /plan/undo` | 应用方案、撤销上一次计划修改 |
 | | `POST /plan/restore` | 按版本号恢复到任意历史计划（需带 revision） |
 | 方案库 | `GET /templates` | 浏览共享方案，标注是否由当前账号保存 |
@@ -129,8 +131,11 @@ node scripts/smoke.mjs
 | | `POST /templates/{id}/use` | 采用共享方案为本周计划，需带 revision |
 | 复盘与画像 | `POST /feedback` | 记录完成情况、用时与文字复盘，同时抽取错因 |
 | | `GET /profile/model` | 按专题返回等级、样本、独立完成率、证据与难度分布 |
+| | `POST /feedback/{id}/confirm` | 补充确认原站通过前是否使用帮助 |
 | 教练记忆 | `GET /memory`、`POST /memory` | 读取观察与事件、手动补充一条观察 |
 | | `PATCH /memory/{id}`、`DELETE /memory/{id}` | 更正或停用、删除某条观察 |
+| | `POST /memory/{id}/retest` | 预览或确认换题复测 |
+| 桌宠 | `GET /pet/state`、`POST /pet/feed`、`POST /pet/customize` | 查看背包、投喂、选择已解锁气球 |
 | 代码审查 | `POST /code/review` | 提交选中片段，返回问题清单与审查记录 |
 | | `GET /code/review` | 读取历史审查记录 |
 
@@ -174,18 +179,9 @@ SQLite 不会自动创建目录，所以在全新检出（`data/` 不存在）�
 | `code_reviews` | 审查结论，只存文件名、行数与字符数，不存源码 |
 | `plan_templates` | 共享训练方案：作者、名称、说明、专题、难度与方案 JSON，带采用次数 |
 
-教练记忆的写入用 upsert 而不是先查后插：
+训练观察按账号、专题和错因关联复盘，重复保存同一份复盘会替换原证据。不同题数和练习次数分别统计。养成背包按账号独立保存。更多表结构与复测规则见 [教练记忆与毛怪养成](docs/教练记忆与毛怪养成.md)。
 
-```sql
-INSERT INTO observations(...) VALUES(...)
-ON CONFLICT(user_id, kind, statement) DO UPDATE SET
-  weight = observations.weight + excluded.weight,
-  updated_at = excluded.updated_at
-```
-
-同一句判断再次出现时累加权重，`(user_id, kind, statement)` 上的唯一索引保证不会留下重复行。这是 SQLite 3.24 起支持的语法；`MemoryStore` 会看驱动名，MySQL 下自动换成语义等价的 `ON DUPLICATE KEY UPDATE`。
-
-需要重置演示数据时，停止服务后删除 `data/` 目录再启动即可。
+演示账号和个人账号保存在同一个数据库里。请先退出所有正在使用此目录的服务并完整备份数据，试用时建议使用单独的数据目录。
 
 WAL 模式下最近的写入先落在 `xunlian.db-wal`，主库文件会长时间停留在很小的体积（刚启动时可能只有 4 KB，而 `-wal` 有 1 MB 以上）。所以要备份或换机器，请把三个文件一起拷，或者先停掉服务让 SQLite 做一次 checkpoint，只拷 `xunlian.db` 会丢掉最近的改动。
 

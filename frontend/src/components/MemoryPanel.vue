@@ -6,33 +6,90 @@ const props = defineProps<{
   observations: Observation[]
   events: MemoryEvent[]
   busy?: string
+  scheduled: string[]
 }>()
 const emit = defineEmits<{
-  correct: [id: string, statement: string, active: boolean]
+  correct: [id: string, statement: string | undefined, active: boolean]
+  retest: [id: string]
+  locate: [problemId: string]
   remove: [id: string]
   add: [kind: string, statement: string]
   refresh: []
 }>()
 
 const kindLabels: Record<string, string> = {
-  goal: '有效目标',
+  goal: '训练目标',
+  exposure: '接触过的专题 · 独立能力待验证',
   constraint: '约束',
   error_pattern: '易错点',
   code_issue: '代码问题',
   strength: '优势',
 }
-const kindOrder = ['goal', 'constraint', 'error_pattern', 'code_issue', 'strength']
+const kindOrder = ['error_pattern', 'constraint', 'goal', 'strength', 'exposure', 'code_issue']
+const scope = ref('all')
+const search = ref('')
+const selectedCause = ref('')
+const filters = [
+  { key: 'all', text: '全部' },
+  { key: 'due', text: '待复测' },
+  { key: 'stable', text: '已稳定' },
+  { key: 'off', text: '已停用' },
+]
+function matches(o: Observation, key: string) {
+  if (key === 'off') return !o.active
+  if (key === 'due') return o.active && o.due && !props.scheduled.includes(o.id)
+  if (key === 'stable') return o.active && o.status === 'stable'
+  return true
+}
+const labels = { recorded:'已记录', observing:'待观察', recurring:'需要巩固', improving:'正在改善', stable:'已稳定 · 暂停提醒' }
 const editing = ref('')
 const draft = ref('')
 const newKind = ref('error_pattern')
 const newStatement = ref('')
 
+// Use distinct problems, not saves or visits. Dates follow the training calendar in Shanghai.
+const trends = computed(() => {
+  const rows = new Map<string, { now: Set<string>, before: Set<string>, claims: Set<string> }>()
+  const calendarDay = (ms: number) => Math.floor((ms + 8 * 3600000) / 86400000)
+  const today = calendarDay(Date.now())
+  for (const o of props.observations) {
+    if (!o.active || !o.cause) continue
+    for (const e of o.evidence) {
+      if (e.role !== 'example') continue
+      const ago = today - calendarDay(Date.parse(e.createdAt))
+      if (!Number.isFinite(ago) || ago < 0 || ago >= 60) continue
+      const row = rows.get(o.cause) ?? { now: new Set<string>(), before: new Set<string>(), claims: new Set<string>() }
+      row.claims.add(o.id)
+      const windowSet = ago < 30 ? row.now : row.before
+      windowSet.add(e.problemId)
+      rows.set(o.cause, row)
+    }
+  }
+  return [...rows].map(([cause,row]) => ({ cause, count:row.now.size, previous:row.before.size, claims:row.claims }))
+    .sort((a,b) => b.count - a.count || b.previous - a.previous)
+})
+const trendMax = computed(() => Math.max(1, ...trends.value.flatMap(t => [t.count, t.previous])))
+function filterCause(cause: string) {
+  scope.value = 'all'
+  search.value = ''
+  selectedCause.value = selectedCause.value === cause ? '' : cause
+}
+function evidenceTitle(role: string) {
+  return role === 'verified' ? '独立验证' : role === 'assisted' ? '暂未验证' : '复盘'
+}
+
+const selectedTrend = computed(() => trends.value.find(t => t.cause === selectedCause.value))
+const filtered = computed(() => props.observations.filter(item =>
+  (!selectedTrend.value || selectedTrend.value.claims.has(item.id)) &&
+  [item.statement, item.detail, item.topic, item.cause, ...item.evidence.map(e => e.code)]
+    .join(' ').toLowerCase().includes(search.value.trim().toLowerCase()),
+))
 const grouped = computed(() =>
   kindOrder
     .map((kind) => ({
       kind,
       label: kindLabels[kind] || kind,
-      items: props.observations.filter((item) => item.kind === kind),
+      items: filtered.value.filter(item => item.kind === kind && matches(item, scope.value)),
     }))
     .filter((group) => group.items.length),
 )
@@ -48,7 +105,7 @@ function commit(item: Observation) {
   editing.value = ''
 }
 function toggle(item: Observation) {
-  emit('correct', item.id, item.statement, !item.active)
+  emit('correct', item.id, undefined, !item.active)
 }
 function addObservation() {
   const text = newStatement.value.trim()
@@ -62,11 +119,6 @@ function formatDate(value: string) {
   if (Number.isNaN(date.getTime())) return value.slice(0, 10)
   return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(date)
 }
-function strength(weight: number) {
-  if (weight >= 3) return '反复出现'
-  if (weight >= 1.6) return '多次出现'
-  return '已记录'
-}
 </script>
 
 <template>
@@ -74,29 +126,82 @@ function strength(weight: number) {
     <div class="mem-head">
       <div>
         <h2>教练记忆<span class="count-label">{{ observations.filter((item) => item.active).length }}</span></h2>
-        <p class="mem-sub">每条观察都带来源，可以更正或停用。生成计划时会引用这些依据。</p>
+        <p class="mem-sub">最近一次失误 3 天后换题验证。独立通过并确认检查项后，间隔 4 天再验证一次。两次都通过，教练就会暂停提醒。</p>
       </div>
       <button class="mem-refresh" :disabled="busy === 'memory'" @click="emit('refresh')">
         刷新
       </button>
     </div>
 
+    <section v-if="trends.length" class="trend-box" aria-label="近 30 天易错点变化">
+      <header>
+        <strong>易错点变化</strong>
+        <span>按题号去重 · 选择错因查看记录</span>
+        <span class="keys"><i />近 30 天 <i class="previous" />前 30 天</span>
+      </header>
+      <div class="trend-list">
+        <button v-for="row in trends" :key="row.cause" type="button"
+          :aria-label="row.cause + '，近 30 天 ' + row.count + ' 题，前 30 天 ' + row.previous + ' 题'"
+          :aria-pressed="row.cause === selectedTrend?.cause" @click="filterCause(row.cause)">
+          <span>{{ row.cause }}</span>
+          <span class="trend-bars">
+            <i :style="{width: 100*row.count/trendMax+'%'}" />
+            <i class="previous" :style="{width: 100*row.previous/trendMax+'%'}" />
+          </span>
+          <span class="mono">{{ row.count }} / {{ row.previous }} 题</span>
+        </button>
+      </div>
+    </section>
+    <div class="mem-controls">
+      <button v-if="selectedTrend" class="clear-cause" type="button" @click="filterCause(selectedTrend.cause)">
+        {{ selectedTrend.cause }} · 清除筛选 ×
+      </button>
+      <nav class="review-filters" aria-label="记忆筛选">
+        <button v-for="tab in filters" :key="tab.key" :class="{ chosen: scope === tab.key }"
+          :aria-pressed="scope === tab.key" @click="scope = tab.key">
+          {{ tab.text }} {{ filtered.filter(o => matches(o,tab.key)).length }}
+        </button>
+      </nav>
+      <input v-model="search" type="search" aria-label="搜索教练记忆" placeholder="搜索专题、题号、记忆内容" />
+    </div>
+    <p v-if="!grouped.length && observations.length" class="mem-empty">当前筛选下没有记忆。</p>
     <p v-if="!observations.length" class="mem-empty">
       还没有沉淀观察。记录一次复盘，或在下面手动补充一条，教练下次排计划时会用上。
     </p>
 
     <div v-for="group in grouped" :key="group.kind" class="mem-group">
       <div class="mem-group-title">{{ group.label }}<span>{{ group.items.length }}</span></div>
+      <div class="memory-grid">
       <article v-for="item in group.items" :key="item.id" class="mem-item" :class="{ off: !item.active }">
         <div class="mem-item-main">
           <template v-if="editing === item.id">
-            <input v-model="draft" class="mem-input" maxlength="200" @keyup.enter="commit(item)" />
+            <input v-model="draft" class="mem-input" maxlength="400" @keyup.enter="commit(item)" />
           </template>
           <p v-else class="mem-statement">{{ item.statement }}</p>
           <div class="mem-meta">
             <span class="mem-source">{{ item.sourceType === 'manual' ? '手动补充' : item.sourceType === 'feedback' ? '来自复盘' : item.sourceType === 'review' ? '来自代码审查' : item.sourceType === 'code_folder' ? '来自整目录扫描' : item.sourceType === 'code_workspace' ? '来自代码教练对话' : '来自设置' }}</span>
-            <span v-if="item.detail" class="mem-detail">{{ item.detail }}</span>
-            <span class="mem-weight">{{ strength(item.weight) }}</span>
+            <span v-if="item.detail && !item.evidence.length" class="mem-detail">{{ item.detail }}</span>
+            <span class="mem-weight">{{ item.active ? labels[item.status] : '已停用' }}</span>
+            <span v-if="item.problemCount">{{ item.problemCount }} 道题 · {{ item.practiceCount }} 次练习</span>
+          </div>
+          <div v-if="item.cause && item.active" class="checkline">
+            <span class="steps" :aria-label="'独立验证 ' + item.validations + ' 次'">
+              <i v-for="idx in 2" :key="idx" :class="{ filled: item.validations >= idx }" />
+            </span>
+            <b>换题验证 {{ item.validations }}/2</b>
+            <span v-if="item.dueOn">{{ item.due ? '已到期' : '建议 ' + item.dueOn + ' 再练' }}</span>
+            <span v-if="item.reminder && item.status !== 'stable'" class="mem-tip">下次检查 · {{ item.reminder }}</span>
+          </div>
+          <details v-if="item.evidence.length" class="evidence-list">
+            <summary>查看练习依据 · {{ item.evidence.length }}</summary>
+            <button v-for="e in [...item.evidence].reverse()" :key="e.feedbackId" type="button" @click="emit('locate', e.problemId)">
+              <strong>{{ e.code }}</strong><time>{{ formatDate(e.createdAt) }}</time><b>{{ evidenceTitle(e.role) }}</b>
+              <span>{{ e.detail }} ↗</span>
+            </button>
+          </details>
+          <div v-if="item.dueOn && item.active" class="mem-actions retest">
+            <button v-if="scheduled.includes(item.id)" disabled>已排入本周</button>
+            <button v-else :disabled="!!busy" @click="emit('retest', item.id)">安排换题复测</button>
           </div>
         </div>
         <div class="mem-actions">
@@ -111,6 +216,7 @@ function strength(weight: number) {
           </template>
         </div>
       </article>
+      </div>
     </div>
 
     <form class="mem-add" @submit.prevent="addObservation">
@@ -124,15 +230,15 @@ function strength(weight: number) {
       <button type="submit" :disabled="!newStatement.trim()">补充</button>
     </form>
 
-    <div v-if="events.length" class="mem-events">
-      <div class="mem-group-title">训练事件<span>{{ events.length }}</span></div>
+    <details v-if="events.length" class="mem-events">
+      <summary class="mem-group-title">最近训练事件<span>{{ events.length }}</span></summary>
       <ol>
         <li v-for="event in events" :key="event.id">
           <span class="mem-event-date">{{ formatDate(event.createdAt) }}</span>
           <span>{{ event.summary }}</span>
         </li>
       </ol>
-    </div>
+    </details>
   </section>
 </template>
 
@@ -189,5 +295,61 @@ function strength(weight: number) {
   .mem-add input {
     flex-basis: 100%;
   }
+}
+.mem-controls,.checkline { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.mem-controls { justify-content:space-between; margin:16px 0; }
+.mem-controls input { max-width:310px; }
+.clear-cause {font-size:13px; color:var(--ink); border:1px solid #17ac9260; background:#10b98114; padding:7px 12px; border-radius:10px;}
+.checkline,.evidence-list { font-size:12px; color:var(--muted); margin-top:8px; }
+.mem-statement { overflow-wrap:anywhere; }
+.mem-item { padding:16px 0; gap:12px; }
+.mem-actions { flex-wrap:wrap; }
+.mem-actions button,.mem-refresh { background:var(--bg); color:var(--ink-soft); min-height:30px; padding:5px 10px; }
+.mem-actions .danger { color:#d55757; }
+.mem-actions.retest button { background:#136c5c; color:white; margin-top:10px; }
+.steps { display:flex; gap:4px; }
+.steps i { height:6px; width:22px; border-radius:12px; background:var(--border-strong); }
+.steps i.filled { background:#0eb783; }
+.evidence-list summary,.mem-events summary { cursor:pointer; }
+.evidence-list button { display:block; text-align:left; color:var(--ink-soft); padding:6px 0; }
+.evidence-list time { margin:0 8px; }
+@media(max-width:680px) { .mem-item {flex-direction:column;} .mem-item-main {width:100%;} .mem-controls input {max-width:none;} .mem-panel {padding:14px;} }
+.trend-box { padding:16px; background:linear-gradient(120deg,#26bd910e,#4ca7ea09); border:1px solid #269e8429; border-radius:15px; margin-top:16px; }
+.trend-box header,.trend-box .keys {display:flex;align-items:center;flex-wrap:wrap;gap:10px;color:var(--muted);font-size:12px;}
+.trend-box header strong {color:var(--ink);font-size:15px;}
+.trend-box .keys {margin-left:auto;gap:6px;}
+.trend-box i {display:block;height:7px;border-radius:6px;background:#15997f;}
+.trend-box .keys i {width:15px;}
+.trend-box .previous {background:#96acc7;}
+.trend-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,265px),1fr));gap:8px 20px;margin-top:12px;}
+.trend-list button {display:grid;grid-template-columns:4em minmax(0,1fr) auto;align-items:center;gap:12px;text-align:left;color:var(--ink-soft);font-size:13px;padding:8px;border:1px solid transparent;border-radius:9px;}
+.trend-list button:hover,.trend-list button[aria-pressed=true] {border-color:#21ae9070;background:var(--surface);}
+.trend-bars {display:grid;gap:4px;}
+.mem-group-title {font-size:14px;color:var(--ink-soft); margin:19px 0 10px;}
+.memory-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px;}
+.memory-grid .mem-item {display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:10px;min-width:0;border:1px solid var(--border);border-radius:14px;padding:17px;}
+.mem-statement {font-weight:650; font-size:15px;}
+.mem-meta {align-items:center;gap:7px;margin-top:8px;}
+.mem-weight {background:#1cba9218;color:var(--ink-soft);border-radius:7px;padding:3px 6px;}
+.mem-tip {width:100%;font-size:13px;color:var(--ink-soft);}
+.mem-detail {max-width:100%;overflow:visible;white-space:normal;overflow-wrap:anywhere;}
+.checkline {gap:7px;margin:12px 0;line-height:1.6;}
+.steps i.filled {background:#189f82;}
+.mem-actions:not(.retest) {align-self:stretch;justify-content:flex-end;margin-top:auto;}
+.mem-actions.retest {max-width:100%;}
+.mem-actions button.danger {background:#de545415;color:#d54949;}
+.mem-actions button {font-size:12px;border-radius:8px;}
+.evidence-list summary {padding:5px 0; color:var(--ink-soft);font-size:13px;}
+.evidence-list button {width:100%; border-left:2px solid #16a08556; padding:7px 12px; margin-top:4px;overflow-wrap:anywhere;line-height:1.55;}
+.evidence-list button span {display:block;color:var(--muted);}
+.evidence-list button:hover {background:var(--bg);}
+.mem-add input,.mem-add select {background:var(--surface);color:var(--ink);}
+.mem-events li {overflow-wrap:anywhere;}
+@media(max-width:1020px){.memory-grid {grid-template-columns:minmax(0,1fr);}}
+@media(max-width:470px){
+  .mem-actions.retest {margin:0;max-width:100%;}
+  .mem-actions.retest button {width:100%;}
+  .trend-box .keys {margin-left:0;}
+  .memory-grid .mem-item {padding:13px;}
 }
 </style>

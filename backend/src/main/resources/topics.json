@@ -1268,9 +1268,24 @@
     "examples": []
   },
   {
+    "name": "哈希与映射",
+    "category": "数据结构",
+    "cfTag": "hashing",
+    "prerequisites": [
+      "模拟"
+    ],
+    "summary": "利用哈希表维护键值、出现次数与不同元素。",
+    "steps": [
+      "确定键和值",
+      "处理重复出现",
+      "估算空间复杂度"
+    ],
+    "examples": []
+  },
+  {
     "name": "字符串哈希",
     "category": "字符串",
-    "cfTag": "hashing",
+    "cfTag": "",
     "prerequisites": [
       "字符串",
       "前缀和与差分"

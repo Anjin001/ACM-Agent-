@@ -16,9 +16,11 @@ import static cn.xunlian.Models.*;
 public class LearningController {
     private final CoachStore store;
     private final CoachController coach;
+    private final PetStore pets;
     private final List<Question> questions;
 
-    public LearningController(CoachStore store, CoachController coach, ObjectMapper json) throws Exception {
+    public LearningController(CoachStore store, CoachController coach, ObjectMapper json, PetStore pets) throws Exception {
+        this.pets = pets;
         this.store = store; this.coach = coach;
         questions = json.readValue(new ClassPathResource("questions.json").getInputStream(), new TypeReference<>() {});
     }
@@ -46,6 +48,7 @@ public class LearningController {
     }
 
     @PostMapping("/assessment")
+    @org.springframework.transaction.annotation.Transactional
     public Map<String,Object> assess(@RequestBody AssessmentRequest body, HttpSession session) {
         List<Question> selected = questions.stream().filter(question -> question.route().equals(body.route())).toList();
         if(selected.isEmpty() || body.answers()==null || body.answers().size()!=selected.size())throw bad("请完成当前路线的全部理解题");
@@ -64,12 +67,14 @@ public class LearningController {
         if(suggested.isEmpty())selected.forEach(question->suggested.add(question.topic()));
         Assessment result=new Assessment(UUID.randomUUID().toString(),body.route(),(int)items.stream().filter(AssessmentItem::correct).count(),items.size(),Instant.now().toString(),items,new ArrayList<>(suggested));
         snapshot.workspace().assessments.add(result);
+        if (result.correct() > 0) pets.activity(id, "微练习-" + result.route(), "完成站内微练习");
         selected.forEach(question->snapshot.workspace().learningHints.remove(question.id()));
         store.save(id,snapshot.revision(),snapshot.workspace());
         return Map.of("state",coach.state(session),"result",result);
     }
 
     @PostMapping("/challenge")
+    @org.springframework.transaction.annotation.Transactional
     public Map<String,Object> challenge(@RequestBody ChallengeRequest body,HttpSession session) {
         if(body.challengeId()==null || !Set.of("binary","overflow","average").contains(body.challengeId()))throw bad("挑战不存在");
         if(body.numbers()==null || body.numbers().isEmpty() || body.numbers().size()>30 || body.numbers().stream().anyMatch(value->value==null || value < -1000000000 || value>1000000000))throw bad("请输入 1～30 个范围在正负十亿以内的整数");
@@ -107,6 +112,7 @@ public class LearningController {
         }
         ChallengeResult result=new ChallengeResult(UUID.randomUUID().toString(),body.challengeId(),List.copyOf(body.numbers()),body.target(),buggy,reference,!buggy.equals(reference),body.fix()==correctFix,body.explanation().trim(),Instant.now().toString());
         snapshot.workspace().challenges.add(result);
+        if (result.correctFix() && result.counterexample()) pets.activity(id, "反例-" + result.challengeId(), "独立找到反例并修复");
         store.save(id,snapshot.revision(),snapshot.workspace());
         return Map.of("state",coach.state(session),"result",result);
     }

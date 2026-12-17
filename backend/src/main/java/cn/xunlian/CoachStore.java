@@ -28,20 +28,23 @@ public class CoachStore {
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final TransactionTemplate tx;
+    private final PetStore pets;
     private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
     private volatile List<Problem> catalog = List.of();
     private volatile Map<String, Problem> catalogById = Map.of();
 
-    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx) {
+    public CoachStore(JdbcTemplate db, ObjectMapper json, TransactionTemplate tx, PetStore pets) {
         this.db = db;
         this.json = json;
         this.tx = tx;
+        this.pets = pets;
     }
 
     @PostConstruct
     void initialize() throws Exception {
         List<Problem> seed = json.readValue(new ClassPathResource("catalog.json").getInputStream(), new TypeReference<>() {});
         saveProblems(seed);
+        pets.migrate();
         if (accountByName("demo") == null) {
             createAccount("demo", UUID.randomUUID().toString(), true);
             Account demo = accountByName("demo");
@@ -89,6 +92,7 @@ public class CoachStore {
                 // 新账号默认用用户名当昵称，避免所有新账号都显示“新同学”。
                 if (!demo) state.profile.name = username;
                 db.update("INSERT INTO workspaces(user_id,revision,payload) VALUES(?,0,?)", account.id(), encode(state));
+                pets.create(account.id(), state.pet);
                 return account;
             });
         } catch (DuplicateKeyException ex) {
@@ -132,7 +136,10 @@ public class CoachStore {
         });
         List<Problem> loaded = db.query("SELECT payload FROM problems ORDER BY id", (rs, row) -> decode(rs.getString(1), Problem.class));
         Map<String, Problem> byId = new LinkedHashMap<>();
-        loaded.forEach(problem -> byId.put(problem.id, problem));
+        loaded.forEach(problem -> {
+            TopicService.correctLegacyTags(problem);
+            byId.put(problem.id, problem);
+        });
         catalogById = Collections.unmodifiableMap(byId);
         catalog = List.copyOf(loaded);
     }
@@ -212,6 +219,23 @@ public class CoachStore {
                 WHERE user_id=? AND LOWER(handle)=LOWER(?) AND submitted_at>=? AND submitted_at<?
                 """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
                 userId, handle, start, end);
+    }
+
+    public int todaySolved(long user, Workspace workspace) {
+        var date = LocalDate.now(Nlp.ZONE);
+        Set<String> ids = new HashSet<>();
+        if (!workspace.profile.handle.isBlank() && workspace.profile.handle.equalsIgnoreCase(workspace.sync.handle)) {
+            submissionsBetween(user, workspace.profile.handle, date.atStartOfDay(Nlp.ZONE).toEpochSecond(),
+                    date.plusDays(1).atStartOfDay(Nlp.ZONE).toEpochSecond()).stream()
+                    .filter(row -> "OK".equals(row.verdict())).forEach(row -> ids.add(row.problemId()));
+        }
+        for (Feedback row : workspace.feedback) {
+            if (row.createdAt == null || !Set.of("independent", "editorial", "unverified", "assisted").contains(Objects.toString(row.outcome, ""))) continue;
+            try {
+                if (Instant.parse(row.createdAt).atZone(Nlp.ZONE).toLocalDate().equals(date)) ids.add(row.problemId);
+            } catch (java.time.format.DateTimeParseException ignored) { /* Legacy timestamps. */ }
+        }
+        return ids.size();
     }
 
     public Set<String> solved(long userId, String handle) {
@@ -299,7 +323,9 @@ public class CoachStore {
                 throw new ResponseStatusException(HttpStatus.CONFLICT, "CF handle 已更改，请重新同步");
             }
             Workspace workspace = snapshot.workspace();
-            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank();
+            boolean initialSync = workspace.sync == null || workspace.sync.syncedAt == null || workspace.sync.syncedAt.isBlank()
+                    || !handle.equalsIgnoreCase(workspace.sync.handle);
+            long previousMax = initialSync ? 0 : latestSubmission(userId, handle);
             Set<String> previousSolved = solved(userId, handle);
             Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
             List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
@@ -325,7 +351,15 @@ public class CoachStore {
             info.solvedCount = solved.size();
             Set<String> newlySolved = new LinkedHashSet<>(solved);
             newlySolved.removeAll(previousSolved);
-            PetService.rewardForCfSync(workspace, newlySolved, initialSync, catalogById);
+            if (!initialSync && previousMax > 0) {
+                Set<String> live = new HashSet<>();
+                submissions.stream().filter(s -> s.id() > previousMax && "OK".equals(s.verdict())).forEach(s -> live.add(s.problemId()));
+                Set<String> history = new HashSet<>(newlySolved);
+                history.removeAll(live);
+                pets.sync(userId, history, true, catalogById);
+                newlySolved.retainAll(live);
+            }
+            pets.sync(userId, newlySolved, initialSync, catalogById);
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);
@@ -358,6 +392,8 @@ public class CoachStore {
         workspace.profile.level = 1200;
         workspace.profile.goal = "巩固二分与搜索，独立完成 1200 分左右的题目";
         workspace.pet.fish = 5;
+        workspace.pet.snacks = 2;
+        workspace.pet.stars = 1;
         workspace.pet.totalFishEarned = 7;
         workspace.pet.totalFishFed = 2;
         workspace.pet.exp = 40;

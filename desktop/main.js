@@ -29,11 +29,13 @@ const { createTemplateStore } = require('./template-store')
 const PORT = Number(process.env.XUNLIAN_PORT || 18082)
 if (!Number.isInteger(PORT) || PORT < 1024 || PORT > 65535) throw new Error('Invalid XUNLIAN_PORT')
 const SMOKE_HIDDEN = process.env.XUNLIAN_DESKTOP_SMOKE === '1'
+// Interactive QA runs against an isolated profile without registering shortcuts or reading the clipboard.
+const PREVIEW = process.env.XUNLIAN_DESKTOP_SMOKE === 'preview'
 const BASE_URL = `http://127.0.0.1:${PORT}`
 // Revalidate the HTML entry on each launch without clearing user data or hashed assets.
 const CLIENT_URL = `${BASE_URL}/?launch=${Date.now()}`
 const ROOT_DIR = path.resolve(__dirname, '..')
-const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach-0.1.0.jar')
+const JAR_PATH = path.join(ROOT_DIR, 'backend', 'target', 'acm-coach.jar')
 const desktopProfile = path.resolve(process.env.XUNLIAN_DESKTOP_PROFILE || path.join(ROOT_DIR, 'data', 'desktop-profile'))
 fs.mkdirSync(desktopProfile, { recursive: true })
 app.setPath('userData', desktopProfile)
@@ -65,6 +67,7 @@ let ideWorkspaceWatcher = null
 let ideWorkspaceDebounce = null
 let ideWorkspaceRoot = process.env.XUNLIAN_IDE_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT
 let activeIdeContext = null
+let accountEpoch = 0
 let lastSubmitOutcome = null
 const pendingSaveResolvers = new Map()
 
@@ -437,6 +440,7 @@ async function launchOjSubmitFromPet({ silent = true } = {}) {
   }
   return ojSubmitter.openSubmit({
     problem: {
+      accountEpoch,
       id: ctx.problemId,
       platform: ctx.platform,
       code: ctx.code,
@@ -450,8 +454,7 @@ async function launchOjSubmitFromPet({ silent = true } = {}) {
   })
 }
 
-async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', ojVerdict = '', ojSubmissionUrl = '', note = '' } = {}) {
-  const ctx = activeIdeContext
+async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', ojVerdict = '', ojSubmissionUrl = '', note = '' } = {}, ctx = activeIdeContext) {
   if (!ctx) return { ok: false, error: '当前没有锁定的题目' }
   const check = ctx.lastCheck || {}
   const res = await backendApi('/ide/submit-record', 'POST', {
@@ -523,19 +526,29 @@ const ojSubmitter = createOjSubmitter({
     companion.broadcastIdeEvent('oj-status', status)
   },
   async onVerdict(verdict) {
-    let petReward = 0
+    // The editor may have switched problems while the judge was running.
+    const submitted = verdict.problem
+    if (!submitted?.id || submitted.accountEpoch !== accountEpoch) return
+    const ctx = {
+      problemId: submitted.id, taskId: verdict.taskId || '',
+      lastCheck: activeIdeContext?.problemId === submitted.id ? activeIdeContext.lastCheck : null,
+    }
+    let receipt
     try {
-      const rec = await recordSubmitToBackend({
+      receipt = await recordSubmitToBackend({
         markCompleted: !!verdict.accepted,
         ojPlatform: verdict.platform,
         ojVerdict: verdict.verdict,
         ojSubmissionUrl: verdict.submissionUrl || '',
-      })
-      petReward = Number(rec?.petReward || 0)
+      }, ctx)
     } catch {
-      // ignore record error, still notify pet
+      // The platform result remains useful even when the local record failed.
     }
-    const enriched = petReward > 0 ? { ...verdict, petReward } : verdict
+    if (submitted.accountEpoch !== accountEpoch) return
+    const enriched = {
+      ...verdict, saved: !!receipt?.ok, taskUpdated: !!receipt?.taskUpdated,
+      petReward: Number(receipt?.petReward || 0),
+    }
     if (petWin && !petWin.isDestroyed()) {
       petWin.showInactive()
       petWin.webContents.send('pet:oj-verdict', enriched)
@@ -703,7 +716,7 @@ function probeBackend() {
       res.on('end', () => {
         try {
           const state = JSON.parse(body)
-          resolve(state.desktopProtocol === 'client-evidence-v1' && state.stressWorkbench === true ? 'ready' : 'occupied')
+          resolve(state.desktopProtocol === 'client-evidence-v1' && state.stressWorkbench === true && state.petInventory === true ? 'ready' : 'occupied')
         } catch {
           resolve('occupied')
         }
@@ -836,6 +849,10 @@ function createMainWindow() {
   })
 
   mainWin.on('close', (event) => {
+    if (PREVIEW && !quitting) {
+      app.quit()
+      return
+    }
     if (!quitting) {
       event.preventDefault()
       mainWin.hide()
@@ -1217,6 +1234,12 @@ ipcMain.on('desktop:open-spotlight', () => toggleSpotlightWindow(true))
 ipcMain.handle('desktop:spotlight-shortcut', () => spotlightShortcut)
 
 ipcMain.on('desktop:notify-event', (_event, payload) => {
+  if (payload?.type === 'account-changed') {
+    accountEpoch++
+    activeIdeContext = null
+    lastSubmitOutcome = null
+    broadcastIdeContext()
+  }
   if (petWin && !petWin.isDestroyed()) {
     petWin.webContents.send('pet:coach-event', payload || { type: 'celebrate' })
   }
@@ -1413,7 +1436,7 @@ ipcMain.handle('pet:api', async (_event, { path: apiPath, method, body }) => {
     mainWin &&
     !mainWin.isDestroyed()
   ) {
-    mainWin.webContents.send('desktop:navigate-action', { type: 'refresh-state' })
+    mainWin.webContents.send('desktop:navigate-action', { type: 'refresh-pet' })
   }
   return res
 })
@@ -1462,14 +1485,14 @@ ipcMain.on('pet:open-workspace-dir', () => {
 
 app.whenReady().then(async () => {
   if (!(await ensureBackend())) {
-    const message = '无法启动本地客户端后端，或端口已被其他版本占用。请检查 Java 和端口 ' + PORT + '。'
+    const message = '未能启动循练服务。若旧版本仍在运行，请先从系统托盘退出旧客户端，再重新启动。也请检查 Java 17 和端口 ' + PORT + '。'
     if (SMOKE_HIDDEN) console.error(message)
     else dialog.showErrorBox('循练启动失败', message)
     app.quit()
     return
   }
-  companion.start()
-  if (!SMOKE_HIDDEN) {
+  if (!PREVIEW) companion.start()
+  if (!SMOKE_HIDDEN && !PREVIEW) {
     startIdeWorkspaceWatcher()
     registerHotkeys()
     startClipboardWatcher()

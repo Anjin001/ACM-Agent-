@@ -97,3 +97,54 @@ CREATE TABLE IF NOT EXISTS transfer_study (
   payload TEXT NOT NULL,
   FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
+
+-- Stable claim identities survive wording edits. Evidence links, rather than saves, count as practice.
+CREATE TABLE IF NOT EXISTS memory_imports (
+    user_id BIGINT PRIMARY KEY,
+    imported_at VARCHAR(40) NOT NULL
+);
+CREATE TABLE IF NOT EXISTS coach_claims (
+    observation_id VARCHAR(40) PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    claim_key VARCHAR(180) NOT NULL,
+    topic VARCHAR(80) NOT NULL,
+    cause VARCHAR(80) NOT NULL,
+    UNIQUE(user_id, claim_key),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS coach_evidence (
+    user_id BIGINT NOT NULL,
+    observation_id VARCHAR(40) NOT NULL,
+    feedback_id VARCHAR(60) NOT NULL,
+    problem_id VARCHAR(80) NOT NULL,
+    code VARCHAR(80) NOT NULL,
+    occurred_at VARCHAR(40) NOT NULL,
+    evidence_role VARCHAR(30) NOT NULL,
+    detail VARCHAR(420) NOT NULL,
+    PRIMARY KEY(user_id, feedback_id, observation_id),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS coaching_help (
+    user_id BIGINT NOT NULL,
+    task_id VARCHAR(60) NOT NULL,
+    problem_id VARCHAR(80) NOT NULL,
+    channel VARCHAR(30) NOT NULL,
+    first_at BIGINT NOT NULL,
+    PRIMARY KEY(user_id, task_id, problem_id, channel)
+);
+
+-- One inventory for the webpage and Electron. Its version is independent of the timetable revision.
+CREATE TABLE IF NOT EXISTS pet_accounts (
+    user_id BIGINT PRIMARY KEY,
+    revision BIGINT NOT NULL,
+    payload LONGTEXT NOT NULL,
+    FOREIGN KEY(user_id) REFERENCES accounts(id)
+);
+CREATE TABLE IF NOT EXISTS pet_receipts (
+    user_id BIGINT NOT NULL,
+    request_id VARCHAR(80) NOT NULL,
+    item VARCHAR(20) NOT NULL,
+    quantity INTEGER NOT NULL,
+    result_json LONGTEXT NOT NULL,
+    PRIMARY KEY(user_id, request_id)
+);

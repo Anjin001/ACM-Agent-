@@ -38,12 +38,13 @@ public class CoachController {
     private final LocalCodeFiles localFiles;
     private final AssessmentService assessments;
     private final PlanTemplateStore templates;
+    private final PetStore pets;
 
     public CoachController(CoachStore store, Planner planner, AiCoach ai, CodeforcesClient cf,
                            TopicService topics, ProblemLibrary library,
                            CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
                            LocalAiSettings aiSettings, CodeWorkspaceService codeWorkspaces, LocalCodeFiles localFiles,
-                           AssessmentService assessments, PlanTemplateStore templates) {
+                           AssessmentService assessments, PlanTemplateStore templates, PetStore pets) {
         this.store = store;
         this.planner = planner;
         this.ai = ai;
@@ -60,6 +61,7 @@ public class CoachController {
         this.localFiles = localFiles;
         this.assessments = assessments;
         this.templates = templates;
+        this.pets = pets;
     }
 
     @GetMapping("/health")
@@ -86,10 +88,11 @@ public class CoachController {
         result.put("catalogTotal", store.problems().size());
         result.put("topics", topics.topics());
         result.put("solvedIds", store.excluded(id, snapshot.workspace()));
+        result.put("todayAc", store.todaySolved(id, snapshot.workspace()));
         result.put("cfSolvedIds", store.solved(id, snapshot.workspace().profile.handle));
         result.put("aiConfigured", ai.configured(modelSettings));
         result.put("aiSettings", modelSettings);
-        result.put("pet", PetService.view(snapshot.workspace()));
+        result.put("pet", pets.view(id));
         CodeforcesClient.Job job = cf.status(id);
         result.put("syncJob", job.handle.equalsIgnoreCase(snapshot.workspace().profile.handle) ? job : new CodeforcesClient.Job());
         return result;
@@ -180,6 +183,7 @@ public class CoachController {
     }
 
     @PutMapping("/profile")
+    @Transactional
     public Map<String, Object> profile(@RequestBody ProfileRequest body, HttpSession session) {
         Profile profile = body.profile();
         if (profile == null || profile.name == null || profile.name.isBlank() || profile.name.length() > 30) bad("昵称需要 1～30 个字符");
@@ -204,6 +208,8 @@ public class CoachController {
                 bad("请输入有效的比赛日期");
             }
         }
+        if (!profile.dailyMinutes.equals(snapshot.workspace().profile.dailyMinutes) && snapshot.workspace().plan != null)
+            snapshot.workspace().plan.temporaryBudget = false;
         snapshot.workspace().profile = profile;
         snapshot.workspace().proposal = null;
         store.alignSyncedTasks(id, snapshot.workspace());
@@ -219,12 +225,12 @@ public class CoachController {
         long id = userId(session);
         Snapshot snapshot = checked(id, body.revision());
         Workspace workspace = snapshot.workspace();
-        List<String> statements = memory.activeStatements(id, 3);
+        List<String> statements = memory.context(id, String.join(" ", workspace.profile.topics), 10);
         Proposal proposal = new Proposal();
         proposal.plan = planner.generate(id, workspace, "", statements);
         proposal.reason = proposal.plan.explanation;
         List<Problem> problems = store.problems();
-        ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace), "",
+        ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace, proposal.plan.requestedTopics), "",
                 statements, modeler.build(workspace, problems));
         Plan plan = proposal.plan;
         plan.modelMessage = proposal.modelMessage;
@@ -248,39 +254,39 @@ public class CoachController {
         Workspace workspace = snapshot.workspace();
         LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
         String monday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString();
-        if (workspace.plan == null) {
+        if (workspace.plan == null || !monday.equals(workspace.plan.weekStart)) {
+            archive(workspace);
             Plan plan = new Plan();
             plan.weekStart = monday;
             plan.createdAt = Instant.now().toString();
             plan.dailyMinutes = new ArrayList<>(workspace.profile.dailyMinutes);
-            plan.version = 1;
+            plan.version = workspace.plan == null ? 1 : workspace.plan.version + 1;
             plan.explanation = "手动选题创建的本周训练计划。";
             workspace.plan = plan;
         }
         boolean duplicate = workspace.plan.tasks.stream()
                 .anyMatch(t -> t.problemId.equals(problem.id) && "todo".equals(t.status));
         if (duplicate) bad("这道题已经在当前待做计划中了");
-        int day;
-        if (body.day() != null && body.day() >= 0 && body.day() <= 6) {
-            day = body.day();
-        } else {
-            int todayIdx = today.getDayOfWeek().getValue() - 1;
-            int picked = todayIdx;
-            int minLoad = Integer.MAX_VALUE;
-            for (int d = todayIdx; d < 7; d++) {
-                final int slot = d;
-                int budget = workspace.plan.dailyMinutes.size() > d ? workspace.plan.dailyMinutes.get(d) : 60;
-                int used = workspace.plan.tasks.stream().filter(t -> t.day == slot).mapToInt(t -> t.minutes).sum();
-                if (budget > 0 && used < minLoad) {
-                    minLoad = used;
-                    picked = d;
-                }
-            }
-            day = picked;
-        }
         int minutes = body.minutes() != null && body.minutes() >= 10 && body.minutes() <= 240
-                ? body.minutes()
-                : Math.max(20, Math.min(90, problem.minutes > 0 ? problem.minutes : 40));
+                ? body.minutes() : Math.max(20, Math.min(90, problem.minutes > 0 ? problem.minutes : 40));
+        int todayIdx = today.getDayOfWeek().getValue() - 1;
+        int day = -1;
+        int minLoad = Integer.MAX_VALUE;
+        if (body.day() != null && (body.day() < 0 || body.day() > 6)) bad("请选择有效的星期");
+        for (int d = body.day() == null ? todayIdx : body.day(); d < 7; d++) {
+            if (body.day() != null && body.day() != d) break;
+            final int slot = d;
+            int budget = workspace.plan.dailyMinutes.get(d);
+            int used = workspace.plan.tasks.stream().filter(t -> t.day == slot).mapToInt(t -> t.minutes).sum();
+            // With a chosen day and no explicit duration, use the remaining slot as a time box.
+            if (body.day() != null && body.minutes() == null && budget - used >= 20)
+                minutes = Math.min(minutes, budget - used);
+            if (used + minutes <= budget && used < minLoad) { minLoad = used; day = d; }
+        }
+        if (day < 0 && !body.allowOvertime())
+            bad("本周剩余时间不足，无法排入 " + minutes + " 分钟。请调整计划或确认额外加练。");
+        boolean overtime = day < 0;
+        if (overtime) day = body.day() == null ? todayIdx : body.day();
         Task task = new Task();
         task.id = UUID.randomUUID().toString();
         task.problemId = problem.id;
@@ -290,6 +296,7 @@ public class CoachController {
         task.reason = body.reason() != null && !body.reason().isBlank()
                 ? body.reason().trim().substring(0, Math.min(200, body.reason().trim().length()))
                 : "手动加入本周训练计划（" + problem.code + "）。";
+        if (overtime) task.reason = "额外加练 · " + task.reason;
         workspace.plan.tasks.add(task);
         workspace.plan.tasks.sort(Comparator.comparingInt(t -> t.day));
         workspace.proposal = null;
@@ -321,7 +328,7 @@ public class CoachController {
     @PostMapping("/feedback")
     @Transactional
     public Map<String, Object> feedback(@RequestBody FeedbackRequest body, HttpSession session) {
-        if (!Set.of("independent", "editorial", "stuck").contains(Objects.toString(body.outcome(), ""))) bad("请选择完成情况");
+        if (!Set.of("independent", "editorial", "assisted", "stuck", "unverified").contains(Objects.toString(body.outcome(), ""))) bad("请选择完成情况");
         if (body.minutes() < 1 || body.minutes() > 600) bad("训练用时需在 1～600 分钟之间");
         if (body.note() == null || body.note().length() > 1500) bad("复盘最多 1500 个字符");
         long id = userId(session);
@@ -331,11 +338,16 @@ public class CoachController {
         Task task = workspace.plan.tasks.stream().filter(item -> item.id.equals(body.taskId())).findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "训练任务已变化，请刷新"));
         if (workspace.practices.containsKey(task.practiceKey())) bad("请在单题陪练页完成这次复盘");
+        Feedback old = workspace.feedback.stream().filter(row -> task.id.equals(row.taskId) && task.problemId.equals(row.problemId))
+                .findFirst().orElse(null);
         Feedback feedback = new Feedback();
-        feedback.id = UUID.randomUUID().toString();
+        feedback.id = old != null && old.id != null ? old.id : UUID.randomUUID().toString();
+        feedback.reviewClaimId = task.reviewClaimId;
+        feedback.checkedTarget = body.checkedTarget();
+        feedback.firstHelpAt = memory.firstHelp(id, task.practiceKey(), task.problemId);
         feedback.taskId = task.id;
         feedback.problemId = task.problemId;
-        feedback.outcome = body.outcome();
+        feedback.outcome = feedback.firstHelpAt > 0 && "independent".equals(body.outcome()) ? "assisted" : body.outcome();
         feedback.minutes = body.minutes();
         feedback.note = body.note().trim();
         feedback.editorialNotes = Objects.toString(body.editorialNotes(), "").strip();
@@ -343,24 +355,74 @@ public class CoachController {
         if (feedback.editorialNotes.length() > 1200 || (feedback.mistakeNote != null && feedback.mistakeNote.length() > 400)) {
             bad("题解要点最多 1200 字，本次失误最多 400 字");
         }
-        feedback.createdAt = Instant.now().toString();
+        feedback.createdAt = old != null && old.createdAt != null ? old.createdAt : Instant.now().toString();
         workspace.feedback.removeIf(item -> task.id.equals(item.taskId) && task.problemId.equals(item.problemId));
         workspace.feedback.add(feedback);
-        task.status = body.outcome();
+        task.status = feedback.outcome;
         workspace.proposal = null;
         Problem problem = store.problem(feedback.problemId);
-        boolean solvedOutcome = "independent".equals(body.outcome()) || "editorial".equals(body.outcome());
-        boolean hasNotes = !feedback.note.isBlank() || !feedback.editorialNotes.isBlank()
-                || (feedback.mistakeNote != null && !feedback.mistakeNote.isBlank());
-        int fishEarned = PetService.rewardForSolve(workspace, problem, feedback.problemId,
-                "independent".equals(body.outcome()) ? "独立通过" : "参考题解完成", solvedOutcome, hasNotes);
         feedback.causes = memory.observeFeedback(id, feedback, problem);
+        boolean verified = memory.recordValidation(id, feedback, problem);
+        var reward = pets.review(id, problem, feedback, verified);
         store.save(id, snapshot.revision(), workspace);
-        memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(body.outcome()) + "）");
+        memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(feedback.outcome) + "）");
         Map<String, Object> result = state(session);
         result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
-        result.put("petReward", fishEarned);
+        result.put("petReward", reward.fish());
+        result.put("rewards", reward);
         return result;
+    }
+
+    public record ConfirmPass(long revision, String help, boolean checkedTarget) {}
+
+    /** Resolve only unknown assistance. Do not recreate a finished practice or reissue its solve reward. */
+    @PostMapping("/feedback/{feedbackId}/confirm")
+    @Transactional
+    public Map<String,Object> confirmPass(@PathVariable String feedbackId, @RequestBody ConfirmPass body, HttpSession session) {
+        long id = userId(session);
+        Snapshot snapshot = checked(id, body.revision());
+        Workspace w = snapshot.workspace();
+        Feedback f = w.feedback.stream().filter(row -> feedbackId.equals(row.id)).findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "没有这条复盘"));
+        if (!"unverified".equals(f.outcome)) bad("这次训练已有确认结果，请刷新复盘记录");
+        if (!"none".equals(body.help()) && !"used".equals(body.help())) bad("请说明通过前是否使用了提示或题解");
+        var practice = w.practices.get(f.taskId);
+        boolean assisted = "used".equals(body.help());
+        if (practice != null && f.id.equals(practice.feedbackId)) {
+            long firstPass = practice.submissions.stream().filter(row -> "OK".equals(row.verdict()))
+                    .mapToLong(Submission::createdAt).min().orElse(Long.MAX_VALUE);
+            assisted |= practice.analysisUsed || !practice.hints.isEmpty() || "used".equals(practice.assistance)
+                    || practice.reviewAdviceAt != null && practice.reviewAdviceAt / 1000 <= firstPass
+                    || f.firstHelpAt > 0 && f.firstHelpAt / 1000 <= firstPass;
+            practice.assistance = assisted ? "used" : "none";
+        } else {
+            assisted |= f.firstHelpAt > 0 || memory.firstHelp(id, f.taskId, f.problemId) > 0;
+        }
+        f.outcome = assisted ? "assisted" : "independent";
+        f.checkedTarget = f.checkedTarget || body.checkedTarget();
+        if (w.plan != null) w.plan.tasks.stream().filter(t -> t.problemId.equals(f.problemId)
+                && (Objects.equals(t.id, f.taskId) || Objects.equals(t.practiceKey(), f.taskId))).forEach(t -> t.status = f.outcome);
+        w.proposal = null;
+        Problem p = store.problem(f.problemId);
+        f.causes = memory.observeFeedback(id, f, p);
+        boolean verified = memory.recordValidation(id, f, p);
+        int stars = verified ? pets.confirmStar(id, f.problemId, p.code) : 0;
+        store.save(id, snapshot.revision(), w);
+        memory.event(id, "feedback", "补充确认 · " + (p == null ? f.problemId : p.code) + " · " + outcomeLabel(f.outcome));
+        Map<String,Object> result = state(session);
+        result.put("stars", stars);
+        return result;
+    }
+
+    @DeleteMapping("/plan/proposal/{proposalId}")
+    public Map<String,Object> dismissDraft(@PathVariable String proposalId, @RequestParam long revision, HttpSession session) {
+        long id = userId(session);
+        Snapshot snapshot = checked(id, revision);
+        Workspace w = snapshot.workspace();
+        if (w.proposal == null || !proposalId.equals(w.proposal.id)) bad("草稿已变化，请刷新");
+        w.proposal = null;
+        store.save(id, snapshot.revision(), w);
+        return state(session);
     }
 
     @PostMapping("/plan/proposal")
@@ -369,17 +431,18 @@ public class CoachController {
         long id = userId(session);
         Snapshot snapshot = checked(id, body.revision());
         Workspace workspace = snapshot.workspace();
-        if (workspace.plan == null) bad("请先生成训练计划");
-        List<String> statements = memory.activeStatements(id, 6);
+        List<String> statements = memory.context(id, body.instruction() + " " + String.join(" ", workspace.profile.topics), 10);
         Proposal proposal = new Proposal();
         proposal.id = UUID.randomUUID().toString();
-        proposal.baseVersion = workspace.plan.version;
+        proposal.baseVersion = workspace.plan == null ? 0 : workspace.plan.version;
+        proposal.instruction = body.instruction().strip();
+        proposal.memoryVersion = memory.version(id);
         proposal.plan = planner.generate(id, workspace, body.instruction(), statements);
         proposal.reason = proposal.plan.explanation;
         proposal.basis = new ArrayList<>(proposal.plan.basis);
         ProfileModel model = modeler.build(workspace, store.problems());
-        ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace), body.instruction(), statements, model);
-        if (proposal.basis == null || proposal.basis.isEmpty()) proposal.basis = new ArrayList<>(statements.stream().limit(2).toList());
+        ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace, proposal.plan.requestedTopics), body.instruction(), statements, model);
+        proposal.plan.modelMessage = proposal.modelMessage;
         workspace.proposal = proposal;
         store.save(id, snapshot.revision(), workspace);
         memory.event(id, "proposal", "生成调整方案（" + ("model".equals(proposal.engine) ? "模型" : "规则") + "）");
@@ -392,11 +455,26 @@ public class CoachController {
         Snapshot snapshot = checked(id, body.revision());
         Workspace workspace = snapshot.workspace();
         Proposal proposal = workspace.proposal;
-        if (proposal == null || !proposal.id.equals(body.proposalId()) || proposal.baseVersion != workspace.plan.version) bad("方案已失效，请重新生成");
+        if (proposal == null || !proposal.id.equals(body.proposalId())
+                || proposal.baseVersion != (workspace.plan == null ? 0 : workspace.plan.version)
+                || (body.instruction() != null && !proposal.instruction.equals(body.instruction().strip()))
+                || !memory.version(id).equals(proposal.memoryVersion)
+                || !LocalDate.now(Nlp.ZONE).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString().equals(proposal.plan.weekStart))
+            bad("方案、要求或教练记忆已有变化，请重新预览");
+        int today = LocalDate.now(Nlp.ZONE).getDayOfWeek().getValue() - 1;
+        if (workspace.plan != null && workspace.plan.weekStart.equals(proposal.plan.weekStart)
+                && workspace.plan.tasks.stream().filter(t -> Planner.retained(workspace, t))
+                .anyMatch(t -> proposal.plan.tasks.stream().noneMatch(p -> t.id.equals(p.id) && t.status.equals(p.status))))
+            bad("已有任务开始训练或进度变化，请重新预览");
+        if (proposal.plan.tasks.stream().anyMatch(t -> !Planner.retained(workspace, t) && t.day < today))
+            bad("预览中有任务已过期，请重新预览");
         proposal.plan.createdAt = Instant.now().toString();
         archive(workspace);
         workspace.plan = proposal.plan;
-        workspace.profile.dailyMinutes = new ArrayList<>(proposal.plan.dailyMinutes);
+        if (body.updateDefaults()) {
+            workspace.profile.dailyMinutes = new ArrayList<>(proposal.plan.dailyMinutes);
+            workspace.plan.temporaryBudget = false;
+        }
         workspace.proposal = null;
         store.save(id, snapshot.revision(), workspace);
         memory.event(id, "accept", "接受调整方案，计划更新到 v" + proposal.plan.version);
@@ -450,7 +528,6 @@ public class CoachController {
         previous.createdAt = Instant.now().toString();
         workspace.plan = previous;
         store.alignSyncedTasks(id, workspace);
-        if (!previous.dailyMinutes.isEmpty()) workspace.profile.dailyMinutes = new ArrayList<>(previous.dailyMinutes);
         workspace.proposal = null;
         store.save(id, snapshot.revision(), workspace);
     }
@@ -503,7 +580,13 @@ public class CoachController {
         for (Task task : item.plan.tasks) {
             task.status = "todo";
             task.resumedPracticeId = null;
+            task.reviewClaimId = null;
+            task.reason = "按共享方案安排的练习。";
         }
+        item.plan.context.clear();
+        item.plan.constraintNotice = "";
+        item.plan.temporaryBudget = false;
+        item.plan.explanation = "按专题和可用时间安排练习。";
         item.plan.basis = new ArrayList<>();
         item.plan.timeEcho = "";
         item.plan.modelMessage = "";
@@ -554,10 +637,10 @@ public class CoachController {
             task.id = UUID.randomUUID().toString();
             task.status = "todo";
             task.resumedPracticeId = null;
+            task.reviewClaimId = null;
         }
         archive(workspace);
         workspace.plan = reused;
-        if (!reused.dailyMinutes.isEmpty()) workspace.profile.dailyMinutes = new ArrayList<>(reused.dailyMinutes);
         workspace.proposal = null;
         store.alignSyncedTasks(userId, workspace);
         store.save(userId, snapshot.revision(), workspace);
@@ -604,7 +687,7 @@ public class CoachController {
         model.activityHeatmap = store.activityHeatmap(id, handle, workspace, 364);
         model.areaDifficultyMatrix = modeler.areaDifficultyMatrix(workspace, problems, attempted, accepted);
         model.currentStreak = modeler.currentStreak(model.activityHeatmap);
-        model.activeDays90 = (int) model.activityHeatmap.stream()
+        model.activeDays90 = (int) model.activityHeatmap.stream().skip(Math.max(0, model.activityHeatmap.size() - 90))
                 .filter(d -> d.cfSubmissions() + d.reviews() > 0).count();
         model.skillGroups = AbilityDetails.details(problems, workspace.feedback, accepted);
         model.recurringMistakes = AbilityDetails.mistakes(workspace.feedback);
@@ -630,10 +713,52 @@ public class CoachController {
         return Map.of("observations", memoryStore.list(id, false), "events", memoryStore.events(id, 12));
     }
 
+    public record RetestRequest(long revision, boolean preview, String problemId, Integer day,
+                                Integer extraMinutes, String discardDraftId) {}
+
+    @PostMapping("/memory/{claimId}/retest")
+    @Transactional
+    public Map<String,Object> scheduleRetest(@PathVariable String claimId, @RequestBody RetestRequest body, HttpSession session) {
+        long id = userId(session);
+        Snapshot snap = checked(id, body.revision());
+        Workspace w = snap.workspace();
+        Observation claim = memoryStore.list(id, true).stream().filter(o -> o.id.equals(claimId) && !o.dueOn.isBlank())
+                .findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "该记忆无需复测，请刷新"));
+        String monday = LocalDate.now(Nlp.ZONE).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString();
+        if (w.plan != null && monday.equals(w.plan.weekStart)
+                && w.plan.tasks.stream().anyMatch(t -> "todo".equals(t.status) && claim.id.equals(t.reviewClaimId)))
+            bad("本周已经安排了这条记忆的复测");
+        if (!body.preview()) archive(w);
+        int version = w.plan == null ? 1 : w.plan.version + 1;
+        if (w.plan == null || !monday.equals(w.plan.weekStart)) {
+            w.plan = new Plan();
+            w.plan.weekStart = monday;
+            w.plan.dailyMinutes = new ArrayList<>(w.profile.dailyMinutes);
+        }
+        Planner.RetestSlot slot = planner.retestSlot(id, w, claim);
+        if (body.preview()) return Map.of("slot", slot, "revision", snap.revision(),
+                "draftId", w.proposal == null ? "" : w.proposal.id);
+        if (w.proposal != null && !Objects.equals(w.proposal.id, body.discardDraftId()))
+            bad("已有计划草稿，请先确认是否放弃草稿");
+        if (body.problemId() != null && (!slot.problemId().equals(body.problemId())
+                || !Objects.equals(body.day(), slot.day()) || !Objects.equals(body.extraMinutes(), slot.extraMinutes())))
+            bad("复测安排有变化，请重新查看");
+        if (slot.extraMinutes() > 0 && body.problemId() == null)
+            bad("剩余时间不足，请先预览并确认加练 " + slot.extraMinutes() + " 分钟");
+        Task task = Planner.scheduleRetest(w.plan, claim.id, slot);
+        w.plan.version = version;
+        w.plan.createdAt = Instant.now().toString();
+        w.proposal = null;
+        store.save(id, snap.revision(), w);
+        memory.event(id, "retest", "已安排换题复测 · " + claim.topic + " · " + task.problemId);
+        return state(session);
+    }
+
     @PostMapping("/memory")
     public Map<String, Object> addMemory(@RequestBody MemoryRequest body, HttpSession session) {
         long id = userId(session);
         if (body.statement() == null || body.statement().isBlank() || body.statement().length() > 200) bad("观察内容需要 1～200 个字符");
+        if (body.detail() != null && body.detail().length() > 1000) bad("说明最多 1000 字");
         String kind = body.kind() != null && MEMORY_KINDS.contains(body.kind()) ? body.kind() : "goal";
         Observation item = memoryStore.upsert(id, kind, body.statement().trim(), body.detail(), "manual", null, 1.0);
         memory.event(id, "memory", "手动补充观察：" + item.statement);
@@ -643,13 +768,14 @@ public class CoachController {
     @PatchMapping("/memory/{id}")
     public Map<String, Object> correctMemory(@PathVariable String id, @RequestBody MemoryCorrection body, HttpSession session) {
         long userId = userId(session);
-        if (body.statement() != null && body.statement().length() > 200) bad("观察内容最多 200 个字符");
+        if (body.statement() != null && body.statement().length() > 400) bad("观察内容最多 400 个字符");
         Observation item = memoryStore.correct(userId, id, body.statement(), body.active());
         memory.event(userId, "memory", (Boolean.FALSE.equals(body.active()) ? "停用观察：" : "更正观察：") + item.statement);
         return Map.of("observations", memoryStore.list(userId, false), "events", memoryStore.events(userId, 12));
     }
 
     @DeleteMapping("/memory/{id}")
+    @Transactional
     public Map<String, Object> deleteMemory(@PathVariable String id, HttpSession session) {
         long userId = userId(session);
         memoryStore.remove(userId, id);
@@ -759,7 +885,9 @@ public class CoachController {
 
     @PostMapping("/code/workspace/chat")
     public CodeWorkspaceService.Report chatAboutWorkspace(@RequestBody CodeWorkspaceService.Ask body, HttpServletRequest request) {
-        Account account = codeWorkspaceAccount(request.getSession());
+        Account account = sessionAccount(request.getSession());
+        if (account.demo() && (body.remember() || body.sourceFile() != null || body.useModel()))
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "演示对话只使用示例数据，不保存自述或读取本地代码");
         LocalCodeFiles.Source source = body.useModel() && body.sourceFile() != null
                 ? localFiles.view(localAiAccount(request).id(), body.sourceFile(), Objects.requireNonNullElse(body.sourceLine(), 1))
                 : null;
@@ -803,72 +931,31 @@ public class CoachController {
         Workspace workspace = store.snapshot(id).workspace();
         String question = Objects.toString(body.get("question"), "").strip();
         if (question.isBlank() || question.length() > 400) bad("请输入 1～400 字的问题或题号");
-        Problem problem = null;
-        String upper = question.toUpperCase(Locale.ROOT);
-        for (Problem candidate : store.problems()) {
-            if (candidate.code != null && candidate.code.length() >= 3
-                    && upper.contains(candidate.code.toUpperCase(Locale.ROOT))) {
-                problem = candidate;
-                break;
-            }
-        }
-        String explicitId = Objects.toString(body.get("problemId"), "").strip();
-        if (problem == null && !explicitId.isEmpty()) {
-            problem = store.problem(explicitId);
-        }
-        return ai.petHint(account, workspace, question, problem);
+        Problem problem = memory.questionProblem(question, body.get("problemId"));
+        Map<String, Object> answer = ai.petHint(account, workspace, question, problem);
+        memory.recordHelp(id, workspace, problem, "pet");
+        return answer;
     }
 
     /** 读取桌宠当前成长状态、小鱼干库存与已解锁外观。 */
     @GetMapping("/pet/state")
     public Map<String, Object> petState(HttpSession session) {
         long id = userId(session);
-        return PetService.view(store.snapshot(id).workspace());
+        return pets.view(id);
     }
 
-    /** 投喂小鱼干：消耗库存并增加伴侣经验与元气，支持升级与形态进化。 */
+    public record Feed(String item, Integer count, String requestId) {}
+
     @PostMapping("/pet/feed")
-    public Map<String, Object> petFeed(@RequestBody(required = false) Map<String, Object> body, HttpSession session) {
-        long id = userId(session);
-        int count = 1;
-        if (body != null && body.get("count") instanceof Number num) {
-            count = num.intValue();
-        }
-        for (int attempt = 0; attempt < 3; attempt++) {
-            Snapshot snapshot = store.snapshot(id);
-            Workspace workspace = snapshot.workspace();
-            Map<String, Object> res = PetService.feed(workspace, count);
-            if (!Boolean.TRUE.equals(res.get("ok"))) {
-                return res;
-            }
-            try {
-                store.save(id, snapshot.revision(), workspace);
-                return res;
-            } catch (ResponseStatusException ex) {
-                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
-            }
-        }
-        throw new ResponseStatusException(HttpStatus.CONFLICT, "投喂过于频繁，请稍后重试");
+    public Map<String, Object> petFeed(@RequestBody Feed body, HttpSession session) {
+        // Older desktop clients only sent a count.
+        String key = body.requestId() == null && body.item() == null ? UUID.randomUUID().toString() : body.requestId();
+        return pets.feed(userId(session), Objects.toString(body.item(), "fish"), body.count() == null ? 1 : body.count(), key);
     }
 
-    /** 保存毛怪桌宠偏好设置（已解锁的气球配色）。 */
     @PostMapping("/pet/customize")
     public Map<String, Object> petCustomize(@RequestBody Map<String, String> body, HttpSession session) {
-        long id = userId(session);
-        String theme = body == null ? null : body.get("theme");
-        String balloonColor = body == null ? null : body.get("balloonColor");
-        for (int attempt = 0; attempt < 3; attempt++) {
-            Snapshot snapshot = store.snapshot(id);
-            Workspace workspace = snapshot.workspace();
-            Map<String, Object> res = PetService.customize(workspace, theme, balloonColor);
-            try {
-                store.save(id, snapshot.revision(), workspace);
-                return res;
-            } catch (ResponseStatusException ex) {
-                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
-            }
-        }
-        throw new ResponseStatusException(HttpStatus.CONFLICT, "保存偏好失败，请稍后重试");
+        return pets.customize(userId(session), body.get("balloonColor"));
     }
 
     private void archive(Workspace workspace) {
@@ -892,22 +979,15 @@ public class CoachController {
         HttpSession session = request.getSession();
         request.changeSessionId();
         session.setAttribute("userId", account.id());
-        Workspace workspace = store.snapshot(account.id()).workspace();
-        memory.observeGoal(account.id(), workspace.profile);
-        // 演示空间首次进入时，用示例复盘补上观察，方便课堂直接看到记忆与引用效果。
-        if (account.demo() && memory.active(account.id()).stream().noneMatch(item -> "error_pattern".equals(item.kind))) {
-            for (Feedback item : workspace.feedback) {
-                Problem problem = store.problems().stream().filter(problem2 -> problem2.id.equals(item.problemId)).findFirst().orElse(null);
-                memory.observeFeedback(account.id(), item, problem);
-                memory.event(account.id(), "feedback", "记录复盘：" + (problem == null ? item.problemId : problem.code) + "（" + outcomeLabel(item.outcome) + "）");
-            }
-        }
+        memory.initialize(account.id());
     }
 
     /** 与前端复盘列表保持同一套说法，事件时间线里不出现原始枚举值。 */
     private static String outcomeLabel(String outcome) {
         if ("independent".equals(outcome)) return "独立完成";
         if ("editorial".equals(outcome)) return "参考题解";
+        if ("assisted".equals(outcome)) return "有帮助通过";
+        if ("unverified".equals(outcome)) return "通过，独立性待确认";
         return "仍在探索";
     }
 

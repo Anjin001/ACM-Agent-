@@ -17,6 +17,8 @@ public class ProblemLibrary {
         Set<String> completed = store.excluded(userId, workspace);
         Set<String> attempted = store.attempted(userId, workspace.profile.handle);
         workspace.feedback.forEach(feedback -> attempted.add(feedback.problemId));
+        Map<String,String> outcome = new HashMap<>();
+        for (Feedback f : Planner.distinctProblems(workspace.feedback)) outcome.put(f.problemId, f.outcome);
         String needle = query.trim().toLowerCase(Locale.ROOT);
         Map<String, Problem> candidates = new LinkedHashMap<>();
         store.problems().forEach(problem -> candidates.put(problem.id, problem));
@@ -26,15 +28,21 @@ public class ProblemLibrary {
                 if (historical != null) candidates.put(id, historical);
             }
         });
+        List<String> area = topic.startsWith("area:") ? ProfileModeler.areaTags(topic.substring(5)) : null;
         List<Problem> matching = candidates.values().stream()
                 .filter(problem -> !acceptedOnly || accepted.containsKey(problem.id))
                 .filter(problem -> platform.equals("all") || problem.platform.equals(platform))
-                .filter(problem -> topic.equals("all") || topics.matches(problem, topic))
+                .filter(problem -> area == null ? topic.equals("all") || topics.matches(problem, topic)
+                        : topics.covers(problem, area))
                 .filter(problem -> minRating == 0 || problem.rating != null && problem.rating >= minRating)
                 .filter(problem -> maxRating == 0 || problem.rating != null && problem.rating <= maxRating)
                 .filter(problem -> needle.isEmpty() || (problem.code + " " + problem.title + " " + String.join(" ", problem.tags) + " " + String.join(" ", problem.sourceTags)).toLowerCase(Locale.ROOT).contains(needle))
                 .filter(problem -> switch (completion) {
                     case "solved" -> completed.contains(problem.id);
+                    case "independent" -> "independent".equals(outcome.get(problem.id));
+                    case "assisted" -> Set.of("editorial", "assisted").contains(outcome.getOrDefault(problem.id, ""));
+                    case "unverified" -> completed.contains(problem.id) && !Set.of("independent","editorial","assisted")
+                            .contains(outcome.getOrDefault(problem.id, ""));
                     case "unsolved" -> !completed.contains(problem.id);
                     case "attempted" -> attempted.contains(problem.id) && !completed.contains(problem.id);
                     default -> true;
