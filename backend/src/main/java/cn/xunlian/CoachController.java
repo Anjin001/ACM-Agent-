@@ -1,6 +1,7 @@
 package cn.xunlian;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
 import org.springframework.transaction.annotation.Transactional;
@@ -39,12 +40,13 @@ public class CoachController {
     private final AssessmentService assessments;
     private final PlanTemplateStore templates;
     private final PetStore pets;
+    private final RememberMeFilter logins;
 
     public CoachController(CoachStore store, Planner planner, AiCoach ai, CodeforcesClient cf,
                            TopicService topics, ProblemLibrary library,
                            CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
                            LocalAiSettings aiSettings, CodeWorkspaceService codeWorkspaces, LocalCodeFiles localFiles,
-                           AssessmentService assessments, PlanTemplateStore templates, PetStore pets) {
+                           AssessmentService assessments, PlanTemplateStore templates, PetStore pets, RememberMeFilter logins) {
         this.store = store;
         this.planner = planner;
         this.ai = ai;
@@ -62,6 +64,7 @@ public class CoachController {
         this.assessments = assessments;
         this.templates = templates;
         this.pets = pets;
+        this.logins = logins;
     }
 
     @GetMapping("/health")
@@ -69,7 +72,7 @@ public class CoachController {
 
     @GetMapping("/bootstrap")
     public Map<String, Object> bootstrap(HttpServletRequest request) {
-        if (!(request.getSession().getAttribute("userId") instanceof Long)) authenticate(request, store.accountByName("demo"));
+        if (!(request.getSession().getAttribute("userId") instanceof Long)) logins.authenticate(request, store.accountByName("demo"));
         return state(request.getSession());
     }
 
@@ -149,36 +152,37 @@ public class CoachController {
     }
 
     @PostMapping("/auth/demo")
-    public Map<String, Object> demo(HttpServletRequest request) {
-        authenticate(request, store.accountByName("demo"));
+    public Map<String, Object> enterDemo(HttpServletRequest request, HttpServletResponse response) {
+        logins.signIn(request, response, store.accountByName("demo"), false);
         return state(request.getSession());
     }
 
+    @PostMapping("/auth/logout")
+    public Map<String, Object> logout(HttpServletRequest request, HttpServletResponse response) {
+        HttpSession session = request.getSession(false);
+        if (session != null) session.invalidate();
+        return enterDemo(request, response);
+    }
+
     @PostMapping("/auth/register")
-    public Map<String, Object> register(@RequestBody Credentials credentials, HttpServletRequest request) {
+    public Map<String, Object> register(@RequestBody Credentials credentials, HttpServletRequest request,
+                                      HttpServletResponse response) {
         validateCredentials(credentials);
         if (credentials.username().equalsIgnoreCase("demo")) bad("请使用其他用户名");
-        authenticate(request, store.createAccount(credentials.username(), credentials.password(), false));
+        Account account = store.createAccount(credentials.username(), credentials.password(), false);
+        logins.signIn(request, response, account, credentials.remember());
         return state(request.getSession());
     }
 
     @PostMapping("/auth/login")
-    public Map<String, Object> login(@RequestBody Credentials credentials, HttpServletRequest request) {
+    public Map<String, Object> login(@RequestBody Credentials credentials, HttpServletRequest request,
+                                      HttpServletResponse response) {
         validateCredentials(credentials);
         Account account = store.accountByName(credentials.username());
         if (account == null || !store.verifyPassword(account, credentials.password())) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "用户名或密码有误");
         }
-        authenticate(request, account);
-        return state(request.getSession());
-    }
-
-    /** 退出登录：使会话失效，并回到课程演示空间。 */
-    @PostMapping("/auth/logout")
-    public Map<String, Object> logout(HttpServletRequest request) {
-        HttpSession session = request.getSession(false);
-        if (session != null) session.invalidate();
-        authenticate(request, store.accountByName("demo"));
+        logins.signIn(request, response, account, credentials.remember());
         return state(request.getSession());
     }
 
@@ -233,6 +237,8 @@ public class CoachController {
         ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace, proposal.plan.requestedTopics), "",
                 statements, modeler.build(workspace, problems));
         Plan plan = proposal.plan;
+        String blocked = Planner.applyBlockedReason(workspace, plan, "");
+        if (workspace.plan != null && !blocked.isEmpty()) bad(blocked);
         plan.modelMessage = proposal.modelMessage;
         plan.createdAt = Instant.now().toString();
         archive(workspace);
@@ -443,6 +449,7 @@ public class CoachController {
         ProfileModel model = modeler.build(workspace, store.problems());
         ai.refine(store.account(id), proposal, workspace, planner.candidates(id, workspace, proposal.plan.requestedTopics), body.instruction(), statements, model);
         proposal.plan.modelMessage = proposal.modelMessage;
+        proposal.applyBlockedReason = Planner.applyBlockedReason(workspace, proposal.plan, proposal.instruction);
         workspace.proposal = proposal;
         store.save(id, snapshot.revision(), workspace);
         memory.event(id, "proposal", "生成调整方案（" + ("model".equals(proposal.engine) ? "模型" : "规则") + "）");
@@ -461,6 +468,8 @@ public class CoachController {
                 || !memory.version(id).equals(proposal.memoryVersion)
                 || !LocalDate.now(Nlp.ZONE).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toString().equals(proposal.plan.weekStart))
             bad("方案、要求或教练记忆已有变化，请重新预览");
+        String blocked = Planner.applyBlockedReason(workspace, proposal.plan, proposal.instruction);
+        if (!blocked.isEmpty()) bad(blocked);
         int today = LocalDate.now(Nlp.ZONE).getDayOfWeek().getValue() - 1;
         if (workspace.plan != null && workspace.plan.weekStart.equals(proposal.plan.weekStart)
                 && workspace.plan.tasks.stream().filter(t -> Planner.retained(workspace, t))
@@ -973,13 +982,6 @@ public class CoachController {
         Object value = session.getAttribute("userId");
         if (!(value instanceof Long)) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "请登录或进入演示空间");
         return (Long) value;
-    }
-
-    private void authenticate(HttpServletRequest request, Account account) {
-        HttpSession session = request.getSession();
-        request.changeSessionId();
-        session.setAttribute("userId", account.id());
-        memory.initialize(account.id());
     }
 
     /** 与前端复盘列表保持同一套说法，事件时间线里不出现原始枚举值。 */

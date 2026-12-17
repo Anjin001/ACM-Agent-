@@ -10,9 +10,14 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.temporal.TemporalAdjusters;
@@ -108,6 +113,43 @@ public class CoachStore {
 
     public boolean verifyPassword(Account account, String password) {
         return !account.demo() && passwords.matches(password, account.passwordHash());
+    }
+
+    static final int REMEMBER_SECONDS = 30 * 24 * 3600;
+    private static final SecureRandom RANDOM = new SecureRandom();
+
+    private static String tokenDigest(String token) {
+        try {
+            return "v1:" + HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.US_ASCII)));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException(unavailable);
+        }
+    }
+
+    @Transactional
+    public String issueAuthToken(long userId) {
+        byte[] bytes = new byte[32];
+        RANDOM.nextBytes(bytes);
+        String token = HexFormat.of().formatHex(bytes);
+        long now = System.currentTimeMillis();
+        long expiresAt = now + REMEMBER_SECONDS * 1000L;
+        db.update("DELETE FROM auth_tokens WHERE expires_at <= ?", now);
+        db.update("INSERT INTO auth_tokens(token,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                tokenDigest(token), userId, expiresAt, now);
+        return token;
+    }
+
+    public Account accountByAuthToken(String token) {
+        if (token == null || !token.matches("[0-9a-f]{64}")) return null;
+        return db.query("SELECT a.* FROM auth_tokens t JOIN accounts a ON a.id=t.user_id WHERE a.demo=0 AND t.token=? AND t.expires_at > ?",
+                (rs, row) -> new Account(rs.getLong("id"), rs.getString("username"), rs.getString("password_hash"), rs.getBoolean("demo")),
+                tokenDigest(token), System.currentTimeMillis()).stream().findFirst().orElse(null);
+    }
+
+    public void revokeAuthToken(String token) {
+        if (token == null || !token.matches("[0-9a-f]{64}")) return;
+        db.update("DELETE FROM auth_tokens WHERE token=?", tokenDigest(token));
     }
 
     public Snapshot snapshot(long userId) {
@@ -327,7 +369,13 @@ public class CoachStore {
                     || !handle.equalsIgnoreCase(workspace.sync.handle);
             long previousMax = initialSync ? 0 : latestSubmission(userId, handle);
             Set<String> previousSolved = solved(userId, handle);
-            Set<Long> known = new HashSet<>(db.queryForList("SELECT submission_id FROM cf_submissions WHERE user_id=?", Long.class, userId));
+            Set<Long> known = new HashSet<>(), pending = new HashSet<>();
+            db.query("SELECT submission_id,handle,verdict FROM cf_submissions WHERE user_id=?", row -> {
+                long id = row.getLong("submission_id");
+                known.add(id);
+                if (handle.equalsIgnoreCase(row.getString("handle"))
+                        && Set.of("TESTING", "PENDING").contains(row.getString("verdict"))) pending.add(id);
+            }, userId);
             List<Submission> fresh = submissions.stream().filter(submission -> !known.contains(submission.id())).toList();
             List<Submission> updates = submissions.stream().filter(submission -> known.contains(submission.id())).toList();
             // Merge the fetched window, retaining older records and refreshing rejudged verdicts.
@@ -353,13 +401,16 @@ public class CoachStore {
             newlySolved.removeAll(previousSolved);
             if (!initialSync && previousMax > 0) {
                 Set<String> live = new HashSet<>();
-                submissions.stream().filter(s -> s.id() > previousMax && "OK".equals(s.verdict())).forEach(s -> live.add(s.problemId()));
+                // A pending submission may acquire an AC without acquiring a new submission ID.
+                submissions.stream().filter(s -> (s.id() > previousMax || pending.contains(s.id())) && "OK".equals(s.verdict()))
+                        .forEach(s -> live.add(s.problemId()));
                 Set<String> history = new HashSet<>(newlySolved);
                 history.removeAll(live);
                 pets.sync(userId, history, true, catalogById);
                 newlySolved.retainAll(live);
             }
-            pets.sync(userId, newlySolved, initialSync, catalogById);
+            info.newAcceptedCount = initialSync ? 0 : newlySolved.size();
+            info.fishEarned = pets.sync(userId, newlySolved, initialSync, catalogById);
             alignSyncedTasks(userId, workspace);
             workspace.proposal = null;
             save(userId, snapshot.revision(), workspace);

@@ -1,6 +1,7 @@
 package cn.xunlian;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.servlet.http.Cookie;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -66,6 +67,73 @@ class CoachGrowthTest {
         String body = response.getContentAsString(StandardCharsets.UTF_8);
         assertThat(response.getStatus()).as(body.substring(0, Math.min(body.length(), 190))).isEqualTo(status);
         return json.readTree(body);
+    }
+
+    private Cookie remember(Student user, Cookie previous) throws Exception {
+        var login = post("/api/auth/login").secure(true).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("username", user.name, "password", "fixture-pass-2026", "remember", true)));
+        if (previous != null) login.cookie(previous);
+        var response = http.perform(login).andReturn().getResponse();
+        assertThat(response.getStatus()).isEqualTo(200);
+        assertThat(response.getCookies()).hasSize(1);
+        Cookie cookie = response.getCookies()[0];
+        assertThat(cookie.getName()).startsWith("XL_REMEMBER_");
+        assertThat(cookie.getMaxAge()).isEqualTo(30 * 24 * 3600);
+        assertThat(cookie.getPath()).isEqualTo("/api");
+        assertThat(cookie.isHttpOnly()).isTrue();
+        assertThat(cookie.getSecure()).isTrue();
+        assertThat(cookie.getAttribute("SameSite")).isEqualTo("Strict");
+        return cookie;
+    }
+
+    @Test void rememberIsOptInAndRestoresAccountWithoutStoringRawCookies() throws Exception {
+        Student u = student();
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM auth_tokens WHERE user_id=?", Integer.class, u.id)).isZero();
+        Cookie cookie = remember(u, null);
+        String stored = db.queryForObject("SELECT token FROM auth_tokens WHERE user_id=?", String.class, u.id);
+        assertThat(stored).startsWith("v1:").isNotEqualTo(cookie.getValue());
+        assertThat(store.accountByAuthToken(stored)).isNull();
+        var fresh = new MockHttpSession();
+        String before = fresh.getId();
+        JsonNode boot = request(fresh, get("/api/bootstrap").secure(true).cookie(cookie), null, 200);
+        assertThat(fresh.getId()).isNotEqualTo(before);
+        assertThat(boot.path("username").asText()).isEqualTo(u.name);
+        assertThat(boot.path("pet").path("fish").asInt()).isEqualTo(pets.view(u.id).get("fish"));
+        assertThat(request(fresh, get("/api/state"), null, 200).path("username").asText()).isEqualTo(u.name);
+        assertThat(request(new MockHttpSession(), get("/api/bootstrap").cookie(
+                new Cookie("XL_REMEMBER_65534", cookie.getValue())), null, 200).path("demo").asBoolean()).isTrue();
+        var logout = http.perform(post("/api/auth/logout").session(fresh).secure(true).cookie(cookie)).andReturn().getResponse();
+        assertThat(logout.getStatus()).isEqualTo(200);
+        assertThat(logout.getCookie(cookie.getName()).getMaxAge()).isZero();
+        assertThat(store.accountByAuthToken(cookie.getValue())).isNull();
+        assertThat(request(new MockHttpSession(), get("/api/bootstrap").secure(true).cookie(cookie), null, 200)
+                .path("demo").asBoolean()).isTrue();
+    }
+
+    @Test void accountSwitchAndExplicitDemoRevokeOnlyThisDevicesCookie() throws Exception {
+        Student a = student(), b = student();
+        Cookie aPhone = remember(a, null);
+        Cookie aLaptop = remember(a, null);
+        Cookie bLaptop = remember(b, aLaptop);
+        assertThat(store.accountByAuthToken(aLaptop.getValue())).isNull();
+        assertThat(store.accountByAuthToken(aPhone.getValue()).id()).isEqualTo(a.id);
+        assertThat(store.accountByAuthToken(bLaptop.getValue()).id()).isEqualTo(b.id);
+        JsonNode demo = request(new MockHttpSession(), post("/api/auth/demo").secure(true).cookie(bLaptop), null, 200);
+        assertThat(demo.path("demo").asBoolean()).isTrue();
+        assertThat(store.accountByAuthToken(bLaptop.getValue())).isNull();
+        assertThat(store.accountByAuthToken(aPhone.getValue()).id()).isEqualTo(a.id);
+    }
+
+    @Test void expiredCookieOrUnselectedRememberDoesNotRestore() throws Exception {
+        Student u = student();
+        Cookie cookie = remember(u, null);
+        db.update("UPDATE auth_tokens SET expires_at=0 WHERE user_id=?", u.id);
+        assertThat(request(new MockHttpSession(), get("/api/bootstrap").secure(true).cookie(cookie), null, 200)
+                .path("demo").asBoolean()).isTrue();
+        cookie = remember(u, null);
+        request(new MockHttpSession(), post("/api/auth/login").secure(true).cookie(cookie),
+                Map.of("username",u.name,"password","fixture-pass-2026","remember",false), 200);
+        assertThat(db.queryForObject("SELECT COUNT(*) FROM auth_tokens WHERE user_id=?", Integer.class, u.id)).isZero();
     }
 
     private JsonNode update(Student u, String route, Map<String,Object> fields, int status) throws Exception {
@@ -407,12 +475,39 @@ class CoachGrowthTest {
         assertThat(pets.view(u.id)).containsEntry("fish",3);
         store.saveSync(u.id,"FixtureCoach",List.of(new Submission(100,"CF-474-B","OK",100)),synced());
         assertThat(pets.view(u.id)).containsEntry("fish",3);
+        assertThat(store.snapshot(u.id).workspace().sync.newAcceptedCount).isZero();
         var live = new Submission(300,"CF-279-B","OK",300);
         for(int i=0;i<2;i++) store.saveSync(u.id,"FixtureCoach",List.of(live),synced());
         int expected = 3 + PetService.fishForProblem(store.problem("CF-279-B"));
         assertThat(pets.view(u.id)).containsEntry("fish",expected);
         assertThat(pets.solve(u.id,store.problem("CF-279-B"),"IDE")).isZero();
         assertThat(pets.solve(u.id,store.problem("CF-706-B"),"IDE")).isZero();
+    }
+
+    @Test
+    void testingToAcIsRewardedOnceAndDoesNotCountHistoryOrCrossAccountChanges() throws Exception {
+        Student u = student();
+        settings(u, 1100, 120, "FixtureCoach");
+        SyncInfo initial = synced();
+        store.saveSync(u.id,"FixtureCoach",List.of(new Submission(200,"CF-706-B","TESTING",200),
+                new Submission(220,"CF-279-B","OK",220)),initial);
+        assertThat(initial.newAcceptedCount).isZero();
+        assertThat(initial.fishEarned).isZero();
+        var fetched = List.of(new Submission(200,"CF-706-B","OK",200), new Submission(100,"CF-474-B","OK",100));
+        SyncInfo settled = synced();
+        store.saveSync(u.id,"FixtureCoach",fetched,settled);
+        assertThat(settled.newAcceptedCount).isOne();
+        assertThat(settled.fishEarned).isEqualTo(PetService.fishForProblem(store.problem("CF-706-B")));
+        SyncInfo replay = synced();
+        store.saveSync(u.id,"FixtureCoach",fetched,replay);
+        assertThat(replay.newAcceptedCount).isZero();
+        assertThat(replay.fishEarned).isZero();
+        settings(u, 1100, 120, "AnotherCoach");
+        SyncInfo changed = synced();
+        changed.handle = "AnotherCoach";
+        store.saveSync(u.id,"AnotherCoach",List.of(new Submission(500,"CF-1324-D","OK",500)),changed);
+        assertThat(changed.newAcceptedCount).isZero();
+        assertThat(pets.view(u.id)).containsEntry("fish", 3 + settled.fishEarned);
     }
 
     @Test
@@ -460,6 +555,44 @@ class CoachGrowthTest {
         var row = store.snapshot(u.id).workspace().feedback.get(1);
         update(u,"feedback/" + row.id + "/confirm",Map.of("help","none"),200);
         assertThat(store.snapshot(u.id).workspace().feedback.get(1).outcome).isEqualTo("assisted");
+    }
+
+    @Test
+    void binarySearchAndRatingDoNotConsumeTheDailyTimeSlot() throws Exception {
+        Student u = student();
+        settings(u, 1000, 60, "FixtureCoach");
+        store.saveSync(u.id, "FixtureCoach", List.of(new Submission(1,"CF-706-B","OK",100)), synced());
+        for (String request : List.of("本周只练二分和搜索，每天训练 90 分钟。", "每天训练 90 分钟，本周只练二分和搜索。")) {
+            var draft = update(u, "plan/proposal", Map.of("instruction",request),200).at("/workspace/proposal");
+            assertThat(draft.path("applyBlockedReason").asText()).isEmpty();
+            var plan = store.snapshot(u.id).workspace().proposal.plan;
+            assertThat(plan.dailyMinutes).hasSize(7).containsOnly(90);
+            assertThat(plan.requestedTopics).containsExactlyInAnyOrder("二分","搜索");
+            assertThat(plan.tasks).isNotEmpty().allSatisfy(t -> {
+                assertThat(store.problem(t.problemId).rating).isBetween(1700,2100);
+                assertThat(t.minutes).isLessThanOrEqualTo(90);
+            });
+        }
+    }
+
+    @Test
+    void emptyDraftCannotEraseWeekUnlessStudentExplicitlyPauses() throws Exception {
+        Student u = student();
+        settings(u, 1900, 90, "");
+        Task existing = add(u,"CF-706-B");
+        var draft = update(u,"plan/proposal",Map.of("instruction","每天 1 分钟，只练二分"),200)
+                .at("/workspace/proposal");
+        assertThat(draft.path("applyBlockedReason").asText()).contains("原计划会保留");
+        var rejected = update(u,"plan/accept",Map.of("proposalId",draft.get("id"), "updateDefaults", true),400);
+        assertThat(rejected.path("message").asText()).contains("未排入新题");
+        Workspace saved = store.snapshot(u.id).workspace();
+        assertThat(saved.plan.tasks).extracting(t -> t.id).containsExactly(existing.id);
+        assertThat(saved.profile.dailyMinutes).containsOnly(90);
+        draft = update(u,"plan/proposal",Map.of("instruction","本周休息"),200).at("/workspace/proposal");
+        assertThat(draft.path("applyBlockedReason").asText()).isEmpty();
+        update(u,"plan/accept",Map.of("proposalId",draft.get("id")),200);
+        assertThat(store.snapshot(u.id).workspace().plan.dailyMinutes).containsOnly(0);
+        assertThat(store.snapshot(u.id).workspace().profile.dailyMinutes).containsOnly(90);
     }
 
     @Test

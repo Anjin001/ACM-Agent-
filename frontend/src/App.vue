@@ -247,7 +247,7 @@ const feedback = ref({
 const showExtraReview = ref(false)
 const instruction = ref('')
 const authMode = ref<'login' | 'register'>('register')
-const credentials = ref({ username: '', password: '' })
+const credentials = ref({ username: '', password: '', remember: false })
 const pendingTemplateIntent = ref<TemplateIntent | null>(null)
 const draft = ref<Profile | null>(null)
 const aiDraft = ref({ baseUrl: '', model: '', apiKey: '' })
@@ -296,6 +296,8 @@ const memoryBusy = ref('')
 const memoryLoaded = ref(false)
 
 const workspace = computed(() => state.value?.workspace)
+const typedHandle = computed(() => draft.value?.handle.trim() ?? '')
+const handleChanged = computed(() => typedHandle.value.toLowerCase() !== (workspace.value?.profile.handle ?? '').toLowerCase())
 const trainingLevel = computed(() => {
   const current = workspace.value
   if (!current) return null
@@ -636,6 +638,7 @@ watch(view, (value, previous) => {
   if (value === 'library' || value === 'home') void loadUpsolving()
 })
 watch(modal, async (value, oldValue) => {
+  if (oldValue === 'auth') credentials.value = { username: '', password: '', remember: false }
   if (value && !oldValue) previousFocus = document.activeElement as HTMLElement
   document.body.style.overflow = value ? 'hidden' : ''
   await nextTick()
@@ -1037,36 +1040,40 @@ function clearAiSettings() {
     notify('已清除本机配置')
   })
 }
-function synchronize() {
-  syncCf('incremental')
-}
-function syncCf(mode: string) {
+function syncCf(mode: string, handle = '') {
   if (state.value?.demo) {
     modal.value = 'auth'
     notify('请先登录个人账号后再同步 Codeforces')
     return
   }
-  if (!workspace.value?.profile.handle) {
-    libraryTab.value = 'cf'
-    switchView('library')
+  const saved = workspace.value?.profile.handle ?? ''
+  const target = handle.trim() || saved
+  if (!target) {
+    openCfBinding()
     notify('填写 CF Handle 即可同步提交与补题清单')
     return
   }
+  if (!/^[A-Za-z0-9_.-]{1,24}$/.test(target)) {
+    notify('请填写有效的 CF Handle，仅支持字母、数字、下划线、点和短横线', true)
+    return
+  }
+  const changed = target.toLowerCase() !== saved.toLowerCase()
+  if (changed && workspace.value?.proposal && !window.confirm('更换 CF 账号会清除待确认的计划草稿，已应用的计划会保留。继续绑定并同步？')) return
   act('sync', async () => {
+    if (changed) {
+      // Only persist the binding. Preserve other unsaved fields in the open drawer.
+      const profile = { ...workspace.value!.profile, handle: target }
+      const updated = await api<AppState>('/profile', 'PUT', { revision: state.value!.revision, profile })
+      adopt(updated, drawer.value !== 'settings')
+      void loadProfileModel()
+      void loadUpsolving()
+      void loadMemory()
+    }
     syncJob.value = await api<SyncJob>('/sync', 'POST', { mode })
   })
 }
 function connectCf(handle: string) {
-  if (state.value?.demo) {
-    modal.value = 'auth'
-    notify('请先登录个人账号后再绑定 CF Handle')
-    return
-  }
-  act('sync', async () => {
-    const profile = { ...workspace.value!.profile, handle }
-    adopt(await api<AppState>('/profile', 'PUT', { revision: state.value!.revision, profile }))
-    syncJob.value = await api<SyncJob>('/sync', 'POST', { mode: 'incremental' })
-  })
+  syncCf('incremental', handle)
 }
 function cancelCf() {
   act('cancel', async () => {
@@ -1170,17 +1177,13 @@ async function pollSync() {
     if (state.value?.username !== username || workspace.value?.profile.handle !== handle) return
     syncJob.value = job
     if (job.status !== 'running') {
-      const prevSolved = workspace.value?.sync.solvedCount ?? 0
+      const previousSync = workspace.value?.sync.syncedAt
       const value = await api<AppState>('/state')
       if (value.username === state.value?.username) {
         adopt(value, drawer.value !== 'settings')
-        const nextSolved = value.workspace.sync.solvedCount ?? 0
-        if (nextSolved > prevSolved) {
+        const sync = value.workspace.sync
+        if (job.status === 'success' && sync.syncedAt !== previousSync && (sync.newAcceptedCount ?? 0) > 0) {
           celebrateKey.value++
-          window.xunlianDesktop?.notifyEvent?.({
-            type: 'celebrate',
-            text: `CF 同步检测到 ${nextSolved - prevSolved} 题新 AC！库存以成长记录为准。`,
-          })
         }
       }
       void loadProfileModel()
@@ -1198,7 +1201,6 @@ function submitAuth() {
   const mode = authMode.value
   act('auth', async () => {
     adopt(await api<AppState>(`/auth/${mode}`, 'POST', credentials.value))
-    credentials.value.password = ''
     modal.value = null
     const resume = mode === 'login' && !!pendingTemplateIntent.value
     if (!resume) {
@@ -1531,7 +1533,7 @@ onUnmounted(() => {
             type="button"
             class="topbar-action-btn"
             :disabled="syncJob.status === 'running' || !!busy"
-            @click="synchronize"
+            @click="syncCf('incremental')"
           >
             <RefreshCw :size="13" :class="{ spinning: syncJob.status === 'running' }" />
             <span>{{ syncJob.status === 'running' ? '同步中' : '同步 CF' }}</span>
@@ -2132,7 +2134,7 @@ onUnmounted(() => {
               :ready="canAssess"
               :demo="state.demo"
               :refresh-workspace="refreshAssessmentState"
-              @sync="synchronize"
+              @sync="syncCf('incremental')"
             />
           </AbilityAssessment>
         </div>
@@ -2458,12 +2460,13 @@ onUnmounted(() => {
             <button
               class="button outline full-width"
               type="button"
-              :disabled="!!busy || syncJob.status === 'running'"
-              @click="synchronize"
+              :disabled="!!busy || syncJob.status === 'running' || !typedHandle"
+              @click="connectCf(typedHandle)"
             >
               <RefreshCw :size="14" :class="{ spinning: syncJob.status === 'running' }" />
-              {{ syncJob.status === 'running' ? '同步中' : '同步已保存的 Handle' }}
+              {{ syncJob.status === 'running' ? '同步中' : handleChanged ? '绑定并同步' : '同步提交记录' }}
             </button>
+            <p v-if="typedHandle && handleChanged" class="panel-note">仅保存新的 Handle，其他设置可稍后保存。首次同步用于建立历史记录。</p>
             <p v-if="syncJob.status !== 'idle'" class="sync-message" role="status">{{ syncJob.message }}</p>
             <div v-if="workspace!.sync.syncedAt" class="sync-details mono">
               <span>{{ workspace!.sync.handle }}</span>
@@ -2667,6 +2670,10 @@ onUnmounted(() => {
             <label>
               密码
               <input v-model="credentials.password" required minlength="8" maxlength="72" type="password" placeholder="至少 8 位" :autocomplete="authMode === 'register' ? 'new-password' : 'current-password'" />
+            </label>
+            <label class="remember-device">
+              <input v-model="credentials.remember" type="checkbox" />
+              <span>在此设备保持登录 30 天<small>共用电脑请勿勾选，退出账号后立即失效。</small></span>
             </label>
             <button class="button primary full-width" :disabled="!!busy" type="submit">
               {{ authMode === 'register' ? '创建账号' : '登录' }}

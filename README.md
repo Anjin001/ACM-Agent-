@@ -8,7 +8,9 @@
 
 在 Windows 双击根目录的 `启动.bat`，然后访问 [训练工作台](http://127.0.0.1:18080)。首次进入课程演示空间，可以从左下角创建独立账号。
 
-首次构建需要联网，要求 Node.js 22.12+、npm、JDK 17+。脚本会寻找 `JAVA_HOME`、PATH、常见安装目录，以及用户缓存 `~/.cache/acm-coach-tools` 中的 JDK；都找不到时会自动下载 JDK 17 到该缓存。Maven 同样优先使用已有版本，缺少时下载到用户缓存。也可自行安装 JDK 17+ 并设置 `JAVA_HOME`，脚本会优先使用。首次构建会安装前端依赖、构建页面，并运行后端回归测试。`frontend/node_modules` 存在且 `package-lock.json` 未变时会跳过依赖安装。
+登录或注册时可选择「在此设备保持登录 30 天」，默认关闭。个人设置里填写 CF Handle 后点「绑定并同步」，无需预先保存整张表单。同步成功后到「教练 → 对话与计划」试试「本周只练二分和搜索，每天训练 90 分钟，周日休息」。
+
+首次构建需要联网。推荐 Node.js 22.12+、npm 和 JDK 17+。启动脚本优先使用电脑上已有的工具和用户缓存，缺少时会把所需的 Node.js、JDK 或 Maven 下载到用户目录下的 `~/.cache/acm-coach-tools`。本机也可用 `JAVA_HOME` 指定 JDK。首次构建会安装前端依赖、构建页面，并运行后端回归测试。`frontend/node_modules` 存在且 `package-lock.json` 未变时会跳过依赖安装。
 
 ```powershell
 # 构建并运行测试

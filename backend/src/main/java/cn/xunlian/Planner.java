@@ -343,7 +343,7 @@ public class Planner {
                 + (focused ? "结合近期记录，优先巩固" + focus + "。" : "")
                 + (plan.tasks.size() > added ? "已保留有训练记录的任务。" : "");
         plan.basis = new ArrayList<>(List.of("训练起点 " + trainingLevel(workspace) + " · " + String.join("、", plan.requestedTopics)));
-        if (!plan.timeEcho.isBlank() && plan.dailyMinutes.stream().allMatch(m -> m == 0)) {
+        if (plan.dailyMinutes.stream().allMatch(m -> m == 0) && explicitPause(instruction)) {
             plan.explanation = "本周暂停新练习，已有训练记录全部保留。";
         } else if (added == 0) {
             plan.constraintNotice = "本周没有能排入的候选题。可放宽专题、增加可用时间或保留原计划。";
@@ -469,6 +469,21 @@ public class Planner {
         double ratio = problem.tags.stream().map(calibration::get).filter(Objects::nonNull)
                 .findFirst().orElse(1.0);
         return (int) Math.max(10, Math.min(240, Math.round(problem.minutes * ratio)));
+    }
+
+    private static boolean explicitPause(String instruction) {
+        var requested = Nlp.timeIntent(instruction).overrides();
+        return requested.size() == 7 && requested.values().stream().allMatch(m -> m == 0);
+    }
+
+    /** An unsuccessful search may be inspected, but must never erase a week of work. */
+    static String applyBlockedReason(Workspace workspace, Plan plan, String instruction) {
+        if (plan.tasks.stream().anyMatch(task -> !retained(workspace, task)) || explicitPause(instruction)) return "";
+        boolean losesTasks = workspace.plan != null && workspace.plan.tasks.stream()
+                .anyMatch(task -> !retained(workspace, task));
+        if (plan.tasks.isEmpty() || losesTasks)
+            return "未排入新题，无法应用。请增加时间或放宽专题，原计划会保留。";
+        return "";
     }
 
     private String applyTimeInstruction(List<Integer> budgets, String instruction) {

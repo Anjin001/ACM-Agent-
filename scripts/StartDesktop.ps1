@@ -25,16 +25,17 @@ if (!$existing -and (Test-CoachBuildNeeded -ProjectRoot $root -Jar $jar)) {
 }
 
 $desktopDir = Join-Path $root 'desktop'
-$electronBin = Join-Path $desktopDir 'node_modules\.bin\electron.cmd'
-$electronExe = Join-Path $desktopDir 'node_modules\electron\dist\electron.exe'
+$electronBin = Join-Path $desktopDir 'node_modules\electron\dist\electron.exe'
 $portableElectron = Join-Path $desktopDir '.runtime\electron.exe'
 if ((Test-Path -LiteralPath $portableElectron -PathType Leaf)) {
     $electronBin = $portableElectron
-} elseif (-not (Test-Path -LiteralPath $electronBin) -or -not (Test-Path -LiteralPath $electronExe)) {
+} elseif (-not (Test-Path -LiteralPath $electronBin -PathType Leaf)) {
+    $npm = Find-Npm
+    $env:PATH = "$(Split-Path $npm -Parent);$env:PATH"
     Write-Host 'Installing Electron desktop client dependencies...'
     Push-Location $desktopDir
     try {
-        npm ci --no-audit --no-fund
+        & $npm ci --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw 'Electron install failed.' }
     } finally {
         Pop-Location

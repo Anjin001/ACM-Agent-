@@ -72,7 +72,6 @@ function resetAccount() {
   feedingNow = false
   currentState = null
   profileModel = null
-  lastSolvedCount = null
   upsolving = []
   askInput.value = ''
   askAnswer.textContent = ''
@@ -94,7 +93,6 @@ let dragging = false
 let pointerDown = false
 let downX = 0
 let downY = 0
-let lastSolvedCount = null
 let pokeIdx = 0
 let rapidPokes = []
 
@@ -880,16 +878,15 @@ async function refreshData() {
     ])
     if (id !== refreshId) return
     if (currentState && st?.username !== currentState.username) resetAccount()
-    const prevFish = petState?.fish ?? null
     if (st?.pet) applyPetState(st.pet)
-
-    const solved = st?.workspace?.sync?.solvedCount ?? 0
-    if (lastSolvedCount !== null && solved > lastSolvedCount) {
-      const gained = prevFish !== null && st?.pet ? Math.max(0, st.pet.fish - prevFish) : 0
-      const fishPart = gained > 0 ? `，小鱼干 +${gained}！` : '，AC 气球亮度 +1！'
-      celebrateAc(`检测到新 AC！已通过 ${solved} 题${fishPart}`, gained)
+    const previous = currentState?.workspace?.sync
+    const sync = st?.workspace?.sync
+    if (previous?.syncedAt && sync?.syncedAt && sync.syncedAt !== previous.syncedAt
+        && sync.handle?.toLowerCase() === previous.handle?.toLowerCase() && sync.newAcceptedCount > 0) {
+      const gained = sync.fishEarned || 0
+      const food = gained > 0 ? '，小鱼干 +' + gained : ''
+      celebrateAc('CF 新通过 ' + sync.newAcceptedCount + ' 题' + food + '！', gained)
     }
-    lastSolvedCount = solved
     currentState = st
     upsolving = Array.isArray(up) ? up : []
     profileModel = mod

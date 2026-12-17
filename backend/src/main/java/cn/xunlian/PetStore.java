@@ -98,8 +98,8 @@ public class PetStore {
     }
 
     @Transactional
-    public void sync(long user, Set<String> solved, boolean first, Map<String,Problem> catalog) {
-        if (!solved.isEmpty()) update(user, pet -> PetService.rewardForCfSync(pet, solved, first, catalog));
+    public int sync(long user, Set<String> solved, boolean first, Map<String,Problem> catalog) {
+        return solved.isEmpty() ? 0 : update(user, pet -> PetService.rewardForCfSync(pet, solved, first, catalog));
     }
 
     @Transactional

@@ -1186,8 +1186,10 @@ tbody tr:hover { background: #f8fafc; }
 .outcome-options label { position:relative; }
 .outcome-options label input { position:absolute; width:1px; height:1px; opacity:0; }
 .outcome-options label:focus-within { outline:2px solid #139a82; outline-offset:2px; }
+.modal form label.remember-device,
 .modal form label.confirm-retest { display:flex; flex-wrap:nowrap; align-items:flex-start; gap:9px; }
-.modal form label.confirm-retest input {flex:none; margin-top:2px;}
+.remember-device small {display:block;margin-top:3px;font-size:12px;color:var(--muted);}
+.modal form label.remember-device input, .modal form label.confirm-retest input {width:16px;height:16px;padding:0;accent-color:var(--green);flex:none; margin-top:2px;}
 .outcome-options label.chosen { background: #0f172a; border-color: #0f172a; color: #ffffff; }
 .quick-mistake-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .mistake-chip { display: inline-flex; align-items: center; gap: 5px; padding: 5px 11px; border-radius: 8px; font-size: 13px; border: 1px solid var(--border-strong); background: #ffffff; color: var(--ink-soft); }
@@ -1588,6 +1590,7 @@ tbody tr:hover { background: #f8fafc; }
 :root[data-theme='dark'] .win-btn { color:var(--ink-soft); }
 :root[data-theme='dark'] .win-btn:hover { background:#334155; color:white; }
 :root[data-theme='dark'] .win-btn.close:hover { background:#b91c1c; }
+:root[data-theme='dark'] .mistake-card .mistake-count {color:#fbbf24;}
 :root[data-theme='dark'] .topbar-chip strong.mono { color:color-mix(in srgb,var(--rating-color) 52%,white); }
 :root[data-theme='dark'] .vivid-pill.slate { color:var(--ink-soft); background:#334155; }
 :root[data-theme='dark'] .mini-add-btn { color:#fdba74; background:#78350f55; }

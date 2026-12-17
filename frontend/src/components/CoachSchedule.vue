@@ -23,6 +23,7 @@ const before = computed(() => pending(props.plan))
 const after = computed(() => pending(shown.value))
 const minutes = (tasks: Task[]) => tasks.reduce((sum,t) => sum + t.minutes, 0)
 const removed = computed(() => before.value.filter(t => !after.value.some(n => n.problemId === t.problemId)))
+const blocked = computed(() => props.proposal?.applyBlockedReason)
 const changed = computed(() => !!props.proposal && (props.stale || props.instruction.trim() !== props.proposal.instruction))
 function change(t: Task) {
   const old = before.value.find(p => p.problemId === t.problemId)
@@ -54,10 +55,10 @@ watch(() => props.proposal?.id, () => { persist.value = false })
     </div>
     <template v-else>
       <p v-if="shown?.timeEcho" class="sheet-echo">{{ shown.timeEcho }}</p>
-      <p v-if="shown?.constraintNotice" class="sheet-warning">{{ shown.constraintNotice }}</p>
+      <p v-if="shown?.constraintNotice && !blocked" class="sheet-warning">{{ shown.constraintNotice }}</p>
       <p v-if="!shown">写下你这周想练的专题和可用时间，点「预览计划」。也可以直接用当前设置排一周。</p>
       <div v-else class="sheet-explain">
-        <p>{{ shown.explanation }}</p>
+        <p v-if="!blocked">{{ shown.explanation }}</p>
         <p v-if="shown.engine !== 'model' && shown.modelMessage?.includes('本次使用规则方案')" class="sheet-warning">{{ shown.modelMessage }}</p>
         <details v-if="shown.basis?.length || shown.context?.length || shown.modelMessage">
           <summary>{{ shown.engine === 'model' ? 'AI 模型' : '本地规则' }} · 查看排题依据</summary>
@@ -91,19 +92,20 @@ watch(() => props.proposal?.id, () => { persist.value = false })
     </template>
     <footer v-if="proposal || canUndo">
       <p v-if="changed" class="sheet-warning" role="status">要求或记忆已更新，重新预览后才能应用。</p>
-      <label v-if="proposal && !changed" class="persist-budget">
+      <p v-else-if="blocked" class="sheet-warning" role="alert">{{ blocked }}</p>
+      <label v-if="proposal && !changed && !blocked" class="persist-budget">
         <input v-model="persist" type="checkbox" />同时更新每周默认时间
       </label>
       <div class="sheet-actions">
         <button v-if="canUndo && !proposal" type="button" class="button outline" :disabled="!!busy" @click="emit('undo')">
           <Undo2 :size="14" />撤销
         </button>
-        <button v-if="proposal" type="button" class="button" :class="!changed ? 'outline' : 'primary'"
+        <button v-if="proposal" type="button" class="button" :class="!changed && !blocked ? 'outline' : 'primary'"
           :disabled="!!busy" @click="emit('preview')">
           <RefreshCw :size="14" />重新预览
         </button>
-        <button v-if="proposal" type="button" class="button primary" :disabled="!!busy || changed" @click="emit('accept', persist)">
-          <Check :size="14" />{{ persist ? '应用并存为默认' : '仅应用本周' }}
+        <button v-if="proposal" type="button" class="button primary" :disabled="!!busy || changed || !!blocked" @click="emit('accept', persist)">
+          <Check :size="14" />{{ blocked ? '暂无可用题单' : persist ? '应用并存为默认' : '仅应用本周' }}
         </button>
       </div>
     </footer>

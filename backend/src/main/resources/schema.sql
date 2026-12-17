@@ -148,3 +148,14 @@ CREATE TABLE IF NOT EXISTS pet_receipts (
     result_json LONGTEXT NOT NULL,
     PRIMARY KEY(user_id, request_id)
 );
+
+-- The token column contains a versioned SHA-256 digest, never the cookie value.
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  token TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_user ON auth_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_expiry ON auth_tokens(expires_at);

@@ -122,6 +122,8 @@ public class CodeforcesClient {
                 store.saveProblems(new ArrayList<>(metadata.values()));
                 store.saveSync(userId, handle, new ArrayList<>(submissions.values()), info);
                 job.message = "同步完成，共保存 " + info.submissionCount + " 条提交、" + info.solvedCount + " 道已通过题目";
+                if (info.newAcceptedCount > 0) job.message += "，新通过 " + info.newAcceptedCount + " 题";
+                if (info.fishEarned > 0) job.message += "，小鱼干 +" + info.fishEarned;
                 job.status = "success";
             }
         } catch (Exception ex) {

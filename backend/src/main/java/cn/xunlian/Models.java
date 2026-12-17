@@ -94,6 +94,7 @@ public final class Models {
         public int baseVersion;
         public String instruction = "";
         public String memoryVersion = "";
+        public String applyBlockedReason = "";
         public Plan plan;
         public String reason;
         public String engine;
@@ -133,6 +134,8 @@ public final class Models {
         public String syncedAt;
         public int submissionCount;
         public int solvedCount;
+        public int newAcceptedCount;
+        public int fishEarned;
         public boolean truncated;
         public Long coverageStartsAt;
         public Long fetchStartedAt;
@@ -405,7 +408,7 @@ public final class Models {
 
     public record Account(long id, String username, String passwordHash, boolean demo) {}
     public record Snapshot(long revision, Workspace workspace) {}
-    public record Credentials(String username, String password) {}
+    public record Credentials(String username, String password, boolean remember) {}
     public record ProfileRequest(long revision, Profile profile) {}
     public record RevisionRequest(long revision) {}
     public record AddTaskRequest(long revision, String problemId, Integer day, Integer minutes, String reason, boolean allowOvertime) {}

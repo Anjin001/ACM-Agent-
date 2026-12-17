@@ -67,6 +67,7 @@ export interface Feedback {
   mistakeNote?: string
 }
 export interface Proposal {
+  applyBlockedReason?: string
   instruction: string
   id: string
   baseVersion: number
@@ -116,6 +117,8 @@ export interface Workspace {
     syncedAt: string | null
     submissionCount: number
     solvedCount: number
+    newAcceptedCount?: number
+    fishEarned?: number
     truncated: boolean
     rating: number | null
     fullHistory: boolean
