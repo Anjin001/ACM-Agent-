@@ -829,4 +829,20 @@ async function askHint() {
     left: 0;
   }
 }
+
+@media (max-width: 520px) {
+  .floating-pet-stage { align-items: stretch; }
+  .floating-pet-row {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 6px;
+    width: 100%;
+    min-width: 0;
+  }
+  .floating-bubble {
+    width: 100%;
+    max-width: 100%;
+    height: 200px;
+  }
+}
 </style>
