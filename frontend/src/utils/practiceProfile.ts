@@ -39,8 +39,10 @@ export function causeText(f?: Feedback) {
   return (f.confirmedCause ?? f.mistakeNote ?? '').trim()
 }
 
+export interface TraceNotice { problemId: string; taskId: string; updated: number; pending: boolean }
+
 export function buildCases(w: Workspace, problems: Record<string, Problem>, evidence: PracticeEvidence | null,
-                           observations: Observation[]): PracticeCase[] {
+                           observations: Observation[], traces: TraceNotice[] = []): PracticeCase[] {
   const map = new Map<string, PracticeCase>()
   function row(id: string, problem?: Problem | null) {
     const seen = map.get(id)
@@ -57,6 +59,12 @@ export function buildCases(w: Workspace, problems: Record<string, Problem>, evid
   for (const f of w.feedback) row(f.problemId).feedback.push(f)
   for (const n of Object.values(w.problemNotes || {})) row(n.problemId).memo = n
   for (const [key, value] of Object.entries(w.practices || {})) row(value.problemId).sessions.push({ key, value })
+  const traced = new Map<string, number>()
+  for (const item of traces) {
+    if (!problems[item.problemId] && !map.has(item.problemId)) continue
+    row(item.problemId)
+    traced.set(item.problemId, Math.max(traced.get(item.problemId) || 0, item.updated))
+  }
   for (const o of observations) {
     if (!o.cause || o.kind !== 'error_pattern') continue
     for (const id of new Set(o.evidence.filter(e => e.role === 'example').map(e => e.problemId))) {
@@ -76,7 +84,7 @@ export function buildCases(w: Workspace, problems: Record<string, Problem>, evid
     if (!c.title) c.title = session?.title || '题库暂未收录'
     const latestReview = time(f?.createdAt)
     const cfTime = (c.run?.lastAt ?? 0) * 1000
-    c.at = Math.max(cfTime, latestReview, time(c.memo?.createdAt), session?.startedAt || 0)
+    c.at = Math.max(traced.get(c.id) || 0, cfTime, latestReview, time(c.memo?.createdAt), session?.startedAt || 0)
     c.trail = c.run?.trail || session?.submissions?.map(s => s.verdict) || []
     const cfLatest = !!c.run && cfTime > latestReview
     c.passed = !open && (cfLatest ? !!c.run?.accepted : !!f && ['assisted', 'editorial', 'unverified', 'independent'].includes(f.outcome))
@@ -86,7 +94,7 @@ export function buildCases(w: Workspace, problems: Record<string, Problem>, evid
     const priority = (o: Observation) => (o.sourceId === c.memo?.id ? 4 : o.sourceId === f?.id ? 2 : 0) + Number(o.status !== 'stable')
     c.patterns.sort((a, b) => priority(b) - priority(a))
     c.subject = c.memo?.topic || f?.confirmedTopic || c.patterns[0]?.topic || c.problem?.tags[0] || ''
-    c.relevant = !!(open || c.memo || c.patterns.length || c.run?.errors || c.feedback.some(item =>
+    c.relevant = !!(traced.has(c.id) || open || c.memo || c.patterns.length || c.run?.errors || c.feedback.some(item =>
       item.outcome !== 'independent' || causeText(item) || item.mistakeNote?.trim()) ||
       session?.reports?.some(r => r.kind !== 'statement') || (!c.run && c.trail.some(v => v !== 'OK')))
   }
@@ -131,7 +139,10 @@ export function practiceCheck(item: PracticeCase) {
 
 export function problemQuestion(item: PracticeCase) {
   const f = item.feedback[0]
-  const fact = item.canQuote ? item.memo?.text || causeText(f) : ''
+  const confirmed = item.patterns.flatMap(o => o.evidence)
+    .filter(e => e.role === 'example' && e.problemId === item.id && e.feedbackId.startsWith('diag-'))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0]
+  const fact = item.canQuote ? item.memo?.text || causeText(f) || confirmed?.detail?.split('\n')[0] : ''
   const history = item.trail.map(v => verdicts[v] || v).join(' → ')
   const parts = [
     '帮我复盘 ' + item.code + ' ' + item.title + '。',

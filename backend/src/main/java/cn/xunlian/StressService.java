@@ -11,6 +11,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 @Service
 class StressService {
@@ -43,14 +44,18 @@ class StressService {
 
     StressRunner.Readiness readiness() { return runner.check(); }
 
-    synchronized JobView start(long user, String task, Request request) {
+    JobView start(long user, String task, Request request) {
+        return start(user,task,request,null);
+    }
+
+    synchronized JobView start(long user, String task, Request request, Consumer<JobView> onDone) {
         validate(request);
         if (jobs.values().stream().anyMatch(Job::active))
             throw new ResponseStatusException(HttpStatus.CONFLICT,"已有任务在运行，请先等待或取消");
         var state = runner.check();
         if (!state.ready()) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,state.message());
         if (jobs.size() >= 24) jobs.remove(jobs.keySet().iterator().next());
-        Job job=new Job(user,task,request);
+        Job job=new Job(user,task,request,onDone);
         jobs.put(job.id,job);
         worker.submit(() -> execute(job));
         return job.view();
@@ -81,7 +86,9 @@ class StressService {
         final List<Row> rows=new ArrayList<>();
         Counterexample example;
         Trend trend;
-        Job(long user,String task,Request req) {
+        Consumer<JobView> onDone;
+        Job(long user,String task,Request req,Consumer<JobView> onDone) {
+            this.onDone=onDone;
             this.user=user;this.task=task;request=req;
             total="stress".equals(req.mode()) ? req.scales().size()*3 : req.rounds()+(extra(req)?1:0);
         }
@@ -96,6 +103,15 @@ class StressService {
         synchronized void finish(String s,String text,Counterexample ce) {
             if ("stress_done".equals(s) || !rows.isEmpty()) trend=estimate(rows);
             status=s;message=text;example=ce;
+            // A poll that sees terminal state can immediately read the corresponding summary.
+            var listener=onDone;
+            onDone=null;
+            if (listener==null) return;
+            try { listener.accept(view()); }
+            catch (RuntimeException ex) {
+                org.slf4j.LoggerFactory.getLogger(StressService.class).warn("Could not save practice summary ({})",
+                        ex.getClass().getSimpleName());
+            }
         }
         synchronized JobView view() {
             return new JobView(id,request.mode(),status,done,total,message,List.copyOf(events),example,

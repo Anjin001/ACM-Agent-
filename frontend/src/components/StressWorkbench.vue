@@ -15,6 +15,7 @@ import {
   Wrench,
 } from 'lucide-vue-next'
 import { api } from '../api'
+import { detectEdits } from '../../../desktop/debug-trace.mjs'
 import { drinkDemo } from '../stressFixtures'
 import CodeEditor from './CodeEditor.vue'
 import type { CapturedProblem } from '../desktop'
@@ -29,10 +30,12 @@ const props = defineProps<{
   initialOpen?: boolean
   embedded?: boolean
   allowRecall?: boolean
+  demoUser?: boolean
 }>()
 
 const emit = defineEmits<{
   'send-to-runner': [payload: CapturedProblem]
+  diagnosed: []
   'keep-example': [value: Sample]
 }>()
 
@@ -102,6 +105,11 @@ const allowModel = ref(false)
 const compareOverride = ref(false)
 const draft = ref<Draft>()
 const currentDesign = ref('')
+let generatedCandidate = ''
+function excluded(text: string) {
+  const code = text.trim()
+  return !code || !!props.demoUser || code === drinkDemo.candidate.trim() || code === generatedCandidate
+}
 const riskyOutput = ref(false)
 const reviewed = ref(false)
 const mode = ref<'compare' | 'stress'>('compare')
@@ -179,6 +187,7 @@ async function run(labelText: string, action: () => Promise<void>) {
 function showResult(next: Job | null | undefined) {
   if (disposed || !next?.id) return
   job.value = next
+  if (!active.value) emit('diagnosed')
   if (timer) clearTimeout(timer)
   if (active.value) timer = setTimeout(() => void poll(next.id), 600)
 }
@@ -315,6 +324,7 @@ function applyDraft() {
     reference: d.files.reference,
     candidate: d.files.candidate || files.value.candidate,
   }
+  if (d.files.candidate) generatedCandidate = d.files.candidate.trim()
   riskyOutput.value = !d.exactOutput
   compareOverride.value = false
   currentDesign.value = [d.design, d.comparisonNote].filter(Boolean).join(' ')
@@ -346,10 +356,14 @@ function start() {
       error.value = '请填 3–5 个递增的整数规模，例如 500, 1000, 2000, 4000'
       return
     }
+    const previous = job.value?.files?.candidate || ''
+    const candidate = files.value.candidate
     showResult(
       await api<Job>(root + '/jobs', 'POST', {
         mode: mode.value,
         files: { ...files.value },
+        skipDiagnosis: excluded(candidate),
+        changes: excluded(candidate) || excluded(previous) ? [] : detectEdits(previous, candidate, 'cpp'),
         rounds: rounds.value,
         seed: seed.value,
         size: size.value,
@@ -400,6 +414,7 @@ function sendExampleToRunner() {
   if (!ex?.input) return
   emit('send-to-runner', {
     code: props.problemCode,
+    source: excluded(files.value.candidate || job.value?.files.candidate || '') ? 'demo' : 'docker',
     name: props.problemTitle || props.problemCode,
     url: props.problemUrl || sourceUrl.value || '',
     codeText: files.value.candidate || job.value?.files.candidate || '',

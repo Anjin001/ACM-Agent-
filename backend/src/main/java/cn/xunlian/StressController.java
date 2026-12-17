@@ -16,8 +16,10 @@ class StressController {
     private final AiCoach ai;
     private final PracticeProblemContext problems;
     private final StressService stress;
+    private final PracticeSignals signals;
 
-    StressController(CoachStore store,AiCoach ai,PracticeProblemContext problems,StressService stress) {
+    StressController(CoachStore store,AiCoach ai,PracticeProblemContext problems,StressService stress,PracticeSignals signals) {
+        this.signals=signals;
         this.store=store; this.ai=ai; this.problems=problems; this.stress=stress;
     }
 
@@ -79,12 +81,21 @@ class StressController {
         return stress.readiness();
     }
 
+    // Flatten the existing input to stay compatible with clients sending only the job fields.
+    record Run(String mode, StressService.Parts files, Integer rounds, Integer seed, Integer size, List<Integer> scales,
+               String extraInput, List<StressService.Sample> samples, boolean reviewed,
+               List<PracticeSignals.Patch> changes, boolean skipDiagnosis) {}
+
     @PostMapping("/jobs")
-    StressService.JobView start(@PathVariable String task,@RequestBody StressService.Request body,HttpSession session,HttpServletRequest request) {
+    StressService.JobView start(@PathVariable String task,@RequestBody Run body,HttpSession session,HttpServletRequest request) {
         long user=user(session);
-        problem(user,task);
+        var problem=problem(user,task);
         local(request);
-        return stress.start(user,task,body);
+        var changes=body.changes()==null ? List.<PracticeSignals.Patch>of() : body.changes();
+        PracticeSignals.validate(new PracticeSignals.Event(UUID.randomUUID().toString(),"docker","pass",changes,0,0,"",""),true);
+        var job = new StressService.Request(body.mode(),body.files(),body.rounds(),body.seed(),body.size(),body.scales(),
+                body.extraInput(),body.samples(),body.reviewed());
+        return stress.start(user,task,job,body.skipDiagnosis() ? null : outcome -> signals.docker(user,task,problem.id,outcome,changes));
     }
 
     @GetMapping("/jobs/latest")

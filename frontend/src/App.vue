@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { defineAsyncComponent, ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import {
   Home,
   Compass,
@@ -61,12 +61,13 @@ import TopicPicker from './components/TopicPicker.vue'
 import PracticeSession from './components/PracticeSession.vue'
 import PlanTemplates from './components/PlanTemplates.vue'
 import UpsolvingPanel from './components/UpsolvingPanel.vue'
-import LocalRunnerPanel from './components/LocalRunnerPanel.vue'
+const LocalRunnerPanel = defineAsyncComponent(() => import('./components/LocalRunnerPanel.vue'))
 import CommandPaletteModal from './components/CommandPaletteModal.vue'
 import ActivityHeatmap from './components/charts/ActivityHeatmap.vue'
 import MaoGuaiCompanionCard from './components/MaoGuaiCompanionCard.vue'
 import SlideDrawer from './components/SlideDrawer.vue'
 import { api, ApiError } from './api'
+import { notifyTrace } from './utils/diagnosis'
 import { cfRank, daysUntil } from './utils/cf'
 import { QUICK_MISTAKES } from './utils/review'
 import type { CapturedProblem, CompanionStatus, ToolchainsReport } from './desktop'
@@ -285,7 +286,7 @@ watch(
     profileRequest++
     memoryRequest++
     profileSelection.value = ''
-    if (runnerProblem.value?.source === 'practice-note') {
+    if (runnerProblem.value?.source === 'practice-note' || runnerProblem.value?.practiceUsername) {
       runnerProblem.value = null
       if (drawer.value === 'runner') drawer.value = null
     }
@@ -1416,6 +1417,8 @@ onMounted(async () => {
     if (desk.onNavigateAction) {
       desktopCleanups.push(
         desk.onNavigateAction((action) => {
+          if (action.type === 'diagnosis' && action.diagnosis && action.diagnosis.username === state.value?.username)
+            notifyTrace(action.diagnosis)
           if (action.problem) runnerProblem.value = action.problem
           if (action.type === 'refresh-state') {
             void refreshAssessmentState().then(() => Promise.all([loadMemory(), loadProfileModel()]))
@@ -2219,7 +2222,7 @@ onUnmounted(() => {
                 :planned="currentPlanWeek ? tasks.filter(t => t.status === 'todo') : []" :refresh-key="profileReload"
                 @login="modal = 'auth'" @journal="locateReview" @discuss="discussProblem" @code="inspectCode"
                 @settings="openCfBinding" @browse="practiceTopic" @practice="revisit" @replay="openRunnerWithProblem"
-                @memory="openCoach('memory')" @retest="scheduleRetest" @update="profileNoteSaved" @refresh="refreshProfile" />
+                @memory="openCoach('memory')" @retest="scheduleRetest" @update="profileNoteSaved" @refresh="refreshProfile" @diagnosed="memoryChanged" />
             </template>
             <TimedAssessment
               :key="state.username"
@@ -2461,6 +2464,9 @@ onUnmounted(() => {
       <template v-else-if="drawer === 'runner'">
         <LocalRunnerPanel
           :active-problem="runnerProblem"
+          :username="state.demo ? '' : state.username"
+          :ai-configured="state.aiConfigured"
+          @diagnosed="memoryChanged"
           :desktop-mode="desktopMode"
           @celebrate="handleRunnerCelebrate"
           @notify="notify"

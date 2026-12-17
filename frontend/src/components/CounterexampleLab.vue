@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { api } from '../api'
 
 const props = defineProps<{ taskId: string; username: string; lab?: boolean }>()
-const emit = defineEmits<{ practice: [taskId: string] }>()
+const emit = defineEmits<{ diagnosed: []; practice: [taskId: string] }>()
 interface Check {
   status: 'match' | 'unattributed' | 'compatible'
   expected: number[]; actual: number[]; witnessNumbers: number[]; contrastNumbers: number[]
@@ -96,6 +96,7 @@ function compare() {
       data = { actual: values.map(Number) }
     }
     card.value = await api<Card>(path + (repairing.value ? '/repair' : '/check'), 'POST', data)
+    emit('diagnosed')
     repairing.value = false
     forgetDraft()
     bulk.value = ''
@@ -110,6 +111,7 @@ async function startRepair() {
 function confirm(confirmed: boolean) {
   return run(async () => {
     card.value = await api<Card>(path + '/confirm', 'POST', { confirmed })
+    emit('diagnosed')
   })
 }
 </script>

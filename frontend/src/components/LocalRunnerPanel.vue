@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import DiagnosisCard from './DiagnosisCard.vue'
+import { detectEdits, editSignal, sampleSignal, pairSignal } from '../../../desktop/debug-trace.mjs'
+import { reportSignal, type TraceScope } from '../utils/diagnosis'
 import { maxSamples } from '../../../desktop/runner-limits.json'
 import {
   Play,
@@ -31,9 +34,12 @@ import type {
 const props = defineProps<{
   activeProblem?: CapturedProblem | null
   desktopMode: boolean
+  username?: string
+  aiConfigured?: boolean
 }>()
 
 const emit = defineEmits<{
+  diagnosed: []
   celebrate: [message: string]
   notify: [message: string, isError?: boolean]
   'open-docker-demo': []
@@ -395,6 +401,36 @@ const solutionCode = ref(stressPresets[0].sol)
 const stressRunning = ref(false)
 const stressResult = ref<StressTestResponse | null>(null)
 
+const traceScope = ref<TraceScope | null>(null)
+let lastSample = '', lastSolution = ''
+let pendingSave = false
+let stressRevision = 0
+let disposed = false
+const stressSource = computed(() => [stressLang.value, generatorCode.value, bruteCode.value, solutionCode.value])
+watch(stressSource, () => {
+  stressRevision++
+  stressResult.value = null
+}, { flush: 'sync' })
+
+function detachPractice() {
+  traceScope.value = null
+  lastSample = lastSolution = ''
+  pendingSave = false
+}
+
+function linkPractice(item: CapturedProblem) {
+  detachPractice()
+  if (!item.id || !props.username || item.practiceUsername !== props.username ||
+      !['practice-linked', 'practice-note'].includes(item.source || '')) return
+  traceScope.value = { problemId: item.id, taskId: item.practiceTaskId, username: props.username }
+  lastSample = code.value
+  // Default stress examples must not become evidence for the opened exercise.
+  stressPresetId.value = ''
+  generatorCode.value = bruteCode.value = ''
+  stressLang.value = language.value === 'python' ? 'python' : 'cpp'
+  solutionCode.value = lastSolution = language.value === 'java' ? '' : code.value
+}
+
 let unsubFile: (() => void) | null = null
 let unsubCompanion: (() => void) | null = null
 
@@ -403,6 +439,7 @@ const currentPreset = computed(() =>
 )
 
 function loadPreset(preset: PresetProblem) {
+  detachPractice()
   problemTitle.value = `${preset.code} · ${preset.name}`
   problemUrl.value = preset.url
   timeLimitMs.value = preset.timeLimit
@@ -412,6 +449,7 @@ function loadPreset(preset: PresetProblem) {
 }
 
 function loadStressPreset(p: StressPreset) {
+  detachPractice()
   stressPresetId.value = p.id
   stressLang.value = p.language
   stressRounds.value = p.rounds
@@ -428,6 +466,7 @@ function switchLanguage(next: 'cpp' | 'python' | 'java') {
     code.value = preset[next]
   }
   language.value = next
+  lastSample = ''
   response.value = null
 }
 
@@ -453,9 +492,13 @@ function applyCapturedProblem(item: CapturedProblem) {
   } else if (item.codeText && item.codeText.trim()) {
     code.value = item.codeText
     mode.value = 'sample'
+  } else if (item.source === 'practice-linked') {
+    if (!linkedFilePath.value) code.value = ''
+    mode.value = 'sample'
   } else if (!linkedFilePath.value && matchedPreset) {
     code.value = matchedPreset[language.value]
   }
+  linkPractice(item)
   response.value = null
 }
 
@@ -463,6 +506,7 @@ watch(
   () => props.activeProblem,
   (val) => {
     if (val) applyCapturedProblem(val)
+    else detachPractice()
   },
   { immediate: true },
 )
@@ -492,15 +536,24 @@ async function runLocalTests() {
   if (running.value) return
   running.value = true
   const revision = sampleRevision
+  const owner = traceScope.value
+  const tested = code.value
+  const suite = tests.value.map(t => ({ input: t.input, expected: t.expected }))
+  const limit = timeLimitMs.value
   try {
     const res = await window.xunlianDesktop.runSamples({
       language: language.value,
-      code: code.value,
-      tests: tests.value.map((t) => ({ input: t.input, expected: t.expected })),
-      timeLimitMs: timeLimitMs.value,
+      code: tested,
+      tests: suite,
+      timeLimitMs: limit,
     })
-    if (revision !== sampleRevision) return
+    if (disposed || revision !== sampleRevision || limit !== timeLimitMs.value || owner !== traceScope.value) return
     response.value = res
+    if (owner && res.ok && res.stage === 'done') {
+      const changes = detectEdits(lastSample, tested, language.value)
+      lastSample = tested
+      reportSignal(owner, sampleSignal(res, suite, changes, limit))
+    }
     if (res.ok && res.allPassed) {
       emit('celebrate', `${problemTitle.value} 全部 ${res.totalCount} 组样例本地 AC！`)
     }
@@ -508,6 +561,10 @@ async function runLocalTests() {
     emit('notify', err instanceof Error ? err.message : '本地运行失败', true)
   } finally {
     running.value = false
+    if (pendingSave && !disposed && watching.value && mode.value === 'sample' && autoRunOnSave.value) {
+      pendingSave = false
+      void runLocalTests()
+    }
   }
 }
 
@@ -517,6 +574,10 @@ async function runLocalStress() {
     return
   }
   if (stressRunning.value) return
+  const revision = stressRevision
+  const owner = traceScope.value
+  const tested = solutionCode.value
+  const lang = stressLang.value
   stressRunning.value = true
   stressResult.value = null
   try {
@@ -528,7 +589,13 @@ async function runLocalStress() {
       rounds: stressRounds.value,
       timeLimitMs: stressTimeLimit.value,
     })
+    if (disposed || revision !== stressRevision || owner !== traceScope.value) return
     stressResult.value = res
+    if (owner && res.ok && (res.stage === 'hacked' || res.stage === 'done')) {
+      const changes = detectEdits(lastSolution, tested, lang)
+      lastSolution = tested
+      reportSignal(owner, pairSignal(res, changes))
+    }
     if (res.ok && res.allPassed) {
       emit('celebrate', res.message)
     } else if (res.ok && res.hackCase) {
@@ -546,6 +613,7 @@ function sendHackToSampleRunner() {
   if (!hack) return
   language.value = stressLang.value
   code.value = solutionCode.value
+  lastSample = code.value
   problemTitle.value = `Hack 反例 · 第 ${hack.round} 组 (${hack.verdict})`
   problemUrl.value = ''
   tests.value = [{ input: hack.input, expected: hack.expected }]
@@ -557,11 +625,12 @@ function sendHackToSampleRunner() {
 async function pickAndWatchFile() {
   if (!window.xunlianDesktop?.pickCodeFile) return
   const picked = await window.xunlianDesktop.pickCodeFile()
-  if (!picked) return
+  if (!picked || disposed) return
   linkedFilePath.value = picked.path
   linkedFileName.value = picked.name
   language.value = picked.language
   code.value = picked.content
+  lastSample = picked.content
   const watchRes = await window.xunlianDesktop.watchCodeFile?.(picked.path)
   watching.value = !!watchRes?.watching
   emit('notify', `已绑定本地文件 ${picked.name}，在 IDE 保存即可自动同步`)
@@ -599,7 +668,13 @@ onMounted(async () => {
     unsubFile = window.xunlianDesktop.onWatchedFileChanged((payload) => {
       if (payload.path === linkedFilePath.value) {
         code.value = payload.content
-        if (autoRunOnSave.value && mode.value === 'sample') void runLocalTests()
+        if (autoRunOnSave.value && mode.value === 'sample') {
+          if (running.value) pendingSave = true
+          else void runLocalTests()
+        } else if (traceScope.value && code.value.trim()) {
+          reportSignal(traceScope.value, editSignal(detectEdits(lastSample, code.value, language.value)))
+          lastSample = code.value
+        }
       }
     })
   }
@@ -613,6 +688,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  disposed = true
+  detachPractice()
   unsubFile?.()
   unsubCompanion?.()
 })
@@ -663,9 +740,12 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <DiagnosisCard v-if="traceScope" v-bind="traceScope" compact :ai-configured="aiConfigured"
+      @changed="emit('diagnosed')" />
     <!-- Toolchain & Companion Status Banner -->
     <section class="runner-status-card">
       <div class="runner-badges">
+        <span v-if="traceScope" class="tc-badge ok">{{ activeProblem?.code }} · 已关联陪练</span>
         <span class="tc-badge mono" :class="{ ok: toolchains?.cpp.available }">
           <Terminal :size="13" />
           {{ toolchains?.cpp.available ? toolchains.cpp.version : desktopMode ? '未检测到 g++' : '需桌面客户端' }}

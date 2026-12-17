@@ -121,7 +121,10 @@ public class MemoryStore {
         o.weight = o.problemCount;
         if (!"error_pattern".equals(o.kind)) return;
         o.validations = checked.size();
-        o.reminder = checkFor(o.topic, o.cause, o.detail);
+        String action = "\n下次检查 · ";
+        o.reminder = o.sourceId != null && o.sourceId.startsWith("diag-") && o.detail != null && o.detail.contains(action)
+                ? o.detail.substring(o.detail.lastIndexOf(action) + action.length())
+                : checkFor(o.topic, o.cause, o.detail);
         if (o.validations >= 2) { o.status = "stable"; return; }
         o.dueOn = next.toString();
         o.due = o.active && !next.isAfter(today);

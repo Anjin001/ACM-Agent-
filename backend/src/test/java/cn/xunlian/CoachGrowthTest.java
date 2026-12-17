@@ -169,6 +169,213 @@ class CoachGrowthTest {
     }
 
 
+    private String diagnosticPractice(Student u) throws Exception {
+        return request(u.session,post("/api/practice/revisit"),Map.of("problemId","CF-706-B"),200)
+                .at("/practice/taskId").asText();
+    }
+
+    private static PracticeSignals.Event change(String kind) {
+        return new PracticeSignals.Event(UUID.randomUUID().toString(),"editor","edit",
+                List.of(new PracticeSignals.Patch(kind,6,7)),0,0,"","");
+    }
+
+    @Test
+    void automaticProposalRequiresExactConfirmationAndUndoOnlyDetachesItsEvidence() throws Exception {
+        Student u=student();
+        settings(u,1900,120,"");
+        String task=diagnosticPractice(u);
+        String root="/api/diagnosis/CF-706-B", suffix="?task="+task;
+        var snapshot=store.snapshot(u.id);
+        var before=request(u.session,get(root+suffix),null,200);
+        assertThat(before.path("status").asText()).isEqualTo("insufficient");
+        var patch=change("BOUND_UP");
+        for (int i=0;i<2;i++) request(u.session,post(root+"/events"+suffix),patch,200);
+        var card=request(u.session,get(root+suffix),null,200);
+        assertThat(card.path("records").asInt()).isEqualTo(1);
+        assertThat(card.at("/proposal/rule").asText()).isEqualTo("BOUND_UP");
+        String token=card.path("token").asText();
+        var yes=Map.of("action","confirm","token",token);
+        var no=Map.of("action","dismiss","token",token);
+        var dismissed=request(u.session,post(root+"/decision"+suffix),no,200);
+        assertThat(dismissed.path("status").asText()).isEqualTo("dismissed");
+        assertThat(dismissed.path("proposal").isNull()).isTrue();
+        request(u.session,post(root+"/decision"+suffix),yes,409);
+        request(u.session,post(root+"/decision"+suffix),Map.of("action","restore","token",token),200);
+        assertThat(memories.list(u.id,false)).noneMatch(o -> "error_pattern".equals(o.kind));
+        var confirmed=request(u.session,post(root+"/decision"+suffix),yes,200);
+        assertThat(confirmed.path("status").asText()).isEqualTo("confirmed");
+        assertThat(request(u.session,post(root+"/decision"+suffix),yes,200)).isEqualTo(confirmed);
+        assertThat(request(u.session,get(root+suffix),null,200)).isEqualTo(confirmed);
+        var item=claim(u,"边界");
+        assertThat(item.reminder).contains("[2, 3, 3, 5]");
+        assertThat(item.sourceId).startsWith("diag-");
+        assertThat(item.evidence).hasSize(1);
+        assertThat(item.validations).isZero();
+        assertThat(store.snapshot(u.id).revision()).isEqualTo(snapshot.revision());
+        assertThat(store.snapshot(u.id).workspace().feedback).isEmpty();
+        var chat=request(u.session,post("/api/code/workspace/chat"),Map.of("question","帮我复盘 706B。"),200);
+        assertThat(chat.at("/messages/1/text").asText()).contains("lower_bound","下次检查");
+        request(u.session,patch("/api/memory/"+item.id),Map.of("active",false),200);
+        assertThat(request(u.session,get(root+suffix),null,200).toString()).doesNotContain("lower_bound").contains("muted");
+        request(u.session,patch("/api/memory/"+item.id),Map.of("active",true),200);
+        note(u,"CF-706-B","二分边界有问题，漏了相等","二分",200);
+        assertThat(claim(u,"边界").evidence).hasSize(2);
+        request(u.session,post(root+"/decision"+suffix),Map.of("action","undo","token",token),200);
+        assertThat(claim(u,"边界").evidence).hasSize(1).allMatch(e -> !e.feedbackId().startsWith("diag-"));
+        assertThat(store.snapshot(u.id).workspace().problemNotes.get("CF-706-B").text()).contains("漏了相等");
+        assertThat(request(u.session,get(root+suffix),null,200).path("status").asText()).isEqualTo("dismissed");
+    }
+
+    @Test
+    void changedEvidenceAndOtherAccountsCannotApproveAnOldDiagnosis() throws Exception {
+        Student u=student(), other=student();
+        String task=diagnosticPractice(u);
+        String root="/api/diagnosis/CF-706-B", suffix="?task="+task;
+        request(other.session,get(root+suffix),null,404);
+        request(u.session,get("/api/diagnosis/CF-1251-F"+suffix),null,404);
+        request(u.session,post(root+"/events"+suffix+"&owner="+other.name),change("BOUND_UP"),409);
+        request(u.session,post(root+"/events"+suffix),change("wrong-private-text"),400);
+        request(u.session,post(root+"/events"+suffix),change("BOUND_UP"),200);
+        var card=request(u.session,get(root+suffix),null,200);
+        request(u.session,post(root+"/events"+suffix),change("BOUND_DOWN"),200);
+        var yes=Map.of("action","confirm","token",card.path("token").asText());
+        request(u.session,post(root+"/decision"+suffix),yes,409);
+        request(other.session,post(root+"/decision"+suffix),yes,404);
+        var data=db.queryForObject("SELECT payload FROM practice_signals WHERE user_id=? AND scope_key=?",String.class,u.id,task);
+        assertThat(data).doesNotContain("wrong-private-text");
+        assertThat(memories.list(u.id,true)).noneMatch(o -> "error_pattern".equals(o.kind));
+        for (int i=0;i<21;i++) request(u.session,post(root+"/events"+suffix),change("WIDEN"),200);
+        var latest=request(u.session,get(root+suffix),null,200);
+        assertThat(latest.path("records").asInt()).isEqualTo(PracticeSignals.LIMIT);
+        assertThat(latest.toString()).doesNotContain("lower_bound");
+    }
+
+    @Test
+    void cfAloneGivesHistoryNotAGuessAndOnlyTheLinkedHandleCanSupplyEvidence() throws Exception {
+        Student u=student();
+        settings(u,1900,120,"FixtureCoach");
+        store.saveSync(u.id,"FixtureCoach",List.of(new Submission(30,"CF-706-B","OK",300),
+                new Submission(20,"CF-706-B","WRONG_ANSWER",200),new Submission(35,"CF-706-B","RUNTIME_ERROR",350)),synced());
+        String root="/api/diagnosis/CF-706-B";
+        var before=request(u.session,get(root),null,200);
+        assertThat(before.path("status").asText()).isEqualTo("insufficient");
+        assertThat(before.path("evidence").toString()).contains("WA → AC").doesNotContain("RE");
+        request(u.session,post(root+"/events"),change("BOUND_UP"),200);
+        var proposed=request(u.session,get(root),null,200);
+        assertThat(proposed.path("status").asText()).isEqualTo("pending");
+        assertThat(proposed.path("evidence").toString()).contains("WA → AC","lower_bound");
+        settings(u,1900,120,"AnotherCoach");
+        request(u.session,get(root),null,404);
+    }
+
+    @Test
+    void retestDoesNotRevealNewAdviceBeforeCompletionOrAllowOldClicks() throws Exception {
+        Student u=student();
+        settings(u,1200,300,"");
+        evidence(u,"CF-706-B",4,"stuck","二分边界",null);
+        var original=claim(u,"边界");
+        update(u,"memory/"+original.id+"/retest",Map.of(),200);
+        var task=store.snapshot(u.id).workspace().plan.tasks.get(0);
+        String path="/api/diagnosis/"+task.problemId, key="?task="+task.id;
+        String ide=path+"/ide-target"+key;
+        assertThat(request(u.session,get(ide),null,200).path("taskId").asText()).isEmpty();
+        request(u.session,post(path+"/events"),change("BOUND_UP"),200);
+        assertThat(request(u.session,get(path),null,200).path("status").asText()).isEqualTo("locked");
+        request(u.session,post("/api/practice"),Map.of("taskId",task.id),200);
+        assertThat(request(u.session,get(ide),null,200).path("taskId").asText()).isEqualTo(task.id);
+        request(u.session,post(path+"/events"+key),change("WIDEN"),200);
+        var locked=request(u.session,get(path+key),null,200);
+        assertThat(locked.path("status").asText()).isEqualTo("locked");
+        assertThat(locked.toString()).doesNotContain("WIDEN","整数","lower_bound");
+        var body=Map.of("token",locked.path("token").asText(),"action","confirm");
+        request(u.session,post(path+"/decision"+key),body,409);
+        request(u.session,post(path+"/consult"+key),body,409);
+        var notices=request(u.session,get("/api/diagnosis/inbox"),null,200);
+        assertThat(notices.toString()).doesNotContain("\"pending\":true");
+        request(u.session,post("/api/practice/"+task.id+"/finish"),
+                Map.of("result","not_passed","externalHelp","none","minutes",22),200);
+        request(u.session,get(ide),null,404);
+        assertThat(request(u.session,get(path+key),null,200).path("status").asText()).isEqualTo("pending");
+        assertThat(claim(u,"边界").validations).isZero();
+    }
+
+    @Test
+    void diagnosisInboxSeparatesSuccessivePracticesAndHonorsDismissal() throws Exception {
+        Student u=student();
+        String first=diagnosticPractice(u);
+        String root="/api/diagnosis/CF-706-B", one="?task="+first;
+        request(u.session,post(root+"/events"+one),change("WIDEN"),200);
+        var pending=request(u.session,get(root+one),null,200);
+        request(u.session,post("/api/practice/"+first+"/finish"),
+                Map.of("result","not_passed","externalHelp","none","minutes",23),200);
+        String second=diagnosticPractice(u);
+        assertThat(second).isNotEqualTo(first);
+        String two="?task="+second;
+        assertThat(request(u.session,get(root+two),null,200).path("status").asText()).isEqualTo("insufficient");
+        request(u.session,post(root+"/events"+two),change("BOUND_UP"),200);
+        request(u.session,post(root+"/decision"+two),Map.of("action","confirm","token",pending.get("token").asText()),409);
+        var inbox=request(u.session,get("/api/diagnosis/inbox"),null,200);
+        assertThat(inbox).hasSize(2);
+        assertThat(inbox.toString()).contains(first,second).doesNotContain("lower_bound","WIDEN","suite");
+        assertThat(request(student().session,get("/api/diagnosis/inbox"),null,200)).isEmpty();
+        request(u.session,post(root+"/decision"+one),Map.of("action","dismiss","token",pending.get("token").asText()),200);
+        var updated=request(u.session,get("/api/diagnosis/inbox"),null,200);
+        for (var entry:updated)
+            assertThat(entry.path("pending").asBoolean()).isEqualTo(second.equals(entry.path("taskId").asText()));
+    }
+
+    @Test
+    @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="XUNLIAN_TEST_DOCKER",matches="1")
+    void diagnosisSeesDockerResultAsSoonAsTheJobFinishesWithoutKeepingCode() throws Exception {
+        Student u=student();
+        settings(u,1900,120,"FixtureCoach");
+        String task=diagnosticPractice(u);
+        long now=Instant.now().getEpochSecond();
+        var snap=store.snapshot(u.id);
+        snap.workspace().practices.get(task).startedAt=(now-300)*1000;
+        store.save(u.id,snap.revision(),snap.workspace());
+        store.saveSync(u.id,"FixtureCoach",List.of(
+                new Submission(101,"CF-706-B","TIME_LIMIT_EXCEEDED",now-400),
+                new Submission(102,"CF-706-B","WRONG_ANSWER",now-120),
+                new Submission(103,"CF-706-B","OK",now-20)),synced());
+        String jobs="/api/practice/"+task+"/stress/jobs";
+        String gen="#include <iostream>\nint main(){std::cout << \"3\\n2 3 5\\n3\\n2\\n3\\n5\\n\";}";
+        String solution="#include <iostream>\n#include <algorithm>\nint main(){int a[3],n,q,x;std::cin>>n;"
+                +"for(int i=0;i<3;i++)std::cin>>a[i];std::cin>>q;while(q--&&std::cin>>x)"
+                +"std::cout<<std::upper_bound(a,a+3,x)-a<<'\\n';}";
+        var files=Map.of("generator",gen,"candidate",solution.replace("upper_bound","lower_bound"),"reference",solution);
+        var body=Map.of("mode","compare","rounds",1,"seed",3,"size",3,"files",files,"reviewed",true);
+        var job=request(u.session,post(jobs),body,200);
+        String id=job.path("id").asText();
+        for (int i=0;i<300 && Set.of("running","queued").contains(job.path("status").asText());i++) {
+            Thread.sleep(400);
+            job=request(u.session,get(jobs+"/"+id),null,200);
+        }
+        assertThat(job.path("status").asText()).as(job.path("message").asText()).isEqualTo("found");
+        var card=request(u.session,get("/api/diagnosis/CF-706-B?task="+task),null,200);
+        assertThat(card.path("status").asText()).isEqualTo("pending");
+        assertThat(card.at("/proposal/rule").asText()).isEqualTo("OFFSET");
+        assertThat(card.path("evidence").toString()).contains("隔离对拍","WA → AC").doesNotContain("TLE");
+        assertThat(memories.list(u.id,true)).noneMatch(o -> "error_pattern".equals(o.kind));
+        var payload=db.queryForObject("SELECT payload FROM practice_signals WHERE user_id=? AND scope_key=?",String.class,u.id,task);
+        assertThat(payload).contains("oneLess").doesNotContain("std::","2 3 5","include");
+    }
+
+    @Test
+    void diagnosisDismissalSurvivesRepeatedEquivalentEventsButNotNewEvidence() throws Exception {
+        Student u=student();
+        String root="/api/diagnosis/CF-706-B", suffix="?task="+diagnosticPractice(u);
+        request(u.session,post(root+"/events"+suffix),change("BOUND_UP"),200);
+        var before=request(u.session,get(root+suffix),null,200);
+        request(u.session,post(root+"/decision"+suffix),
+                Map.of("token",before.get("token").asText(),"action","dismiss"),200);
+        request(u.session,post(root+"/events"+suffix),change("BOUND_UP"),200);
+        assertThat(request(u.session,get(root+suffix),null,200).path("status").asText()).isEqualTo("dismissed");
+        request(u.session,post(root+"/events"+suffix),change("WIDEN"),200);
+        assertThat(request(u.session,get(root+suffix),null,200).path("status").asText()).isEqualTo("pending");
+        assertThat(memories.list(u.id,true)).noneMatch(o -> "error_pattern".equals(o.kind));
+    }
+
     @Test
     void practicalProfileSeparatesJudgmentsFromDiagnosisAndIsolatesHandles() throws Exception {
         Student u = student(), other = student();

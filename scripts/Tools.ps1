@@ -155,7 +155,8 @@ function Test-CoachBuildNeeded {
     $built = (Get-Item -LiteralPath $Jar).LastWriteTimeUtc
     foreach ($relative in @('backend/pom.xml', 'backend/src/main/java', 'backend/src/main/resources',
                              'frontend/index.html', 'frontend/package.json', 'frontend/package-lock.json',
-                             'frontend/src', 'frontend/public', 'frontend/vite.config.ts')) {
+                             'frontend/src', 'frontend/public', 'frontend/vite.config.ts',
+                             'desktop/debug-trace.mjs', 'desktop/debug-trace.d.mts', 'desktop/runner-limits.json')) {
         $source = Join-Path $ProjectRoot $relative
         if (-not (Test-Path -LiteralPath $source)) { continue }
         $newer = Get-ChildItem -LiteralPath $source -Recurse -File |

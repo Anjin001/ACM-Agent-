@@ -60,6 +60,7 @@ test('单题陪练从页面按钮到后端的请求与结果', async (t) => {
     return response.json()
   }
 
+  await page.getByText('补充求助信息（选填）').click()
   await button('答案错误 (WA)').click()
   for (let shown = 0; shown < 3; shown++) {
     await action(shown ? '下一条提示' : '要一条提示', 'hints', { kind: 'WA', shown })
@@ -115,10 +116,12 @@ test('单题陪练从页面按钮到后端的请求与结果', async (t) => {
   await page.getByText('枚举小规模输入').waitFor()
 
   await page.getByRole('tab', { name: /复盘结束/ }).click()
+  await page.getByText('补充复盘（选填）').click()
   const review = await action('AI 生成复盘草稿', 'review-draft', { useModel: true })
   assert.equal(review.engine, 'model')
   await page.getByText(/核对单元素样例/).waitFor()
   await button('填入下方空白项').click()
+  await page.getByRole('button', { name:'核对归档信息' }).click()
   await page.getByLabel('做题结果（自报）').selectOption('not_passed')
   await page.getByLabel('外部帮助情况').selectOption('used')
   await button('保存复盘并结束本次陪练').click()
@@ -149,9 +152,11 @@ test('1251F 复盘选定专题，刷新后保留首答与独立复测的区别',
   await api('/practice', { taskId })
   await page.goto('/#practice/' + taskId)
   await page.getByRole('tab', { name: /复盘结束/ }).click()
+  await page.getByRole('button', { name:'核对归档信息' }).click()
   await page.getByLabel('做题结果（自报）').selectOption('not_passed')
   await page.getByLabel('外部帮助情况').selectOption('none')
   await page.getByLabel('实际练习用时（分钟）').fill('27')
+  await page.getByText('补充复盘（选填）').click()
   await page.getByLabel('已确认错因（选填）').fill('边界条件 / 特判遗漏')
   const topic = page.getByLabel('这次错因属于哪个专题')
   await topic.selectOption('多项式与FFT')
@@ -274,11 +279,13 @@ test('实战画像能从空账号直接练习、归档原话、订正卡点并�
   assert.equal((await api('/state')).workspace.plan, null)
   await page.getByRole('tab', { name: /复盘结束/ }).click()
   assert.equal(await button('边界条件 / 特判遗漏').isVisible(), false)
+  await page.getByRole('button', { name:'核对归档信息' }).click()
   await page.getByLabel('做题结果（自报）').selectOption('not_passed')
   await page.getByLabel('外部帮助情况').selectOption('none')
   await page.getByLabel('实际练习用时（分钟）').fill('26')
   const original = '等于预算的那一件没算进去'
   const check = '价格 [2,3,3,5]，预算 3，应该能买 3 家。'
+  await page.getByText('补充复盘（选填）').click()
   await page.getByLabel('已确认错因（选填）').fill(original)
   await page.getByLabel('下次检查清单（选填）').fill(check)
   await button('保存复盘并结束本次陪练').click()
@@ -501,4 +508,174 @@ test('实战画像断开判题接口仍保留复盘，恢复后可翻页并检�
   await button('查看报告').click()
   await page.getByText('demo-solutions · 分析报告', { exact: true }).waitFor()
   assert.equal(await page.getByText('登录个人训练空间').count(), 0)
+})
+
+
+test('自动错因 · 只改代码即可确认，忽略、刷新、撤销均不影响成绩', async (t) => {
+  const { page, api, button, selected } = await profileFixture(t)
+  const { practice } = await api('/practice/revisit', {problemId:'CF-706-B'})
+  const path = '/diagnosis/CF-706-B?task=' + practice.taskId
+  const changes = []
+  page.on('request', request => {
+    if (request.url().includes('/events?task=')) changes.push(request.postDataJSON())
+  })
+  await page.goto('/#practice/' + practice.taskId)
+  const box = page.locator('.code-textarea')
+  await box.fill('int x = 0; // secret-123\nint n = lower_bound(a, a+k, x) - a;')
+  await box.fill('int x = 0; // secret-123\nint n = upper_bound(a, a+k, x) - a;')
+  await page.getByRole('tab',{name:/复盘结束/}).click()
+  const card = page.getByRole('region',{name:'教练自动分析'})
+  await card.getByText('教练推测 · 待确认').waitFor()
+  assert.equal(await page.getByLabel('已确认错因（选填）').isVisible(), false)
+  assert.equal(await page.getByRole('combobox').count(),0)
+  assert.equal(await page.getByRole('radio').count(), 0)
+  assert.match(await card.innerText(), /第 2 行/)
+  assert.equal(changes.length,1)
+  assert.doesNotMatch(JSON.stringify(changes), /secret-123|lower_bound|upper_bound|a\+k/)
+  assert.equal((await api(path)).status,'pending')
+  const active = async () => (await api('/memory')).observations.filter(o => o.kind === 'error_pattern')
+  assert.equal((await active()).length, 0)
+  await button('忽略').click()
+  await button('重新查看').waitFor()
+  await page.reload()
+  await button('重新查看').click()
+  await button('确认并记住').click()
+  await card.getByText('已加入长期记忆').waitFor()
+  assert.equal((await active()).length,1)
+  assert.equal((await api('/profile/model')).samples,0)
+  assert.equal((await api('/state')).workspace.feedback.length,0)
+  await page.goto('/?from=diagnosis#ability')
+  await selected.getByText('已加入长期记忆').waitFor()
+  await page.setViewportSize({ width: 360, height: 810 })
+  assert.ok(await selected.evaluate(el => el.scrollWidth <= el.clientWidth+1))
+  await selected.getByRole('button', {name:'撤销本次记忆'}).click()
+  await selected.getByRole('button', {name:'重新查看'}).waitFor()
+  assert.equal((await active()).length,0)
+  assert.equal((await api(path)).status,'dismissed')
+  assert.equal((await api('/profile/model')).samples,0)
+})
+
+test('自动错因 · 桌面样例 WA 后修改同一行并重跑，证据从对拍台同步到画像', async (t) => {
+  const {page, api, selected} = await profileFixture(t)
+  const {practice} = await api('/practice/revisit', {problemId:'CF-706-B'})
+  const source = [
+    '#include <iostream>', '#include <algorithm>', 'using namespace std;', 'int main(){',
+    '  int n, q, x, a[100]; cin >> n;',
+    '  for(int i=0;i<n;i++) cin >> a[i];',
+    '  sort(a, a+n); cin >> q;',
+    '  while(q--){ cin >> x;',
+    '    cout << lower_bound(a,a+n,x)-a << endl;',
+    '  }', '}',
+  ].join('\n')
+  const fixed = source.replace('lower_bound','upper_bound')
+  const input = '4\n2 3 3 5\n1\n3\n'
+  const suite = [{ input, expected:'3' }]
+  const results = []
+  // Only fixed fixtures from this file are executable. The browser gets static replies via a
+  // simulated IPC bridge and can never specify code for a command running on the host.
+  if (process.env.XUNLIAN_TEST_LOCAL_CPP === '1') {
+    const { runSamples } = await import('../../desktop/local-runner.js')
+    for (const code of [source,fixed]) results.push(await runSamples({ language:'cpp', code, tests:suite }))
+    assert.deepEqual(results.map(r => r.results[0]?.verdict), ['WA','AC'])
+  } else for (const pass of [false,true]) {
+    results.push({ok:true,stage:'done',totalCount:1,passedCount:Number(pass),allPassed:pass,
+      results:[{index:1,verdict:pass?'AC':'WA',actual:pass?'3':'1',expected:'3',stderr:'',elapsedMs:1}]})
+  }
+  await page.addInitScript(({source,fixed,results,input}) => {
+    window.xunlianDesktop = {
+      isDesktop:true,
+      runSamples: async ({ code, tests }) => {
+        if (tests[0].input !== input || tests[0].expected !== '3' || ![source,fixed].includes(code)) throw Error('unexpected fixture')
+        return results[code === fixed ? 1 : 0]
+      },
+    }
+  }, {source,fixed,results,input})
+  await page.goto('/#practice/' + practice.taskId)
+  await page.locator('.code-textarea').fill(source)
+  await page.getByRole('button',{name:/带这段代码去本地对拍/}).click()
+  const runner = page.locator('.runner-root')
+  await runner.getByText(/706B · 已关联陪练/).waitFor()
+  await runner.getByLabel('输入 (stdin)').first().fill(input)
+  await runner.getByLabel('预期输出 (expected)').first().fill('3')
+  const run = async () => {
+    const received = page.waitForResponse(r => r.url().includes('/events?task=') && r.request().method() === 'POST')
+    await runner.getByRole('button',{name:'本地编译并跑样例'}).click()
+    const response = await received
+    assert.equal(response.status(),200)
+    const payload = response.request().postDataJSON()
+    assert.doesNotMatch(JSON.stringify(payload), /include|lower_bound|upper_bound|2 3 3 5/)
+    return payload
+  }
+  const fail = await run()
+  assert.equal(fail.result,'wa')
+  assert.equal(fail.difference,'less')
+  await runner.locator('textarea.code-area').fill(fixed)
+  const pass = await run()
+  assert.equal(pass.result,'pass')
+  assert.equal(pass.suite, fail.suite)
+  assert.equal(pass.patches[0].kind, 'BOUND_UP')
+  await runner.getByText('同组重跑',{exact:true}).waitFor()
+  await page.goto('/?from=desktop#ability')
+  await selected.getByText('同组重跑',{exact:true}).waitFor()
+  assert.match(await selected.innerText(),/第 9 行/)
+  assert.match(await selected.innerText(),/小于预期/)
+  await selected.getByRole('button',{name:'确认并记住'}).click()
+  await selected.getByText('已加入长期记忆').waitFor()
+  await page.reload()
+  await selected.getByText('已加入长期记忆').waitFor()
+  assert.equal((await api('/profile/model')).samples,0)
+  await selected.getByRole('button',{name:'问教练',exact:true}).click()
+  const question = await page.getByRole('textbox',{name:'回复教练'}).inputValue()
+  assert.match(question,/lower_bound/)
+  assert.doesNotMatch(question,/2 3 3 5|a\+n/)
+})
+
+test('自动错因 · AI 只复核摘要，拒绝伪造原因，只有用户可以写入长期记忆', async (t) => {
+  const contexts=[]
+  const provider=createServer(async (req,res) => {
+    req.setEncoding('utf8')
+    let body=''
+    for await (const chunk of req) body+=chunk
+    const context=JSON.parse(JSON.parse(body).messages.at(-1).content)
+    contexts.push(context)
+    const answer=contexts.length===1 ? { rule:'FAKE',reason:'模型编造的事实' }
+      : {rule:'BOUND_UP',reason:'相等一侧的改动是线索，仍需用重复值验证。'}
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(answer)}}]}))
+  }).listen(0,'127.0.0.1')
+  t.after(() => provider.close())
+  await once(provider,'listening')
+  const {page,api,button} = await profileFixture(t)
+  await api('/settings/ai', {
+    baseUrl:'http://127.0.0.1:'+provider.address().port+'/v1', model:'test-model',apiKey:'local-test-only',
+  },'PUT')
+  const {practice}=await api('/practice/revisit',{problemId:'CF-706-B'})
+  await page.goto('/#practice/'+practice.taskId)
+  const box=page.locator('.code-textarea')
+  await box.fill('return lower_bound(secret_table, secret_table + n, x);')
+  await box.fill('return upper_bound(secret_table, secret_table + n, x);')
+  await page.getByRole('tab',{name:/复盘结束/}).click()
+  const card=page.getByRole('region',{name:'教练自动分析'})
+  await button('AI 复核').waitFor()
+  assert.equal(contexts.length,0)
+  await button('AI 复核').click()
+  await card.getByText(/仍显示本机分析/).waitFor()
+  assert.doesNotMatch(await card.innerText(), /模型编造/)
+  await button('AI 复核').click()
+  await card.getByText('AI 已复核').waitFor()
+  assert.equal(contexts.length,2)
+  assert.match(JSON.stringify(contexts),/BOUND_UP/)
+  assert.doesNotMatch(JSON.stringify(contexts),/secret_table|local-test-only|username|suite|path|profile_/)
+  assert.ok(!(await api('/memory')).observations.some(o => o.kind==='error_pattern'))
+  await button('确认并记住').click()
+  await card.getByText('已加入长期记忆').waitFor()
+  const item=(await api('/memory')).observations.find(o => o.kind==='error_pattern')
+  assert.match(item.detail,/lower_bound/)
+  assert.doesNotMatch(JSON.stringify(item),/相等一侧|secret_table|模型编造/)
+  await page.getByRole('button',{name:'核对归档信息'}).click()
+  await page.getByLabel('做题结果（自报）').selectOption('accepted')
+  await page.getByLabel('外部帮助情况').selectOption('none')
+  await button('保存复盘并结束本次陪练').click()
+  await page.getByText('复盘已归档',{exact:true}).waitFor()
+  const state=await api('/state')
+  assert.equal(state.workspace.feedback[0].outcome,'assisted')
 })

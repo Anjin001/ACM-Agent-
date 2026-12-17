@@ -486,8 +486,19 @@ public class CodeWorkspaceService {
                     + "若输出仍有差异，先缩短输入，每次只删一个元素并保持输入合法，直到找到能复现问题的最小规模。"
                     + "如果已经一致，再把关键条件改到临界值两侧各试一次。";
         }
+        var patterns = memory.list(user, true);
+        if (note == null && (review == null || review.confirmedCause == null || review.confirmedCause.isBlank())) {
+            var diagnosis = patterns.stream().filter(o -> "error_pattern".equals(o.kind))
+                    .flatMap(o -> o.evidence.stream()).filter(e -> p.id.equals(e.problemId())
+                            && "example".equals(e.role()) && e.feedbackId().startsWith("diag-"))
+                    .max(Comparator.comparing(MemoryEvidence::createdAt)).orElse(null);
+            if (diagnosis != null) {
+                trace.add("已核对这道题确认过的调试记录");
+                return start + diagnosis.detail() + " 先独立重跑一遍，看看同一个问题还会不会出现。";
+            }
+        }
         if (source != null) {
-            for (Observation o : memory.list(user, true)) {
+            for (Observation o : patterns) {
                 if (!"error_pattern".equals(o.kind) || o.cause.isBlank()) continue;
                 for (MemoryEvidence e : o.evidence) {
                     if (!"example".equals(e.role()) || !p.id.equals(e.problemId()) || !source.equals(e.feedbackId())) continue;

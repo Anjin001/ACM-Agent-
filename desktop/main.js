@@ -68,6 +68,12 @@ let ideWorkspaceDebounce = null
 let ideWorkspaceRoot = process.env.XUNLIAN_IDE_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT
 let activeIdeContext = null
 let accountEpoch = 0
+// The same small recognizer serves the IDE, the editor and the local test drawer.
+const ideDiagnosis = import('./ide-diagnosis.mjs').then(({ createIdeDiagnosis }) =>
+  createIdeDiagnosis(backendApi, diagnosis => {
+    if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('desktop:navigate-action', { type: 'diagnosis', diagnosis })
+  }, () => accountEpoch)
+).catch(() => null)
 let lastSubmitOutcome = null
 const pendingSaveResolvers = new Map()
 
@@ -125,9 +131,14 @@ async function hydrateIdeContext(incoming) {
   if (!incoming) return null
   const filePath = incoming.filePath || activeIdeContext?.filePath || ''
   const parsed = filePath ? parseMetaForFile(filePath, incoming.content || null) : null
+  const sameFile = filePath && filePath === activeIdeContext?.filePath
+  const boundTask = incoming.taskId || parsed?.taskId || ''
+  const declared = !!(boundTask || (incoming.content && /@xunlian\s+problemId:/.test(incoming.content.slice(0,500))))
   const merged = {
     problemId: incoming.problemId || parsed?.problemId || activeIdeContext?.problemId || '',
-    taskId: incoming.taskId || parsed?.taskId || activeIdeContext?.taskId || '',
+    taskId: boundTask || (sameFile ? activeIdeContext?.taskId : '') || '',
+    accountEpoch,
+    traceLinked: declared && !!(incoming.problemId || parsed?.problemId),
     platform: (incoming.platform || parsed?.platform || 'CF').toUpperCase(),
     code: (incoming.code || parsed?.code || '').toUpperCase(),
     title: incoming.title || parsed?.title || incoming.code || '',
@@ -177,7 +188,11 @@ async function hydrateIdeContext(incoming) {
     }
   }
 
+  if (merged.accountEpoch !== accountEpoch) return null
   activeIdeContext = merged
+  if (merged.traceLinked && !merged.dirty && merged.contentSnapshot) {
+    void ideDiagnosis.then(trace => trace?.saved(merged, merged.contentSnapshot))
+  }
   broadcastIdeContext()
   return activeIdeContext
 }
@@ -331,6 +346,8 @@ async function runPetSubmitCheck(options = {}) {
     })
   }
 
+  void ideDiagnosis.then(trace => trace?.checked(ctx, latestCode, sampleResult))
+
   // 2. Static/AI anti-penalty review via backend
   let reviewResult = null
   try {
@@ -441,6 +458,7 @@ async function launchOjSubmitFromPet({ silent = true } = {}) {
   return ojSubmitter.openSubmit({
     problem: {
       accountEpoch,
+      traceLinked: !!ctx.traceLinked,
       id: ctx.problemId,
       platform: ctx.platform,
       code: ctx.code,
@@ -533,6 +551,8 @@ const ojSubmitter = createOjSubmitter({
       problemId: submitted.id, taskId: verdict.taskId || '',
       lastCheck: activeIdeContext?.problemId === submitted.id ? activeIdeContext.lastCheck : null,
     }
+    void ideDiagnosis.then(trace => trace?.judged({ ...ctx, accountEpoch: submitted.accountEpoch,
+      traceLinked: !!submitted.traceLinked }, verdict.verdict))
     let receipt
     try {
       receipt = await recordSubmitToBackend({
@@ -1236,6 +1256,7 @@ ipcMain.handle('desktop:spotlight-shortcut', () => spotlightShortcut)
 ipcMain.on('desktop:notify-event', (_event, payload) => {
   if (payload?.type === 'account-changed') {
     accountEpoch++
+    void ideDiagnosis.then(trace => trace?.reset())
     activeIdeContext = null
     lastSubmitOutcome = null
     broadcastIdeContext()

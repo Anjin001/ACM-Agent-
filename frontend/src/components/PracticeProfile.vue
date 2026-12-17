@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowRight, ArrowUpRight, Check, ChevronRight, Code2, FileCode2,
   FolderOpen, HelpCircle, ListRestart, MessageCircle, PencilLine, RefreshCw, Search, Target, Terminal,
 } from 'lucide-vue-next'
+import { traceUpdate } from '../utils/diagnosis'
+import DiagnosisCard from './DiagnosisCard.vue'
 import { api, ApiError } from '../api'
 import type { CapturedProblem } from '../desktop'
 import type { AppState, DebugSample, MemoryPayload, Observation, PracticeEvidence, Problem, Task } from '../types'
-import { buildCases, causeText, practiceCheck, problemQuestion, verdicts } from '../utils/practiceProfile'
+import { buildCases, causeText, practiceCheck, problemQuestion, verdicts, type TraceNotice } from '../utils/practiceProfile'
 import { outcomeLabel } from '../utils/review'
 
 const props = defineProps<{
@@ -31,6 +33,7 @@ const emit = defineEmits<{
   memory: []
   update: [state: AppState]
   refresh: []
+  diagnosed: []
 }>()
 
 const selected = defineModel<string>('selection', { default: '' })
@@ -89,7 +92,33 @@ async function loadEarlier() {
     if (request === generation) loadingMore.value = false
   }
 }
-const rows = computed(() => buildCases(w.value, props.problems, evidence.value, props.memory.observations))
+const inbox = ref<TraceNotice[]>([])
+const pinned = ref<TraceNotice>()
+const showAllNotices = ref(false)
+let inboxRequest = 0
+let disposed = false
+async function refreshNotices() {
+  if (disposed || props.state.demo) return
+  const request = ++inboxRequest
+  try {
+    const data = await api<TraceNotice[]>('/diagnosis/inbox')
+    if (request === inboxRequest && Array.isArray(data)) inbox.value = data
+  } catch { /* single-problem cards and the existing profile still work independently */ }
+}
+onMounted(() => window.addEventListener(traceUpdate, refreshNotices))
+onUnmounted(() => {
+  disposed = true
+  inboxRequest++
+  window.removeEventListener(traceUpdate, refreshNotices)
+})
+watch(() => [props.refreshKey, w.value.profile.handle, w.value.sync.syncedAt, w.value.sync.submissionCount],
+  () => { pinned.value = undefined; void refreshNotices() }, { immediate: true })
+const rows = computed(() => buildCases(w.value, props.problems, evidence.value, props.memory.observations, inbox.value))
+const pending = computed(() => inbox.value.filter(n => n.pending && rows.value.some(c => c.id === n.problemId)))
+function openNotice(item: TraceNotice) {
+  select(item.problemId, true)
+  pinned.value = item
+}
 const focus = computed(() => rows.value.filter(c => c.relevant))
 const open = computed(() => rows.value.filter(c => !c.passed && c.relevant))
 const filter = ref<'focus' | 'open' | 'all'>('focus')
@@ -137,6 +166,10 @@ const choices = computed(() => {
     .join(' ').toLowerCase().includes(q))
 })
 const current = computed(() => choices.value.find(c => c.id === selected.value) || choices.value[0])
+const reviewTask = computed(() => pinned.value?.problemId === current.value?.id
+  ? pinned.value?.taskId : current.value?.sessions[0]?.key)
+const diagnosisState = ref('')
+const hasDiagnosis = computed(() => ['confirmed', 'pending'].includes(diagnosisState.value))
 const review = computed(() => current.value?.feedback[0])
 const signal = computed(() => current.value?.sessions[0]?.value.reports?.find(r => r.kind !== 'statement'))
 const pattern = computed(() => current.value?.patterns.find(o => o.status !== 'stable'))
@@ -191,6 +224,7 @@ function day(value: number | string) {
   })
 }
 function select(id: string, fromRelated = false) {
+  pinned.value = undefined
   if (fromRelated) { query.value = ''; filter.value = 'all' }
   selected.value = id
   mobileOpen.value = false
@@ -228,6 +262,8 @@ function replay() {
   if (!row || !sample) return
   selected.value = row.id
   emit('replay', {
+    practiceUsername: props.state.demo ? undefined : props.state.username,
+    practiceTaskId: reviewTask.value,
     id: row.id, source: 'practice-note', code: row.code, name: row.title, url: row.problem?.url,
     tests: [{ input: sample.input, expected: sample.expected }],
   })
@@ -280,6 +316,16 @@ async function saveNote(remove = false) {
 
 <template>
   <div class="practice-profile">
+    <section v-if="pending.length" class="pp-inbox" aria-label="待确认的错因">
+      <strong>待确认的错因 · {{ pending.length }}</strong>
+      <button v-for="item in pending.slice(0, showAllNotices ? pending.length : 5)" :key="item.problemId + ':' + item.taskId"
+        type="button" @click="openNotice(item)" :aria-pressed="current?.id === item.problemId && (reviewTask || '') === item.taskId">
+        {{ problems[item.problemId]?.code || item.problemId }}
+        <small v-if="pending.filter(n => n.problemId === item.problemId).length > 1">{{ day(item.updated) }}</small>
+        <ChevronRight :size="13" />
+      </button>
+      <button v-if="pending.length > 5" type="button" @click="showAllNotices = !showAllNotices">{{ showAllNotices ? '收起' : '查看全部' }}</button>
+    </section>
     <div v-if="fault" role="alert" class="notice error">
       {{ fault }} <button type="button" class="text-button" @click="emit('refresh')">重试</button>
     </div>
@@ -379,9 +425,17 @@ async function saveNote(remove = false) {
           </div>
         </div>
 
+        <div v-if="!draft && pinned && pinned.problemId === current.id && pinned.taskId !== (current.sessions[0]?.key || '')" class="flex-title">
+          <span>{{ day(pinned.updated) }} 的调试线索</span>
+          <button type="button" class="pp-link" @click="pinned = undefined">返回最近练习</button>
+        </div>
+        <DiagnosisCard v-if="!draft && !state.demo && current.problem" :key="current.id"
+          :problem-id="current.id" :task-id="reviewTask" :username="state.username"
+          :ai-configured="state.aiConfigured" :refresh-key="refreshKey"
+          @status="diagnosisState = $event" @changed="emit('diagnosed')" />
         <div v-if="!draft" class="experience">
           <div class="flex-title">
-            <h3><PencilLine :size="15" />{{ current.memo ? '我的卡点' : causeText(review) ? '复盘中的错因' : '练习记录' }}</h3>
+            <h3><PencilLine :size="15" />{{ current.memo ? '我的卡点' : causeText(review) ? '复盘中的错因' : '补充记录（选填）' }}</h3>
             <button v-if="current.problem" type="button" class="pp-link" @click="editNote">
               {{ current.memo ? '编辑卡点' : '记下卡点' }}
             </button>
@@ -391,10 +445,10 @@ async function saveNote(remove = false) {
           <p v-else-if="causeText(review)">{{ causeText(review) }}</p>
           <p v-else-if="review?.mistakeNote"><span class="pending">待核对</span>{{ review.mistakeNote }}</p>
           <p v-else-if="review?.note && review.confirmedCause == null">{{ review.note }}</p>
-          <p v-else-if="current.run?.errors && !review">CF 记录了 {{ current.run.errors }} 次未通过{{ current.run.accepted ? '，随后通过' : '' }}。具体原因还需要结合代码确认。</p>
-          <p v-else-if="current.inProgress">这道题还在练习中。回到陪练可以继续调试，保留原来的计时和记录。</p>
-          <p v-else-if="current.run?.accepted && !review">CF 已通过，是否借助过提示尚不清楚。</p>
-          <p v-else>还没记录具体原因。可以写下一组出错的输入，或实际改动的那行代码。</p>
+          <p v-else-if="!hasDiagnosis && current.run?.errors && !review">CF 记录了 {{ current.run.errors }} 次未通过{{ current.run.accepted ? '，随后通过' : '' }}。具体原因还需要结合代码确认。</p>
+          <p v-else-if="!hasDiagnosis && current.inProgress">这道题还在练习中。回到陪练可以继续调试，保留原来的计时和记录。</p>
+          <p v-else-if="!hasDiagnosis && current.run?.accepted && !review">CF 已通过，是否借助过提示尚不清楚。</p>
+
           <small v-if="saved === current.id" class="saved" role="status"><Check :size="13" />已保存到本题</small>
           <details v-if="current.memo && (causeText(review) || review?.mistakeNote || review?.note)">
             <summary>查看原复盘</summary><p>{{ causeText(review) || review?.mistakeNote || review?.note }}</p>
@@ -446,7 +500,7 @@ async function saveNote(remove = false) {
           <p v-if="draft.error" role="alert">{{ draft.error }}</p>
         </form>
 
-        <div v-if="!draft" class="next-action">
+        <div v-if="!draft && (!hasDiagnosis || current.memo?.sample || (review?.confirmedCause != null && review.note))" class="next-action">
           <div class="flex-title">
             <h3><Target :size="16" />{{ review?.confirmedCause != null && review.note ? '我写的下次检查' : '下一步怎么查' }}</h3>
             <span v-if="pattern && pattern.problemCount > 1">同类错因出现于 {{ pattern.problemCount }} 题</span>
@@ -552,7 +606,7 @@ async function saveNote(remove = false) {
     <details class="scope">
       <summary><HelpCircle :size="14" /> 这些记录怎么算？</summary>
       <p>本页按题号合并站内练习和复盘。CF 每次读取最近 30 道题，可加载更早的记录。输入完整 CF 题号（如 706B）可直接查找本机已同步的历史，其他关键词筛选已加载的记录。CF 按提交时间排到首次 AC，最多展示最后 12 个有效判定，待判与系统异常不计入。站内结果与 CF 判题分别保留。</p>
-      <p>「值得回看」包含练习中、曾有未通过提交、使用过帮助、待确认和写过卡点的题。「待解决」只保留还在练习或最近未见通过的题。一次 WA 无法判断具体错因，答对概念题不会提高实战等级。</p>
+      <p>「值得回看」包含练习中、曾有未通过提交、使用过帮助、待确认和写过卡点的题。「待解决」只保留还在练习或最近未见通过的题。系统会核对本题最近一次陪练的代码改动、测试摘要与判题结果。单凭 WA 无法定位错因，确认教练的推测只会更新记忆，不增加成绩。</p>
     </details>
   </div>
 </template>
@@ -573,6 +627,11 @@ async function saveNote(remove = false) {
   --pp-ink: #7ddaca; --pp-ok: #77dfbc; --pp-warn: #ffc488;
   --pp-fill: #153937; --pp-light: #112d31; --pp-amber: #412d23; --pp-edge: #285954;
 }
+.pp-inbox,.pp-inbox button { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.pp-inbox { padding: 12px 16px; color: var(--pp-ink); background: var(--pp-light); border: 1px solid var(--pp-edge); border-radius: 14px; }
+.pp-inbox strong { margin-right: 4px; font-size: 13px; }
+.pp-inbox button { border: 1px solid var(--pp-edge); border-radius: 8px; padding: 5px 10px; background: var(--surface); color: inherit; cursor: pointer; font-size: 13px; }
+.pp-inbox button[aria-pressed=true],.pp-inbox button:hover { background: var(--pp-fill); border-color: var(--pp-ink); }
 .practice-profile :where(h2,h3) { color: var(--ink); font-weight: 700; }
 .practice-profile h2 { font-size: 17px; line-height: 1.45; }
 .practice-profile h3 { font-size: 14px; line-height: 1.5; }

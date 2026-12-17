@@ -27,7 +27,9 @@ import CounterexampleLab from './CounterexampleLab.vue'
 import StressWorkbench from './StressWorkbench.vue'
 import RecallExampleForm from './RecallExampleForm.vue'
 import CodeEditor from './CodeEditor.vue'
-import { QUICK_MISTAKES } from '../utils/review'
+import DiagnosisCard from './DiagnosisCard.vue'
+import { detectEdits, editSignal } from '../../../desktop/debug-trace.mjs'
+import { reportSignal } from '../utils/diagnosis'
 import { cfRank } from '../utils/cf'
 import type { CapturedProblem } from '../desktop'
 import type { ExampleSeed, Problem, RecallDeck, RecallExample, SyncJob } from '../types'
@@ -168,9 +170,42 @@ const kinds: { key: ObstacleKind; label: string }[] = [
   { key: 'WA', label: '答案错误 (WA)' },
   { key: 'TLE', label: '运行超时 (TLE)' },
 ]
-const reviewOpen = ref(true)
+const reviewOpen = ref(false)
 const obstacle = ref('')
 const snippet = ref('')
+// Snapshots live only for the current editor instance. Never persist source when the
+// user has not opted in to local drafts. Ignore the initial paste and empty buffers.
+let baseline = ''
+let editTimer: ReturnType<typeof setTimeout> | undefined
+const diagnosisRevision = ref(0)
+const traceKey = computed(() => [diagnosisRevision.value, reports.value.length, detail.value?.practice.finishedAt,
+  ...(detail.value?.submissions.map(row => row.id + row.verdict) ?? [])].join('|'))
+function flushEdit() {
+  clearTimeout(editTimer)
+  const next = snippet.value
+  const view = detail.value
+  if (!view || props.demo || view.practice.finishedAt || !draftReady || !next.trim()) return
+  const edits = detectEdits(baseline, next)
+  baseline = next
+  reportSignal({ problemId: view.problem.id, taskId: props.taskId, username: props.username }, editSignal(edits))
+}
+watch(snippet, next => {
+  clearTimeout(editTimer)
+  if (!next.trim() || props.demo) return
+  if (!baseline || !draftReady) { baseline = next; return }
+  editTimer = setTimeout(flushEdit, 1000)
+}, { flush: 'sync' })
+watch(activeWorkspaceTab, () => {
+  flushEdit()
+  diagnosisRevision.value++
+})
+function sendLinked(payload: CapturedProblem) {
+  flushEdit()
+  if (!detail.value) return
+  emit('send-to-runner', props.demo || payload.source === 'demo' ? payload : {
+    ...payload, source: 'practice-linked', id: detail.value.problem.id, practiceUsername: props.username, practiceTaskId: props.taskId,
+  })
+}
 const highlightedLine = ref<number | null>(null)
 const snippetEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
 const useModel = ref(false)
@@ -193,8 +228,10 @@ const attachFollowCode = ref(false)
 watch([snippet, followParent], () => { attachFollowCode.value = false })
 const followBox = ref<HTMLTextAreaElement>()
 
-const result = ref('')
-const externalHelp = ref('')
+const result = ref('unknown')
+const externalHelp = ref('unknown')
+const archiveOpen = ref(false)
+const diagnosisStatus = ref('')
 // Keep the running suggestion out of the saved draft until the learner overrides it.
 const manualMinutes = ref<number | '' | null>(null)
 const minutes = computed<number | ''>({
@@ -373,7 +410,7 @@ const formattedTimer = computed(() => {
 })
 const summary = computed(() => practiceLabels(detail.value?.practice ?? {}))
 const journalReady = computed(
-  () => !!(accepted.value || result.value) && !!externalHelp.value && Number.isInteger(minutes.value) && +minutes.value >= 1 && +minutes.value <= 600,
+  () => (accepted.value || ['not_passed', 'accepted'].includes(result.value)) && !!externalHelp.value && Number.isInteger(minutes.value) && +minutes.value >= 1 && +minutes.value <= 600,
 )
 const ratingMeta = computed(() => cfRank(detail.value?.problem.rating ?? null))
 
@@ -386,21 +423,6 @@ const verdictLabel = (value: string) =>
     SUBMITTED: '已提交，待判',
     PENDING: '等待判题',
   })[value] || value
-
-function hasQuickChip(chip: string) {
-  return confirmedCause.value.includes(chip)
-}
-
-function toggleQuickChip(chip: string) {
-  const parts = confirmedCause.value
-    .split(/[；;]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const idx = parts.indexOf(chip)
-  if (idx >= 0) parts.splice(idx, 1)
-  else parts.push(chip)
-  confirmedCause.value = parts.join('；')
-}
 
 const errorNotice = ref<HTMLElement>()
 async function run(label: string, action: () => Promise<void>) {
@@ -484,6 +506,7 @@ async function refresh() {
       } else {
         loadDraft()
       }
+      reviewOpen.value = !!(confirmedCause.value || mistakeNote.value || note.value || reviewSuggestion.value)
       draftReady = true
     }
   })
@@ -533,7 +556,7 @@ function sendToRunner(customTests?: { input: string; expected: string }[]) {
       : statementData.value?.samples?.length
         ? statementData.value.samples
         : []
-  emit('send-to-runner', {
+  sendLinked({
     id: p.id,
     code: p.code,
     name: p.title,
@@ -619,6 +642,7 @@ function insertSuggestion() {
 }
 
 function finish() {
+  if (!journalReady.value) { archiveOpen.value = true; return }
   return run('保存复盘', async () => {
     const sentDraft = rawDraft()
     const sentOverride = manualMinutes.value
@@ -693,6 +717,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  flushEdit()
+  baseline = ''
   clearInterval(timer)
 })
 </script>
@@ -934,9 +960,14 @@ onUnmounted(() => {
               @click="activeWorkspaceTab = 'review'"
             >
               <MessageSquare :size="14" />03 · 复盘结束
-              <span v-if="accepted && !detail.practice.finishedAt" class="tab-ac-dot">AC</span>
+              <span v-if="diagnosisStatus === 'pending' && activeWorkspaceTab !== 'review'" class="tab-ac-dot">待确认</span>
+              <span v-else-if="accepted && !detail.practice.finishedAt" class="tab-ac-dot">AC</span>
             </button>
           </div>
+
+          <DiagnosisCard v-if="!demo && activeWorkspaceTab !== 'coach'" :problem-id="detail.problem.id" :task-id="taskId" :username="username"
+            :ai-configured="aiConfigured" :refresh-key="traceKey" :compact="activeWorkspaceTab !== 'review'"
+            @changed="emit('saved')" @status="diagnosisStatus = $event" />
 
           <!-- TAB 1: Coach & Obstacle Analysis -->
           <div v-if="activeWorkspaceTab === 'coach'" class="panel studio-card">
@@ -944,7 +975,7 @@ onUnmounted(() => {
               <div class="coach-intro-row">
                 <div>
                   <h2>读题与卡点求助</h2>
-                  <p class="muted small-text">粘贴相关代码片段即可按行号定位排查，支持阶梯提示与追问。</p>
+                  <p class="muted small-text">直接写代码或带到本地对拍。改动会在本机比对，无需先填写卡点。</p>
                 </div>
                 <div class="coach-quick-btns">
                   <button
@@ -968,32 +999,9 @@ onUnmounted(() => {
               </div>
 
               <form class="practice-form" @submit.prevent="analyze('obstacle')">
-                <div class="kind-pills" role="radiogroup" aria-label="卡点类型">
-                  <button
-                    v-for="item in kinds"
-                    :key="item.key"
-                    type="button"
-                    class="kind-pill"
-                    :class="{ chosen: kind === item.key }"
-                    @click="kind = item.key"
-                  >
-                    {{ item.label }}
-                  </button>
-                </div>
-
-                <label class="field-stack">
-                  <span>卡点描述</span>
-                  <textarea
-                    v-model="obstacle"
-                    maxlength="1000"
-                    rows="2"
-                    placeholder="例：只有最后一个元素符合条件时，我的二分却返回了 -1。"
-                  />
-                </label>
-
-                <div class="field-stack">
+                <div class="field-stack" @focusout="flushEdit">
                   <div class="code-field-head">
-                    <span>代码片段（可选 · 带行号定位）</span>
+                    <span>代码片段 · 自动比对改动</span>
                     <button
                       v-if="snippet.trim()"
                       type="button"
@@ -1010,10 +1018,36 @@ onUnmounted(() => {
                     :maxlength="4000"
                     :highlight-line="highlightedLine"
                     language="C++ / 片段"
-                    placeholder="// 只粘贴与你当前卡点相关的核心代码片段"
+                    placeholder="// 在这里修改你的代码，或直接去本地对拍。无需额外写错因。"
                   />
                 </div>
 
+                <details class="optional-causes" :open="!!obstacle || kind !== 'idea'">
+                  <summary>补充求助信息（选填）</summary>
+                  <div class="kind-pills" role="radiogroup" aria-label="卡点类型">
+                    <button
+                      v-for="item in kinds"
+                      :key="item.key"
+                      type="button"
+                      class="kind-pill"
+                      :class="{ chosen: kind === item.key }"
+                      @click="kind = item.key"
+                    >
+                      {{ item.label }}
+                    </button>
+                  </div>
+
+                  <label class="field-stack">
+                    <span>卡点描述</span>
+                    <textarea
+                      v-model="obstacle"
+                      maxlength="1000"
+                      rows="2"
+                      placeholder="例：只有最后一个元素符合条件时，我的二分却返回了 -1。"
+                    />
+                  </label>
+
+                </details>
                 <div class="form-toggles">
                   <label v-if="aiConfigured" class="check-inline">
                     <input type="checkbox" v-model="useModel" />
@@ -1037,6 +1071,10 @@ onUnmounted(() => {
                 </div>
               </form>
             </template>
+
+            <DiagnosisCard v-if="!demo" :problem-id="detail.problem.id" :task-id="taskId" :username="username"
+              :ai-configured="aiConfigured" :refresh-key="traceKey" compact
+              @changed="emit('saved')" @status="diagnosisStatus = $event" />
 
             <!-- Analysis Result Card -->
             <div v-if="analysis" class="analysis-card" aria-live="polite">
@@ -1215,7 +1253,7 @@ onUnmounted(() => {
               :task-id="taskId"
               :username="username"
               :lab="detail.practice.reason === '反例实验题，不改变你的周计划。'"
-              @practice="emit('practice', $event)"
+              @practice="emit('practice', $event)" @diagnosed="diagnosisRevision++"
             />
 
             <div class="panel studio-card">
@@ -1230,7 +1268,8 @@ onUnmounted(() => {
                 :initial-open="true"
                 :allow-recall="!demo && !detail.practice.finishedAt"
                 @keep-example="stageExample({ ...$event, source: '对拍反例' })"
-                @send-to-runner="emit('send-to-runner', $event)"
+                @send-to-runner="sendLinked"
+                :demo-user="demo" @diagnosed="diagnosisRevision++"
               />
             </div>
           </div>
@@ -1283,44 +1322,9 @@ onUnmounted(() => {
             <template v-else>
               <div class="coach-intro-row">
                 <div>
-                  <h2><BookOpen :size="16" />训练复盘与归档</h2>
-                  <p class="muted small-text">写下这次实际遇到的问题。确认的错因会出现在实战复盘里。</p>
+                  <h2><BookOpen :size="16" />练习归档</h2>
+                  <p class="muted small-text">{{ diagnosisStatus === 'confirmed' ? '教练已经记住这次错因。' : '记忆可以单独确认。' }}归档时会记录本次结果和用时。</p>
                 </div>
-                <button
-                  class="button outline compact-btn"
-                  type="button"
-                  :disabled="busy || syncStatus === 'running'"
-                  @click="draftReview(aiConfigured)"
-                >
-                  <Sparkles :size="13" />{{ suggesting ? '生成中…' : aiConfigured ? 'AI 生成复盘草稿' : '从记录生成草稿' }}
-                </button>
-              </div>
-
-              <div v-if="aiConfigured" class="review-source-row">
-                <span class="muted small-text">AI 草稿会发送本题的陪练结论和判题摘要。草稿只作参考，错因由你确认。</span>
-                <button type="button" class="text-button" :disabled="busy || syncStatus === 'running'" @click="draftReview(false)">仅用本地记录</button>
-              </div>
-              <div v-if="reviewSuggestion" class="analysis-card" aria-live="polite">
-                <p v-if="reviewSuggestion.engine === 'no_evidence'" class="muted small-text">
-                  目前还没有陪练分析或同步提交记录，先分析一次卡点或同步 CF 后再生成草稿。
-                </p>
-                <template v-else>
-                  <div class="analysis-meta">
-                    <span class="coach-source-pill">
-                      {{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : reviewSuggestion.engine === 'fallback' ? 'AI 暂不可用，已用本地规则生成' : '本地规则草稿' }}
-                    </span>
-                    <button
-                      class="button primary compact-btn"
-                      type="button"
-                      :disabled="!canInsertSuggestion || busy"
-                      @click="insertSuggestion"
-                    >
-                      填入下方空白项
-                    </button>
-                  </div>
-                  <p class="small-text"><strong>待核对问题：</strong>{{ reviewSuggestion.mistakeNote }}</p>
-                  <p class="small-text"><strong>下次检查：</strong>{{ reviewSuggestion.nextCheck }}</p>
-                </template>
               </div>
 
               <div v-if="pendingCase" ref="caseAnchor" class="notice">
@@ -1332,93 +1336,130 @@ onUnmounted(() => {
                   <input v-model="checkedTarget" type="checkbox" />
                   我已经核对上次的易错点，本题没有再犯。只有到期后独立通过并确认核对，才计入复测。
                 </label>
-                <div class="review-two-col">
-                  <div v-if="accepted" class="accepted-banner">
-                    <CheckCircle2 :size="15" />本次 CF 提交已确认 AC
+                <div class="archive-summary">
+                  <span>{{ accepted ? 'CF 已通过' : result === 'accepted' ? '自报通过' : result === 'not_passed' ? '尚未通过' : '结果待确认' }}</span>
+                  <span>{{ externalHelp === 'used' ? '借助外部帮助' : externalHelp === 'none' ? '无外部帮助' : '外部帮助待确认' }}</span>
+                  <span>{{ minutes }} 分钟</span>
+                  <button type="button" class="text-button" :aria-expanded="archiveOpen" @click="archiveOpen = !archiveOpen">
+                    {{ archiveOpen ? '收起归档信息' : '核对归档信息' }}
+                  </button>
+                </div>
+                <div v-if="archiveOpen" class="practice-form">
+                  <div class="review-two-col">
+                    <div v-if="accepted" class="accepted-banner">
+                      <CheckCircle2 :size="15" />本次 CF 提交已确认 AC
+                    </div>
+                    <label v-else class="field-stack">
+                      <span>做题结果（自报）</span>
+                      <select v-model="result" required>
+                        <option value="accepted">已通过 (AC)</option>
+                        <option value="not_passed">尚未通过</option>
+                        <option value="unknown">暂不确定</option>
+                      </select>
+                    </label>
+
+                    <label class="field-stack">
+                      <span>外部帮助情况</span>
+                      <select v-model="externalHelp" required>
+                        <option value="none">未使用题解或其他外部帮助</option>
+                        <option value="used">参考了题解或其他帮助</option>
+                        <option value="unknown">无法确认</option>
+                      </select>
+                    </label>
                   </div>
-                  <label v-else class="field-stack">
-                    <span>做题结果（自报）</span>
-                    <select v-model="result" required>
-                      <option disabled value="">请选择</option>
-                      <option value="accepted">已通过 (AC)</option>
-                      <option value="not_passed">尚未通过</option>
-                      <option value="unknown">暂不确定</option>
-                    </select>
-                  </label>
+
+                  <p v-if="detail.practice.analysisUsed || detail.practice.hints.length || detail.moment?.cue || detail.practice.reviewAdviceAt || (!accepted && reviewSuggestion?.nextCheck)" class="muted small-text">
+                    本页有站内求助记录。请按实际情况填写外部帮助，系统会合并判断。
+                  </p>
 
                   <label class="field-stack">
-                    <span>外部帮助情况</span>
-                    <select v-model="externalHelp" required>
-                      <option disabled value="">请选择</option>
-                      <option value="none">未使用题解或其他外部帮助</option>
-                      <option value="used">参考了题解或其他帮助</option>
-                      <option value="unknown">无法确认</option>
-                    </select>
+                    <span>实际练习用时（分钟）</span>
+                    <input v-model.number="minutes" type="number" min="1" max="600" step="1" required />
                   </label>
+                  <div class="review-source-row">
+                    <span class="muted small-text">{{ manualMinutes !== null ? '使用手动填写的用时。'
+                      : activeSeconds > 36000 ? '计时已超过 600 分钟，请核实实际用时。'
+                        : '用时随计时更新，不足一分钟按一分钟计。可以手动调整。' }}</span>
+                    <button v-if="manualMinutes !== null" type="button" class="text-button" :disabled="busy" @click="manualMinutes = null">恢复计时用时</button>
+                  </div>
+
                 </div>
-
-                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length || detail.moment?.cue || detail.practice.reviewAdviceAt || (!accepted && reviewSuggestion?.nextCheck)" class="muted small-text">
-                  本页有站内求助记录。请按实际情况填写外部帮助，系统会合并判断。
-                </p>
-
-                <label class="field-stack">
-                  <span>实际练习用时（分钟）</span>
-                  <input v-model.number="minutes" type="number" min="1" max="600" step="1" required />
-                </label>
-                <div class="review-source-row">
-                  <span class="muted small-text">{{ manualMinutes !== null ? '使用手动填写的用时。'
-                    : activeSeconds > 36000 ? '计时已超过 600 分钟，请核实实际用时。'
-                      : '用时随计时更新，不足一分钟按一分钟计。可以手动调整。' }}</span>
-                  <button v-if="manualMinutes !== null" type="button" class="text-button" :disabled="busy" @click="manualMinutes = null">恢复计时用时</button>
-                </div>
-
-                <label class="field-stack">
-                  <span>已确认错因（选填）</span>
-                  <textarea
-                    v-model="confirmedCause"
-                    maxlength="400"
-                    rows="2"
-                    placeholder="例如：第一次入堆就标记访问，错过了后来更短的路径"
-                  />
-                </label>
-
-                <details class="optional-causes">
-                  <summary>常用错因标签（可选）</summary>
-                  <div class="quick-mistake-chips">
+                <details class="optional-causes" :open="reviewOpen || !!pendingCase" @toggle="reviewOpen = ($event.target as HTMLDetailsElement).open">
+                  <summary>补充复盘（选填）</summary>
+                  <div class="practice-form">
                     <button
-                      v-for="chip in QUICK_MISTAKES"
-                      :key="chip"
+                      class="button outline compact-btn"
                       type="button"
-                      class="mistake-chip"
-                      :class="{ selected: hasQuickChip(chip) }"
-                      @click="toggleQuickChip(chip)"
+                      :disabled="busy || syncStatus === 'running'"
+                      @click="draftReview(aiConfigured)"
                     >
-                      <Check v-if="hasQuickChip(chip)" :size="12" />{{ chip }}
+                      <Sparkles :size="13" />{{ suggesting ? '生成中…' : aiConfigured ? 'AI 生成复盘草稿' : '从记录生成草稿' }}
                     </button>
+
+                    <div v-if="aiConfigured" class="review-source-row">
+                      <span class="muted small-text">AI 草稿会发送本题的陪练结论和判题摘要。草稿只作参考，错因由你确认。</span>
+                      <button type="button" class="text-button" :disabled="busy || syncStatus === 'running'" @click="draftReview(false)">仅用本地记录</button>
+                    </div>
+                    <div v-if="reviewSuggestion" class="analysis-card" aria-live="polite">
+                      <p v-if="reviewSuggestion.engine === 'no_evidence'" class="muted small-text">
+                        目前还没有陪练分析或同步提交记录，先分析一次卡点或同步 CF 后再生成草稿。
+                      </p>
+                      <template v-else>
+                        <div class="analysis-meta">
+                          <span class="coach-source-pill">
+                            {{ reviewSuggestion.engine === 'model' ? 'AI 草稿' : reviewSuggestion.engine === 'fallback' ? 'AI 暂不可用，已用本地规则生成' : '本地规则草稿' }}
+                          </span>
+                          <button
+                            class="button primary compact-btn"
+                            type="button"
+                            :disabled="!canInsertSuggestion || busy"
+                            @click="insertSuggestion"
+                          >
+                            填入下方空白项
+                          </button>
+                        </div>
+                        <p class="small-text"><strong>待核对问题：</strong>{{ reviewSuggestion.mistakeNote }}</p>
+                        <p class="small-text"><strong>下次检查：</strong>{{ reviewSuggestion.nextCheck }}</p>
+                      </template>
+                    </div>
+
+                    <label class="field-stack">
+                      <span>已确认错因（选填）</span>
+                      <textarea
+                        v-model="confirmedCause"
+                        maxlength="400"
+                        rows="2"
+                        placeholder="例如：第一次入堆就标记访问，错过了后来更短的路径"
+                      />
+                    </label>
+
+                    <label v-if="canChooseTopic" class="field-stack">
+                      <span>这次错因属于哪个专题（选填）</span>
+                      <select v-model="confirmedTopic">
+                        <option value="">根据错因和题目标签判断</option>
+                        <option v-for="tag in detail.problem.tags" :key="tag" :value="tag">{{ tag }}</option>
+                      </select>
+                      <small class="muted">用于安排后续换题验证，不会改动题库标签。</small>
+                    </label>
+
+                    <div class="review-two-col">
+                      <label class="field-stack">
+                        <span>待核对问题（选填）</span>
+                        <textarea v-model="mistakeNote" maxlength="400" rows="2" />
+                      </label>
+                      <label class="field-stack">
+                        <span>下次检查清单（选填）</span>
+                        <textarea v-model="note" maxlength="1500" rows="2" />
+                      </label>
+                    </div>
+
                   </div>
                 </details>
-
-                <label v-if="canChooseTopic" class="field-stack">
-                  <span>这次错因属于哪个专题（选填）</span>
-                  <select v-model="confirmedTopic">
-                    <option value="">根据错因和题目标签判断</option>
-                    <option v-for="tag in detail.problem.tags" :key="tag" :value="tag">{{ tag }}</option>
-                  </select>
-                  <small class="muted">用于安排后续换题验证，不会改动题库标签。</small>
-                </label>
-
-                <div class="review-two-col">
-                  <label class="field-stack">
-                    <span>待核对问题（选填）</span>
-                    <textarea v-model="mistakeNote" maxlength="400" rows="2" />
-                  </label>
-                  <label class="field-stack">
-                    <span>下次检查清单（选填）</span>
-                    <textarea v-model="note" maxlength="1500" rows="2" />
-                  </label>
+                <div v-if="!accepted && result === 'unknown'" class="review-source-row">
+                  <button class="button outline" type="button" @click="emit('profile', detail.problem.id)">保留练习，返回画像</button>
+                  <span class="muted small-text">未同步到 AC 时，核对结果后可结束练习。</span>
                 </div>
-
-                <button class="button primary full-width" :disabled="busy || !journalReady" type="submit">
+                <button v-else class="button primary full-width" :disabled="busy || !journalReady" type="submit">
                   保存复盘并结束本次陪练
                 </button>
               </form>
@@ -1431,6 +1472,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.archive-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; color: var(--ink-soft); }
+.archive-summary button { margin-left: auto; }
 .optional-causes summary { color: var(--muted); cursor: pointer; font-size: 13px; }
 .optional-causes[open] summary { margin-bottom: 10px; }
 .review-source-row {

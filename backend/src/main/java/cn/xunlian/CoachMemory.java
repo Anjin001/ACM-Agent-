@@ -45,6 +45,28 @@ public class CoachMemory {
         memory.syncProfile(userId, "constraint", handle.isEmpty() ? "" : "CF handle 关联：" + handle, "用于同步公开提交记录");
     }
 
+    // Only a confirmed server-generated diagnosis reaches this path. A separate evidence id
+    // lets the learner undo the decision without rewriting original feedback or test results.
+    @Transactional
+    public void confirmDiagnosis(long user, Problem problem, PracticeSignals.Accepted accepted) {
+        var p = accepted.proposal();
+        Feedback row = new Feedback();
+        row.id = accepted.sourceId();
+        row.problemId = problem.id;
+        row.createdAt = accepted.time();
+        String label = p.topic().isEmpty() ? "近期" : "「" + p.topic() + "」";
+        String detail = "来自 " + problem.code + " 的已确认分析 · " + p.summary() + "\n下次检查 · " + p.check();
+        memory.linkExample(user,row,problem,p.topic(),p.category(),"error_pattern",
+                label + "训练中容易在" + p.category() + "上出错",detail);
+    }
+
+    @Transactional
+    public void undoDiagnosis(long user, String id) {
+        if (!id.startsWith("diag-")) throw new IllegalArgumentException();
+        var previous = memory.detach(user,id);
+        examples.reconcile(user,id,previous);
+    }
+
     /** Reuse the evidence pipeline, without adding a scored feedback row or a validation. */
     @Transactional
     public void observeProblemNote(long userId, ProblemNote note, Problem problem) {
@@ -158,7 +180,7 @@ public class CoachMemory {
                             .map(MemoryEvidence::code).distinct().limit(3).collect(java.util.stream.Collectors.joining("、"));
                     return o.statement + "（" + o.problemCount + " 道题 · " + proof
                             + (o.dueOn.isBlank() ? "" : " · 复测 " + o.validations + "/2 · " + o.dueOn) + "）"
-                            + (o.problemCount >= 2 && o.validations == 0 ? o.reminder : "");
+                            + ((o.problemCount >= 2 || o.sourceId != null && o.sourceId.startsWith("diag-")) && o.validations == 0 ? o.reminder : "");
                 }).toList();
     }
 

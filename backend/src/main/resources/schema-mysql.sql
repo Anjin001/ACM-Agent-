@@ -148,6 +148,19 @@ CREATE TABLE IF NOT EXISTS recall_preferences (
     PRIMARY KEY(user_id, item_key),
     FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
+-- Short, structured debugging observations only. Independent of the plan revision.
+CREATE TABLE IF NOT EXISTS practice_signals (
+    user_id BIGINT NOT NULL,
+    scope_key VARCHAR(100) NOT NULL,
+    problem_id VARCHAR(100) NOT NULL,
+    updated_at BIGINT NOT NULL,
+    revision BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(user_id, scope_key),
+    INDEX idx_practice_updates (user_id, updated_at),
+    FOREIGN KEY(user_id) REFERENCES accounts(id)
+);
+
 CREATE TABLE IF NOT EXISTS coaching_help (
     user_id BIGINT NOT NULL,
     task_id VARCHAR(60) NOT NULL,

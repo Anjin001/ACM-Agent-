@@ -66,6 +66,8 @@ export interface StressTestResponse {
 }
 
 export interface CapturedProblem {
+  practiceTaskId?: string
+  practiceUsername?: string
   id?: string
   source?: string
   code: string
@@ -95,7 +97,8 @@ export interface PickedCodeFile {
 }
 
 export interface DesktopNavigateAction {
-  type: 'drawer' | 'view' | 'refresh-state' | 'refresh-pet'
+  type: 'drawer' | 'view' | 'refresh-state' | 'refresh-pet' | 'diagnosis'
+  diagnosis?: { username: string; problemId: string; taskId: string }
   drawer?: 'upsolving' | 'runner' | 'coach' | 'templates' | 'settings'
   view?: 'home' | 'library' | 'ability'
   problem?: CapturedProblem
