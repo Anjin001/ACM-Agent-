@@ -93,3 +93,12 @@ CREATE TABLE IF NOT EXISTS transfer_study (
   payload TEXT NOT NULL,
   FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
+
+-- 记住登录：浏览器/桌面客户端重启后仍保持同一账号，便于多端共享同一账号数据。
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  token VARCHAR(80) PRIMARY KEY,
+  user_id BIGINT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  created_at BIGINT NOT NULL,
+  FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);

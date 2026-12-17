@@ -3,6 +3,10 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $env:JAVA_HOME = Find-JavaHome
 $maven = Find-Maven
+# Resolve npm to a full path: a fresh double-click does not inherit WorkBuddy's private Node PATH.
+$npm = Find-Npm
+$nodeBin = Split-Path $npm -Parent
+$env:PATH = "$nodeBin;$env:PATH"
 
 Push-Location "$projectRoot/frontend"
 try {
@@ -14,17 +18,17 @@ try {
     $current = if ($installed) { (Get-Content -LiteralPath $marker -Raw).Trim() } else { '' }
     $healthy = Test-Path -LiteralPath "$projectRoot/frontend/node_modules/.bin/vue-tsc.cmd"
     if (-not $installed -or $current -ne $hash) {
-        & npm.cmd ci --no-audit --no-fund
+        & $npm ci --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency installation failed.' }
         Set-Content -LiteralPath $marker -Value $hash -Encoding utf8
     } elseif (-not $healthy) {
         # 上一次安装被中断时补全，不整体清空 node_modules。
-        & npm.cmd install --no-audit --no-fund
+        & $npm install --no-audit --no-fund
         if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency repair failed.' }
     } else {
         Write-Host 'Frontend dependencies unchanged, skipping npm ci.'
     }
-    & npm.cmd run build
+    & $npm run build
     if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
     $static = "$projectRoot/backend/src/main/resources/static"
     New-Item -ItemType Directory -Force -Path $static | Out-Null

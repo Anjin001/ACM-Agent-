@@ -1,9 +1,9 @@
 package cn.xunlian;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.http.HttpStatus;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -89,6 +89,7 @@ public class CoachController {
         result.put("cfSolvedIds", store.solved(id, snapshot.workspace().profile.handle));
         result.put("aiConfigured", ai.configured(modelSettings));
         result.put("aiSettings", modelSettings);
+        result.put("pet", PetService.view(snapshot.workspace()));
         CodeforcesClient.Job job = cf.status(id);
         result.put("syncJob", job.handle.equalsIgnoreCase(snapshot.workspace().profile.handle) ? job : new CodeforcesClient.Job());
         return result;
@@ -151,31 +152,48 @@ public class CoachController {
     }
 
     @PostMapping("/auth/register")
-    public Map<String, Object> register(@RequestBody Credentials credentials, HttpServletRequest request) {
+    public Map<String, Object> register(@RequestBody Credentials credentials, HttpServletRequest request, HttpServletResponse response) {
         validateCredentials(credentials);
         if (credentials.username().equalsIgnoreCase("demo")) bad("请使用其他用户名");
-        authenticate(request, store.createAccount(credentials.username(), credentials.password(), false));
+        Account account = store.createAccount(credentials.username(), credentials.password(), false);
+        authenticate(request, account);
+        rememberLogin(response, account);
         return state(request.getSession());
     }
 
     @PostMapping("/auth/login")
-    public Map<String, Object> login(@RequestBody Credentials credentials, HttpServletRequest request) {
+    public Map<String, Object> login(@RequestBody Credentials credentials, HttpServletRequest request, HttpServletResponse response) {
         validateCredentials(credentials);
         Account account = store.accountByName(credentials.username());
         if (account == null || !store.verifyPassword(account, credentials.password())) {
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "用户名或密码有误");
         }
         authenticate(request, account);
+        rememberLogin(response, account);
         return state(request.getSession());
     }
 
     /** 退出登录：使会话失效，并回到课程演示空间。 */
     @PostMapping("/auth/logout")
-    public Map<String, Object> logout(HttpServletRequest request) {
+    public Map<String, Object> logout(HttpServletRequest request, HttpServletResponse response) {
+        clearRememberLogin(request, response);
         HttpSession session = request.getSession(false);
         if (session != null) session.invalidate();
         authenticate(request, store.accountByName("demo"));
         return state(request.getSession());
+    }
+
+    private void rememberLogin(HttpServletResponse response, Account account) {
+        if (account.demo()) return;
+        String token = store.issueAuthToken(account.id());
+        response.addHeader("Set-Cookie", RememberMeFilter.COOKIE + "=" + token
+                + "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax");
+    }
+
+    private void clearRememberLogin(HttpServletRequest request, HttpServletResponse response) {
+        store.revokeAuthToken(RememberMeFilter.readToken(request));
+        response.addHeader("Set-Cookie", RememberMeFilter.COOKIE
+                + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
     }
 
     @PutMapping("/profile")
@@ -318,7 +336,6 @@ public class CoachController {
     }
 
     @PostMapping("/feedback")
-    @Transactional
     public Map<String, Object> feedback(@RequestBody FeedbackRequest body, HttpSession session) {
         if (!Set.of("independent", "editorial", "stuck").contains(Objects.toString(body.outcome(), ""))) bad("请选择完成情况");
         if (body.minutes() < 1 || body.minutes() > 600) bad("训练用时需在 1～600 分钟之间");
@@ -347,12 +364,20 @@ public class CoachController {
         workspace.feedback.add(feedback);
         task.status = body.outcome();
         workspace.proposal = null;
-        Problem problem = store.problem(feedback.problemId);
+        Problem problem = store.problems().stream().filter(item -> item.id.equals(feedback.problemId)).findFirst().orElse(null);
+        boolean solvedOutcome = "independent".equals(body.outcome()) || "editorial".equals(body.outcome());
+        boolean hasNotes = !feedback.note.isBlank() || !feedback.editorialNotes.isBlank()
+                || (feedback.mistakeNote != null && !feedback.mistakeNote.isBlank());
+        int fishEarned = PetService.rewardForSolve(workspace, problem, feedback.problemId,
+                "independent".equals(body.outcome()) ? "独立通过" : "参考题解完成", solvedOutcome, hasNotes);
+
         feedback.causes = memory.observeFeedback(id, feedback, problem);
         store.save(id, snapshot.revision(), workspace);
+
         memory.event(id, "feedback", "记录复盘：" + (problem == null ? feedback.problemId : problem.code) + "（" + outcomeLabel(body.outcome()) + "）");
         Map<String, Object> result = state(session);
         result.put("utilityReceipt", utility.build(workspace, store.problems(), Planner.trainingLevel(workspace)).receipt);
+        result.put("petReward", fishEarned);
         return result;
     }
 
@@ -810,6 +835,58 @@ public class CoachController {
             problem = store.problem(explicitId);
         }
         return ai.petHint(account, workspace, question, problem);
+    }
+
+    /** 读取桌宠当前成长状态、小鱼干库存与已解锁外观。 */
+    @GetMapping("/pet/state")
+    public Map<String, Object> petState(HttpSession session) {
+        long id = userId(session);
+        return PetService.view(store.snapshot(id).workspace());
+    }
+
+    /** 投喂小鱼干：消耗库存并增加伴侣经验与元气，支持升级与形态进化。 */
+    @PostMapping("/pet/feed")
+    public Map<String, Object> petFeed(@RequestBody(required = false) Map<String, Object> body, HttpSession session) {
+        long id = userId(session);
+        int count = 1;
+        if (body != null && body.get("count") instanceof Number num) {
+            count = num.intValue();
+        }
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Snapshot snapshot = store.snapshot(id);
+            Workspace workspace = snapshot.workspace();
+            Map<String, Object> res = PetService.feed(workspace, count);
+            if (!Boolean.TRUE.equals(res.get("ok"))) {
+                return res;
+            }
+            try {
+                store.save(id, snapshot.revision(), workspace);
+                return res;
+            } catch (ResponseStatusException ex) {
+                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
+            }
+        }
+        throw new ResponseStatusException(HttpStatus.CONFLICT, "投喂过于频繁，请稍后重试");
+    }
+
+    /** 保存毛怪桌宠偏好设置（已解锁的气球配色）。 */
+    @PostMapping("/pet/customize")
+    public Map<String, Object> petCustomize(@RequestBody Map<String, String> body, HttpSession session) {
+        long id = userId(session);
+        String theme = body == null ? null : body.get("theme");
+        String balloonColor = body == null ? null : body.get("balloonColor");
+        for (int attempt = 0; attempt < 3; attempt++) {
+            Snapshot snapshot = store.snapshot(id);
+            Workspace workspace = snapshot.workspace();
+            Map<String, Object> res = PetService.customize(workspace, theme, balloonColor);
+            try {
+                store.save(id, snapshot.revision(), workspace);
+                return res;
+            } catch (ResponseStatusException ex) {
+                if (attempt >= 2 || !HttpStatus.CONFLICT.equals(ex.getStatusCode())) throw ex;
+            }
+        }
+        throw new ResponseStatusException(HttpStatus.CONFLICT, "保存偏好失败，请稍后重试");
     }
 
     private void archive(Workspace workspace) {

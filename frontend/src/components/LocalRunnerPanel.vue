@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { maxSamples } from '../../../desktop/runner-limits.json'
 import {
   Play,
   FolderOpen,
@@ -36,6 +35,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   celebrate: [message: string]
   notify: [message: string, isError?: boolean]
+  'open-docker-demo': []
 }>()
 
 interface PresetProblem {
@@ -45,7 +45,6 @@ interface PresetProblem {
   timeLimit: number
   cpp: string
   python: string
-  java: string
   tests: RunnerSample[]
 }
 
@@ -104,24 +103,6 @@ if data:
     out = [str(bisect.bisect_left(pref, q) + 1) for q in data[2+n:2+n+m]]
     print("\\n".join(out))
 `,
-    java: `import java.util.*;
-
-public class Main {
-    public static void main(String[] args) {
-        Scanner in = new Scanner(System.in);
-        int n = in.nextInt();
-        int[] pref = new int[n];
-        for (int i = 0; i < n; i++)
-            pref[i] = in.nextInt() + (i == 0 ? 0 : pref[i - 1]);
-        StringBuilder out = new StringBuilder();
-        for (int m = in.nextInt(); m > 0; m--) {
-            int pos = Arrays.binarySearch(pref, in.nextInt());
-            out.append(pos >= 0 ? pos + 1 : -pos).append('\\n');
-        }
-        System.out.print(out);
-    }
-}
-`,
     tests: [
       { input: '5\n2 7 3 4 9\n3\n1 25 11\n', expected: '1\n5\n3\n' },
       { input: '3\n1 1 1\n3\n1 2 3\n', expected: '1\n2\n3\n' },
@@ -169,28 +150,6 @@ if data:
             j = bisect.bisect_left(c, -val + 1, 0, i)
             ans += i - j
     print(ans)
-`,
-    java: `import java.util.*;
-
-public class Main {
-    public static void main(String[] args) {
-        Scanner in = new Scanner(System.in);
-        int n = in.nextInt();
-        long[] c = new long[n];
-        for (int i = 0; i < n; i++) c[i] = in.nextLong();
-        for (int i = 0; i < n; i++) c[i] -= in.nextLong();
-        Arrays.sort(c);
-        long ans = 0;
-        int l = 0, r = n - 1;
-        while (l < r) {
-            if (c[l] + c[r] > 0) {
-                ans += r - l;
-                r--;
-            } else l++;
-        }
-        System.out.println(ans);
-    }
-}
 `,
     tests: [
       { input: '5\n4 8 2 6 2\n4 5 4 1 3\n', expected: '7\n' },
@@ -242,26 +201,6 @@ if data:
     for v in range(2, mx + 1):
         p2, p1 = p1, max(p1, p2 + cnt[v])
     print(p1)
-`,
-    java: `import java.util.*;
-
-public class Main {
-    public static void main(String[] args) {
-        Scanner in = new Scanner(System.in);
-        long[] sum = new long[100001];
-        for (int n = in.nextInt(); n > 0; n--) {
-            int x = in.nextInt();
-            sum[x] += x;
-        }
-        long prev2 = 0, prev1 = 0;
-        for (long value : sum) {
-            long best = Math.max(prev1, prev2 + value);
-            prev2 = prev1;
-            prev1 = best;
-        }
-        System.out.println(prev1);
-    }
-}
 `,
     tests: [
       { input: '2\n1 2\n', expected: '2\n' },
@@ -405,7 +344,7 @@ function loadPreset(preset: PresetProblem) {
   problemTitle.value = `${preset.code} · ${preset.name}`
   problemUrl.value = preset.url
   timeLimitMs.value = preset.timeLimit
-  code.value = preset[language.value]
+  code.value = language.value === 'python' ? preset.python : preset.cpp
   tests.value = preset.tests.map((t) => ({ ...t }))
   response.value = null
 }
@@ -421,13 +360,11 @@ function loadStressPreset(p: StressPreset) {
 }
 
 function switchLanguage(next: 'cpp' | 'python' | 'java') {
-  if (language.value === next) return
-  const preset = currentPreset.value
-  if (!linkedFilePath.value && preset && code.value === preset[language.value]) {
-    code.value = preset[next]
-  }
   language.value = next
-  response.value = null
+  if (!linkedFilePath.value && currentPreset.value) {
+    if (next === 'python') code.value = currentPreset.value.python
+    else if (next === 'cpp') code.value = currentPreset.value.cpp
+  }
 }
 
 function applyCapturedProblem(item: CapturedProblem) {
@@ -442,11 +379,12 @@ function applyCapturedProblem(item: CapturedProblem) {
     tests.value = item.tests.map((t) => ({ input: t.input, expected: t.expected }))
   } else if (matchedPreset) {
     tests.value = matchedPreset.tests.map((t) => ({ ...t }))
-  } else {
-    tests.value = [{ input: '', expected: '' }]
   }
-  if (!linkedFilePath.value && matchedPreset) {
-    code.value = matchedPreset[language.value]
+  if (item.codeText && item.codeText.trim()) {
+    code.value = item.codeText
+    mode.value = 'sample'
+  } else if (!linkedFilePath.value && matchedPreset) {
+    code.value = language.value === 'python' ? matchedPreset.python : matchedPreset.cpp
   }
   response.value = null
 }
@@ -459,15 +397,7 @@ watch(
   { immediate: true },
 )
 
-// 输入变化后，上一轮的通过标记不再适用。
-let sampleRevision = 0
-watch([code, language, tests], () => {
-  sampleRevision++
-  response.value = null
-}, { deep: true, flush: 'sync' })
-
 function addSample() {
-  if (tests.value.length >= maxSamples) return
   tests.value.push({ input: '', expected: '' })
 }
 
@@ -483,7 +413,6 @@ async function runLocalTests() {
   }
   if (running.value) return
   running.value = true
-  const revision = sampleRevision
   try {
     const res = await window.xunlianDesktop.runSamples({
       language: language.value,
@@ -491,7 +420,6 @@ async function runLocalTests() {
       tests: tests.value.map((t) => ({ input: t.input, expected: t.expected })),
       timeLimitMs: timeLimitMs.value,
     })
-    if (revision !== sampleRevision) return
     response.value = res
     if (res.ok && res.allPassed) {
       emit('celebrate', `${problemTitle.value} 全部 ${res.totalCount} 组样例本地 AC！`)
@@ -584,7 +512,7 @@ onMounted(async () => {
   toolchains.value = (await window.xunlianDesktop.getToolchains?.()) || null
   companion.value = (await window.xunlianDesktop.getCompanionStatus?.()) || null
   if (toolchains.value && !toolchains.value.cpp.available && toolchains.value.python.available) {
-    switchLanguage('python')
+    language.value = 'python'
     stressLang.value = 'python'
   }
   if (window.xunlianDesktop.onWatchedFileChanged) {
@@ -635,14 +563,24 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <button
-        v-if="desktopMode && mode === 'sample'"
-        type="button"
-        class="sim-btn"
-        @click="simulateCompanionCapture"
-      >
-        <Sparkles :size="13" />模拟收题演示
-      </button>
+      <div class="mode-right-actions">
+        <button
+          type="button"
+          class="sim-btn"
+          title="打开单题陪练中的 CF706B Docker 隔离对拍与反例实验"
+          @click="emit('open-docker-demo')"
+        >
+          <Bug :size="13" />隔离反例演示 (706B)
+        </button>
+        <button
+          v-if="desktopMode && mode === 'sample'"
+          type="button"
+          class="sim-btn"
+          @click="simulateCompanionCapture"
+        >
+          <Sparkles :size="13" />模拟收题演示
+        </button>
+      </div>
     </div>
 
     <!-- Toolchain & Companion Status Banner -->
@@ -742,7 +680,7 @@ onUnmounted(() => {
           class="code-area mono"
           spellcheck="false"
           rows="11"
-          placeholder="粘贴或绑定本地 C++ / Python / Java 代码…"
+          placeholder="粘贴或绑定本地 C++ / Python 代码…"
         />
       </section>
 
@@ -750,7 +688,7 @@ onUnmounted(() => {
         <div class="verdict-head">
           <div class="verdict-title">
             <CheckCircle2 v-if="response.allPassed" :size="18" class="ic-ac" />
-            <AlertTriangle v-else-if="response.stage === 'compile' || response.uncheckedCount" :size="18" class="ic-warn" />
+            <AlertTriangle v-else-if="response.stage === 'compile'" :size="18" class="ic-warn" />
             <XCircle v-else :size="18" class="ic-fail" />
             <strong>{{ response.message }}</strong>
           </div>
@@ -762,7 +700,7 @@ onUnmounted(() => {
         <div v-if="response.results.length" class="case-results">
           <article v-for="res in response.results" :key="res.index" class="case-res-row">
             <div class="case-res-head">
-              <span class="verdict-pill mono" :class="'v-' + res.verdict.toLowerCase()">{{ res.verdict === 'DONE' ? '未核对' : res.verdict }}</span>
+              <span class="verdict-pill mono" :class="'v-' + res.verdict.toLowerCase()">{{ res.verdict }}</span>
               <strong class="mono">样例 #{{ res.index }}</strong>
               <span class="mono small-meta">{{ res.elapsedMs }} ms</span>
             </div>
@@ -783,8 +721,8 @@ onUnmounted(() => {
 
       <section class="runner-card">
         <div class="samples-head">
-          <h3>测试样例（{{ tests.length }} / {{ maxSamples }} 组）</h3>
-          <button type="button" class="tool-btn" :disabled="tests.length >= maxSamples" @click="addSample">
+          <h3>测试样例（{{ tests.length }} 组）</h3>
+          <button type="button" class="tool-btn" @click="addSample">
             <Plus :size="13" />添加样例
           </button>
         </div>
@@ -1006,6 +944,12 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.mode-right-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-wrap: wrap;
 }
 .mode-pills {
@@ -1387,8 +1331,7 @@ onUnmounted(() => {
   font-size: 11.5px;
   font-weight: 800;
 }
-.v-ac { background: #dcfce7; color: #166534; }
-.v-done { background: #fef3c7; color: #92400e; }
+.v-ac, .v-done { background: #dcfce7; color: #166534; }
 .v-wa { background: #fee2e2; color: #b91c1c; }
 .v-tle { background: #fef3c7; color: #b45309; }
 .v-re { background: #f3e8ff; color: #7e22ce; }
