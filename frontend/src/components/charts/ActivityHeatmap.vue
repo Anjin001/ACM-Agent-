@@ -216,6 +216,8 @@ function togglePin(day: ActivityDay) {
   flex-direction: column;
   justify-content: space-between;
   gap: 13px;
+  min-width: 0;
+  max-width: 100%;
 }
 .heatmap-card.is-borderless {
   padding: 0;
@@ -329,6 +331,8 @@ function togglePin(day: ActivityDay) {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 .heatmap-body {
   display: flex;

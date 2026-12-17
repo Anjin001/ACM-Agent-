@@ -142,7 +142,9 @@ function clickCell(area: string, cell: DifficultyCell) {
   padding: 20px 24px;
   display: grid;
   gap: 16px;
+  min-width: 0;
 }
+.matrix-panel > * { min-width: 0; }
 .matrix-head {
   display: flex;
   justify-content: space-between;
@@ -150,6 +152,7 @@ function clickCell(area: string, cell: DifficultyCell) {
   gap: 14px;
   flex-wrap: wrap;
 }
+.matrix-head > div { min-width: 0; }
 .matrix-head h2 {
   font-size: 17px;
   font-weight: 650;
@@ -163,7 +166,8 @@ function clickCell(area: string, cell: DifficultyCell) {
 .matrix-legend {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 6px 12px;
   font-size: 12.5px;
   color: var(--muted);
 }
@@ -179,7 +183,7 @@ function clickCell(area: string, cell: DifficultyCell) {
   display: inline-block;
   border: 1px solid rgba(0, 0, 0, 0.08);
 }
-.matrix-stage { position: relative; }
+.matrix-stage { position: relative; min-width: 0; }
 .matrix-tip {
   position: absolute;
   transform: translate(-50%, -100%);
