@@ -75,6 +75,7 @@ export interface CapturedProblem {
   timeLimit?: number
   memoryLimit?: number
   tests?: RunnerSample[]
+  codeText?: string
   capturedAt?: string
   detectedAt?: string
 }
@@ -114,7 +115,7 @@ export interface XunlianDesktopBridge {
   onPetVisibilityChange?: (handler: (visible: boolean) => void) => () => void
   openSpotlight?: () => void
   getSpotlightShortcut?: () => Promise<string>
-  notifyEvent?: (event: { type: string; text?: string }) => void
+  notifyEvent?: (event: { type: string; text?: string; fishEarned?: number; pet?: unknown }) => void
 
   getToolchains?: () => Promise<ToolchainsReport>
   runSamples?: (req: {

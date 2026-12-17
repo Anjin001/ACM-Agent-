@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('maoguaiPet', {
   dragStart: () => ipcRenderer.send('pet:drag-start'),
   dragMove: () => ipcRenderer.send('pet:drag-move'),
   dragEnd: () => ipcRenderer.send('pet:drag-end'),
+  fitPanel: () => ipcRenderer.send('pet:fit-panel'),
   openMain: (hash) => ipcRenderer.send('pet:open-main', hash || ''),
   openAction: (payload) => ipcRenderer.send('pet:action', payload),
   openSpotlight: () => ipcRenderer.send('desktop:open-spotlight'),

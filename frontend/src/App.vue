@@ -37,9 +37,16 @@ import {
   ChevronDown,
   ChevronUp,
   MessageSquare,
+  Sun,
+  Moon,
+  TrendingUp,
+  TrendingDown,
+  AlertTriangle,
+  UserPlus,
 } from 'lucide-vue-next'
 import TaskList from './components/TaskList.vue'
 import AbilityAssessment from './components/AbilityAssessment.vue'
+import LearningPage from './components/LearningPage.vue'
 import MemoryPanel from './components/MemoryPanel.vue'
 import CodeWorkspace from './components/CodeWorkspace.vue'
 import TimedAssessment from './components/TimedAssessment.vue'
@@ -57,6 +64,7 @@ import MaoGuaiCompanionCard from './components/MaoGuaiCompanionCard.vue'
 import SlideDrawer from './components/SlideDrawer.vue'
 import { api, ApiError } from './api'
 import { cfRank, daysUntil } from './utils/cf'
+import { QUICK_MISTAKES } from './utils/review'
 import type { CapturedProblem, CompanionStatus, ToolchainsReport } from './desktop'
 import type {
   AppState,
@@ -70,6 +78,7 @@ import type {
   PlanTemplate,
   TemplateIntent,
   UpsolvingItem,
+  PetView,
 } from './types'
 
 type MainView = 'home' | 'library' | 'ability' | 'practice'
@@ -79,14 +88,34 @@ type CoachDrawerTab = 'journal' | 'workspace'
 type TemplateDrawerTab = 'templates' | 'history'
 
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
-const quickMistakes = [
-  '边界条件 / 特判遗漏',
-  '时间复杂度超限 (TLE)',
-  '读题漏看约束条件',
-  '算法模型 / 状态转移卡壳',
-  '多测未清空 / 数组越界',
-  '整数溢出未开 long long',
-]
+const quickMistakes = QUICK_MISTAKES
+
+const theme = ref<'light' | 'dark'>(
+  (() => {
+    try {
+      return localStorage.getItem('xunlian:theme') === 'dark' ? 'dark' : 'light'
+    } catch {
+      return 'light'
+    }
+  })(),
+)
+watch(
+  theme,
+  (val) => {
+    document.documentElement.dataset.theme = val
+    try {
+      localStorage.setItem('xunlian:theme', val)
+    } catch {
+      /* ignore */
+    }
+  },
+  { immediate: true },
+)
+function toggleTheme() {
+  theme.value = theme.value === 'dark' ? 'light' : 'dark'
+}
+
+const onboardingDismissed = ref(false)
 
 const desktopMode = computed(() => !!window.xunlianDesktop?.isDesktop)
 const isMaximized = ref(false)
@@ -111,7 +140,7 @@ const scheduleMode = ref<'list' | 'week'>('list')
 const libraryTab = ref<LibraryTab>('catalog')
 const coachTab = ref<CoachDrawerTab>('journal')
 const templateTab = ref<TemplateDrawerTab>('templates')
-const abilityTab = ref<'diagnosis' | 'timed'>('diagnosis')
+const abilityTab = ref<'diagnosis' | 'learning' | 'timed'>('diagnosis')
 const practiceTaskId = ref('')
 const showStressOnEnter = ref(false)
 const focusedTaskId = ref('')
@@ -150,6 +179,10 @@ function applyHash(rawHash: string) {
     drawer.value = null
   } else if (h === 'library') {
     view.value = 'library'
+    drawer.value = null
+  } else if (h === 'learning') {
+    view.value = 'ability'
+    abilityTab.value = 'learning'
     drawer.value = null
   } else if (h === 'ability') {
     view.value = 'ability'
@@ -696,13 +729,18 @@ function toggleMistakeChip(label: string) {
 function hasMistakeChip(label: string) {
   return feedback.value.mistakeNote.includes(label)
 }
+function handlePetUpdated(nextPet: PetView) {
+  if (state.value) {
+    state.value = { ...state.value, pet: nextPet }
+  }
+}
 function saveFeedback() {
   const outcome = feedback.value.outcome
   const problemTitle = activeTask.value
     ? problemMap.value[activeTask.value.problemId]?.title || activeTask.value.problemId
     : ''
   act('feedback', async () => {
-    const result = await api<AppState & { utilityReceipt?: string }>('/feedback', 'POST', {
+    const result = await api<AppState & { utilityReceipt?: string; petReward?: number }>('/feedback', 'POST', {
       revision: state.value!.revision,
       taskId: activeTask.value!.id,
       ...feedback.value,
@@ -711,14 +749,18 @@ function saveFeedback() {
     modal.value = null
     void loadProfileModel()
     if (memoryLoaded.value) void loadMemory()
-    if (outcome === 'independent' || outcome === 'editorial') {
+    const fishEarned = Number(result.petReward || 0)
+    if (outcome === 'independent' || outcome === 'editorial' || fishEarned > 0) {
       celebrateKey.value++
+      const fishTip = fishEarned > 0 ? ` 获得 +${fishEarned} 条小鱼干！` : ''
       window.xunlianDesktop?.notifyEvent?.({
         type: 'celebrate',
-        text: `漂亮！完成了 ${problemTitle}，毛怪为你放飞 AC 气球！`,
+        fishEarned,
+        text: `漂亮！完成了 ${problemTitle}，毛怪为你放飞 AC 气球！${fishTip}`,
       })
     }
-    notify(result.utilityReceipt || '复盘已保存')
+    const baseMsg = result.utilityReceipt || '复盘已保存'
+    notify(fishEarned > 0 ? `${baseMsg} · 毛怪获得 +${fishEarned} 条小鱼干` : baseMsg)
   })
 }
 function propose() {
@@ -926,6 +968,19 @@ async function refreshAssessmentState() {
     adopt(value, drawer.value !== 'settings')
   }
 }
+function openRunnerWithProblem(payload: CapturedProblem) {
+  runnerProblem.value = { ...payload, capturedAt: new Date().toISOString() }
+  openDrawer('runner')
+  notify(`已载入 ${payload.code || payload.name} 到本地对拍台`)
+}
+function handleLearningUpdate(next: AppState) {
+  adopt(next, false)
+  void loadProfileModel()
+}
+const showOnboarding = computed(
+  () => !!state.value && !state.value.demo && !onboardingDismissed.value && (!canAssess.value || !tasks.value.length),
+)
+const topRecurringMistake = computed(() => profileModel.value?.recurringMistakes?.[0] || null)
 function addTopic(name: string) {
   setTopics([...workspace.value!.profile.topics, name])
 }
@@ -953,7 +1008,7 @@ async function pollSync() {
           celebrateKey.value++
           window.xunlianDesktop?.notifyEvent?.({
             type: 'celebrate',
-            text: `CF 同步检测到 ${nextSolved - prevSolved} 题新 AC！毛怪为你放飞气球！`,
+            text: `CF 同步检测到 ${nextSolved - prevSolved} 题新 AC！毛怪为你放飞气球并入账小鱼干！`,
           })
         }
       }
@@ -1201,6 +1256,17 @@ onUnmounted(() => {
         <button
           type="button"
           class="rail-btn"
+          :title="theme === 'dark' ? '切换浅色模式' : '切换深色模式'"
+          @click="toggleTheme"
+        >
+          <Sun v-if="theme === 'dark'" :size="18" />
+          <Moon v-else :size="18" />
+          <span>{{ theme === 'dark' ? '浅色' : '深色' }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="rail-btn"
           :class="{ active: drawer === 'settings' }"
           title="个人与模型设置"
           @click="openDrawer('settings')"
@@ -1229,6 +1295,16 @@ onUnmounted(() => {
             <strong>循练</strong>
             <em class="mono">{{ desktopMode ? 'Desktop' : 'Studio' }}</em>
           </span>
+
+          <button
+            v-if="state.demo"
+            type="button"
+            class="demo-mode-pill"
+            @click="authMode = 'register'; modal = 'auth'"
+          >
+            <UserPlus :size="13" />
+            <span>演示空间 · 创建个人账号</span>
+          </button>
 
           <button type="button" class="topbar-chip" @click="openCfBinding">
             <span class="status-dot" :class="{ online: canAssess }" />
@@ -1325,9 +1401,38 @@ onUnmounted(() => {
             </button>
           </section>
 
-          <div class="practice-actions">
-            <button class="button secondary" type="button" :disabled="!!busy" @click="openCounterexampleLab">试用自动对拍（CF706B）</button>
-          </div>
+          <section v-if="showOnboarding" class="panel onboarding-strip" aria-label="新账号快速引导">
+            <div class="onboarding-head">
+              <div>
+                <strong>3 步开启你的 ACM 个性化训练闭环</strong>
+                <span class="muted small-text ml-6">完成后将自动生成能力雷达与本周排期</span>
+              </div>
+              <button type="button" class="text-button" @click="onboardingDismissed = true">暂不需要</button>
+            </div>
+            <div class="onboarding-steps">
+              <button type="button" class="onboard-step" :class="{ done: canAssess }" @click="openCfBinding">
+                <span class="step-idx mono">{{ canAssess ? '✓' : '1' }}</span>
+                <div>
+                  <strong>绑定 CF Handle 或设起点</strong>
+                  <small>{{ canAssess ? `已绑定 ${workspace!.profile.handle}` : '自动同步提交历史与段位' }}</small>
+                </div>
+              </button>
+              <button type="button" class="onboard-step" @click="openDrawer('settings')">
+                <span class="step-idx mono">2</span>
+                <div>
+                  <strong>选定主攻专题与每日时长</strong>
+                  <small>当前：{{ workspace!.profile.topics.slice(0, 3).join(' / ') || '未选择' }}</small>
+                </div>
+              </button>
+              <button type="button" class="onboard-step" :class="{ done: tasks.length > 0 }" :disabled="!!busy" @click="generate">
+                <span class="step-idx mono">{{ tasks.length ? '✓' : '3' }}</span>
+                <div>
+                  <strong>一键生成本周训练计划</strong>
+                  <small>{{ tasks.length ? `已排入 ${tasks.length} 道题` : '按你的薄弱点与时间预算排题' }}</small>
+                </div>
+              </button>
+            </div>
+          </section>
 
           <!-- TOP PANORAMA: 无框经典绿热力图 + 破框悬浮毛怪 -->
           <section class="studio-hero-panorama" aria-label="训练热力全景与毛怪伴侣">
@@ -1344,6 +1449,12 @@ onUnmounted(() => {
                 >
                   {{ trainingLevel ?? '—' }} · {{ rankStyle.label }}
                 </span>
+                <span v-if="competitionCountdown !== null && competitionCountdown >= 0" class="countdown-text mono">
+                  <Target :size="13" />距目标赛 {{ competitionCountdown }} 天
+                </span>
+              </div>
+
+              <div class="hero-metrics-strip">
                 <span class="vivid-pill green mono">
                   🔥 连击 {{ profileModel?.currentStreak ?? 0 }} 天 · {{ canAssess ? workspace!.sync.solvedCount : 0 }} AC
                 </span>
@@ -1352,9 +1463,6 @@ onUnmounted(() => {
                 </span>
                 <span v-if="profileModel?.samples" class="vivid-pill slate mono">
                   独立率 {{ Math.round(profileModel.independentRate * 100) }}%
-                </span>
-                <span v-if="competitionCountdown !== null && competitionCountdown >= 0" class="countdown-text mono">
-                  <Target :size="13" />距目标赛 {{ competitionCountdown }} 天
                 </span>
               </div>
 
@@ -1377,12 +1485,19 @@ onUnmounted(() => {
             <MaoGuaiCompanionCard
               :streak="profileModel?.currentStreak ?? 0"
               :today-ac="todayAcCount"
+              :solved-count="canAssess ? workspace!.sync.solvedCount : 0"
+              :feedback="workspace!.feedback"
+              :profile-model="profileModel"
               :upsolving="upsolving"
               :next-task="heroTask"
               :next-problem="heroProblem"
               :celebrate-key="celebrateKey"
               :desktop-mode="desktopMode"
+              :pet="state.pet || null"
               @toggle-pet="toggleDesktopPet"
+              @pet-updated="handlePetUpdated"
+              @start-task="openPractice"
+              @add-upsolving="addProblemToPlan"
             />
           </section>
 
@@ -1440,49 +1555,90 @@ onUnmounted(() => {
               </div>
             </article>
 
-            <!-- Right 6 Cols: 3 Bouncy Color-Anchored Feature Launch Tiles -->
+            <!-- Right 6 Cols: 3 Live Interactive Feature Widgets -->
             <div class="launch-tiles-grid">
-              <button type="button" class="launch-tile tile-amber kinetic-tile" @click="openDrawer('upsolving')">
-                <div class="tile-top">
-                  <span class="tile-icon amber"><Flame :size="18" /></span>
+              <!-- Widget 1: CF Upsolving Live Queue -->
+              <div class="launch-tile tile-amber kinetic-tile widget-tile">
+                <div class="tile-top clickable-head" @click="openDrawer('upsolving')">
+                  <div class="widget-title-pair">
+                    <span class="tile-icon amber"><Flame :size="17" /></span>
+                    <h3>CF 补题清单</h3>
+                  </div>
                   <span class="tile-pill amber mono">{{ upsolving.length }} 题</span>
                 </div>
-                <div class="tile-body">
-                  <h3>CF 补题清单</h3>
-                  <p v-if="upsolving.length">
-                    {{ upsolving[0].problem ? `${upsolving[0].problem.code} ${upsolving[0].problem.title}` : upsolving[0].problemId }} 等 {{ upsolving.length }} 道未 AC
-                  </p>
-                  <p v-else>暂无遗留 WA / TLE，保持清零节奏</p>
+                <div v-if="upsolving.length" class="upsolve-mini-list">
+                  <div v-for="item in upsolving.slice(0, 2)" :key="item.problemId" class="upsolve-mini-row">
+                    <span class="upsolve-mini-name">
+                      <strong class="mono">{{ item.problem?.code || item.problemId }}</strong>
+                      {{ item.problem?.title || '' }}
+                    </span>
+                    <button
+                      type="button"
+                      class="mini-add-btn"
+                      :disabled="item.inPlan || !!busy"
+                      @click.stop="addProblemToPlan(item.problemId)"
+                    >
+                      {{ item.inPlan ? '已排' : '+计划' }}
+                    </button>
+                  </div>
                 </div>
-              </button>
+                <p v-else class="widget-empty-note" @click="openDrawer('upsolving')">
+                  暂无遗留 WA / TLE，保持清零节奏 ✨
+                </p>
+              </div>
 
-              <button type="button" class="launch-tile tile-cyan kinetic-tile" @click="openDrawer('runner')">
-                <div class="tile-top">
-                  <span class="tile-icon cyan"><Terminal :size="18" /></span>
-                  <span class="tile-pill cyan mono">{{ toolchains?.cpp.available ? 'g++ 就绪' : '桌面专属' }}</span>
+              <!-- Widget 2: Unified Runner & Stress Hub -->
+              <div class="launch-tile tile-cyan kinetic-tile widget-tile">
+                <div class="tile-top clickable-head" @click="openDrawer('runner')">
+                  <div class="widget-title-pair">
+                    <span class="tile-icon cyan"><Terminal :size="17" /></span>
+                    <h3>对拍与评测台</h3>
+                  </div>
+                  <span class="tile-pill cyan mono">{{ toolchains?.cpp.available ? 'g++ 就绪' : desktopMode ? '桌面引擎' : '对拍台' }}</span>
                 </div>
-                <div class="tile-body">
-                  <h3>本地 g++ 对拍台</h3>
-                  <p>
-                    {{ companionStatus?.listening ? `Companion :${companionStatus.port} 监听中 · 样例秒测` : '浏览器插件收题 · 本地编译实时 Diff' }}
-                  </p>
+                <p class="widget-sub-note">
+                  {{ companionStatus?.listening ? `Companion :${companionStatus.port} 监听中 · 秒级跑样例` : '本机样例秒测 · 支持三程序对拍与 Docker 隔离压测' }}
+                </p>
+                <div class="widget-quick-row">
+                  <button
+                    v-if="heroProblem"
+                    type="button"
+                    class="widget-chip-btn"
+                    @click="openRunnerWithProblem({ id: heroProblem.id, code: heroProblem.code, name: heroProblem.title, url: heroProblem.url, tests: [] })"
+                  >
+                    载入 {{ heroProblem.code }}
+                  </button>
+                  <button type="button" class="widget-chip-btn" :disabled="!!busy" @click="openCounterexampleLab">
+                    反例体验 706B
+                  </button>
                 </div>
-              </button>
+              </div>
 
-              <button type="button" class="launch-tile tile-indigo tile-wide kinetic-tile" @click="openDrawer('templates', 'templates')">
+              <!-- Widget 3: Weekly Growth Receipt & Recurring Mistake Insight -->
+              <div class="launch-tile tile-indigo tile-wide kinetic-tile widget-tile">
                 <div class="tile-wide-left">
                   <div class="tile-wide-title">
-                    <span class="tile-icon indigo"><Bookmark :size="17" /></span>
-                    <h3>方案版本库 & 复盘档案</h3>
+                    <span class="tile-icon indigo"><TrendingUp v-if="(profileModel?.utility?.slope ?? 0) >= 0" :size="17" /><TrendingDown v-else :size="17" /></span>
+                    <h3>本周成长回执</h3>
+                    <span v-if="profileModel?.utility && profileModel.utility.samples >= 2" class="tile-pill indigo mono">
+                      效用 {{ profileModel.utility.avgUtility >= 0 ? '+' : '' }}{{ profileModel.utility.avgUtility.toFixed(2) }}
+                    </span>
                   </div>
                   <p>
-                    已保存 <strong class="mono">{{ workspace!.history.length }}</strong> 个历史版本 ·
-                    <strong class="mono">{{ recentFeedback.length }}</strong> 条复盘档案 ·
-                    全部收进右侧磁吸抽屉，随时滑出不乱主屏
+                    {{ profileModel?.utility?.receipt || `已积累 ${recentFeedback.length} 条复盘与 ${workspace!.history.length} 个计划版本，持续复盘将生成个性化效用曲线。` }}
+                  </p>
+                  <p v-if="topRecurringMistake" class="mistake-alert-line">
+                    <AlertTriangle :size="13" />
+                    高频错因「{{ topRecurringMistake.name }}」({{ topRecurringMistake.count }} 次)：{{ topRecurringMistake.reminder }}
                   </p>
                 </div>
-                <span class="tile-action-badge">拉出抽屉 →</span>
-              </button>
+                <div class="widget-wide-actions">
+                  <button type="button" class="tile-action-badge" @click="openDrawer('coach', 'journal')">复盘记忆</button>
+                  <button type="button" class="tile-action-badge ghost" @click="openDrawer('templates', 'templates')">
+                    方案库 ({{ workspace!.history.length }})
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -1742,8 +1898,17 @@ onUnmounted(() => {
             :initial-tab="abilityTab"
             @refresh="loadProfileModel"
             @open-plan="switchView('home')"
+            @open-settings="openCfBinding"
             @drill-problems="drillToProblems"
           >
+            <template #learning>
+              <LearningPage
+                embedded
+                :state="state"
+                @update="handleLearningUpdate"
+                @route="setTopics"
+              />
+            </template>
             <TimedAssessment
               :key="state.username"
               :problems="problemMap"
@@ -1769,6 +1934,7 @@ onUnmounted(() => {
           @sync="syncCf('incremental')"
           @saved="refreshPracticeState"
           @practice="enterPractice"
+          @send-to-runner="openRunnerWithProblem"
         />
       </main>
 
@@ -1890,6 +2056,7 @@ onUnmounted(() => {
           :desktop-mode="desktopMode"
           @celebrate="handleRunnerCelebrate"
           @notify="notify"
+          @open-docker-demo="drawer = null; openCounterexampleLab()"
         />
       </template>
 
@@ -2164,12 +2331,15 @@ onUnmounted(() => {
       :open="commandPaletteOpen"
       :problems="state.problems"
       :upsolving="upsolving"
+      :plan-problem-ids="planProblemIds"
       :desktop-mode="desktopMode"
       :shortcut-label="spotlightShortcut"
       @close="commandPaletteOpen = false"
       @open-drawer="(k) => openDrawer(k)"
       @switch-view="(v) => switchView(v)"
       @toggle-pet="toggleDesktopPet"
+      @add-to-plan="addLibraryProblem"
+      @send-to-runner="openRunnerWithProblem"
     />
 
     <!-- ==================== 弹窗系统 ==================== -->

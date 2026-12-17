@@ -1,0 +1,97 @@
+package cn.xunlian;
+
+import org.junit.jupiter.api.Test;
+
+import java.util.Map;
+import java.util.Set;
+
+import static cn.xunlian.Models.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+class PetServiceTest {
+
+    @Test
+    void rewardsFishByDifficultyAndDeduplicatesSameProblem() {
+        Workspace ws = new Workspace();
+        ws.pet.fish = 0;
+        ws.pet.totalFishEarned = 0;
+
+        Problem easy = new Problem();
+        easy.id = "CF-100-A";
+        easy.platform = "CF";
+        easy.code = "100A";
+        easy.rating = 900;
+
+        Problem hard = new Problem();
+        hard.id = "CF-1900-D";
+        hard.platform = "CF";
+        hard.code = "1900D";
+        hard.rating = 1800;
+
+        int first = PetService.rewardForSolve(ws, easy, easy.id, "独立通过", true, false);
+        assertEquals(1, first);
+        // Same problem solved again does not double-reward, but adding review notes gives +1 once.
+        int duplicate = PetService.rewardForSolve(ws, easy, easy.id, "独立通过", true, false);
+        assertEquals(0, duplicate);
+        int noteBonus = PetService.rewardForSolve(ws, easy, easy.id, "复盘", true, true);
+        assertEquals(1, noteBonus);
+        int duplicateNote = PetService.rewardForSolve(ws, easy, easy.id, "复盘", true, true);
+        assertEquals(0, duplicateNote);
+
+        int hardReward = PetService.rewardForSolve(ws, hard, hard.id, "OJ AC", true, false);
+        assertEquals(3, hardReward);
+        assertEquals(5, ws.pet.fish);
+    }
+
+    @Test
+    void feedingLevelsUpEvolvesAndUnlocksBalloons() {
+        Workspace ws = new Workspace();
+        ws.pet.fish = 5;
+        ws.pet.exp = 0;
+        ws.pet.level = 1;
+
+        // Lv1 -> Lv2 needs 40 EXP (2 fish)
+        Map<String, Object> r1 = PetService.feed(ws, 2);
+        assertEquals(true, r1.get("ok"));
+        assertEquals(true, r1.get("leveledUp"));
+        assertEquals(false, r1.get("evolved"));
+        assertEquals(2, ws.pet.level);
+        assertEquals(3, ws.pet.fish);
+        assertTrue(PetService.isBalloonUnlocked("cyan", ws.pet.level));
+        assertFalse(PetService.isBalloonUnlocked("blue", ws.pet.level));
+
+        // Lv2 -> Lv3 needs 60 EXP (3 fish) -> evolves to stage 2
+        Map<String, Object> r2 = PetService.feed(ws, 3);
+        assertEquals(true, r2.get("ok"));
+        assertEquals(true, r2.get("leveledUp"));
+        assertEquals(true, r2.get("evolved"));
+        assertEquals(3, ws.pet.level);
+        assertEquals(2, PetService.stageForLevel(ws.pet.level));
+        assertEquals(0, ws.pet.fish);
+
+        // Feeding when empty returns ok=false, empty=true
+        Map<String, Object> empty = PetService.feed(ws, 1);
+        assertEquals(false, empty.get("ok"));
+        assertEquals(true, empty.get("empty"));
+    }
+
+    @Test
+    void cfInitialSyncCapsStarterFishAndSubsequentSyncRewardsIncrementally() {
+        Workspace ws = new Workspace();
+        ws.pet.fish = 0;
+        int init = PetService.rewardForCfSync(ws, Set.of("P1", "P2", "P3", "P4", "P5", "P6", "P7"), true, Map.of());
+        assertEquals(5, init);
+        assertEquals(5, ws.pet.fish);
+
+        // Repeat same problems: 0
+        assertEquals(0, PetService.rewardForCfSync(ws, Set.of("P1", "P2"), false, Map.of()));
+
+        Problem p8 = new Problem();
+        p8.id = "P8";
+        p8.code = "1600C";
+        p8.rating = 1600;
+        int inc = PetService.rewardForCfSync(ws, Set.of("P8"), false, Map.of("P8", p8));
+        assertEquals(3, inc);
+        assertEquals(8, ws.pet.fish);
+    }
+}
