@@ -24,11 +24,12 @@ import {
 import { api, ApiError } from '../api'
 import CounterexampleLab from './CounterexampleLab.vue'
 import StressWorkbench from './StressWorkbench.vue'
+import RecallExampleForm from './RecallExampleForm.vue'
 import CodeEditor from './CodeEditor.vue'
 import { QUICK_MISTAKES } from '../utils/review'
 import { cfRank } from '../utils/cf'
 import type { CapturedProblem } from '../desktop'
-import type { Problem, SyncJob } from '../types'
+import type { ExampleSeed, Problem, RecallDeck, RecallExample, SyncJob } from '../types'
 
 const props = defineProps<{
   taskId: string
@@ -36,12 +37,14 @@ const props = defineProps<{
   syncStatus: SyncJob['status']
   aiConfigured: boolean
   openStress?: boolean
+  demo?: boolean
 }>()
 
 const emit = defineEmits<{
   back: []
   sync: []
   saved: []
+  memory: []
   practice: [taskId: string]
   'send-to-runner': [payload: CapturedProblem]
 }>()
@@ -55,6 +58,17 @@ interface View {
   problem: Problem
   canSync: boolean
   submissions: Attempt[]
+  moment?: {
+    key: string
+    code: string
+    cue: string
+    scheduled: boolean
+    result: 'verified' | 'repeated' | 'assisted' | 'unconfirmed' | 'new' | ''
+    validations: number
+    cause: string
+    feedbackId: string
+    example: RecallExample | null
+  } | null
   savedReview?: { mistakeNote: string; nextCheck: string; confirmedCause?: string | null } | null
   practice: {
     startedAt: number
@@ -380,6 +394,50 @@ async function run(action: () => Promise<void>) {
   }
 }
 
+const recalled = ref(false)
+const pendingCase = ref<ExampleSeed>()
+const exampleVisible = ref(false)
+const caseMessage = ref('')
+const caseAnchor = ref<HTMLElement>()
+
+async function stageExample(seed: ExampleSeed) {
+  pendingCase.value = seed
+  caseMessage.value = ''
+  exampleVisible.value = true
+  activeWorkspaceTab.value = 'review'
+  await nextTick()
+  caseAnchor.value?.scrollIntoView({ block: 'nearest' })
+}
+function resetExample() {
+  pendingCase.value = undefined
+  exampleVisible.value = false
+}
+function keptExample(deck: RecallDeck) {
+  const t = deck.tracks.find(row => row.key === detail.value?.moment?.key)
+  if (detail.value?.moment && t) detail.value.moment.example = t.example
+  caseMessage.value = t?.example ? '已存入反例，' + t.dueOn.slice(5) + ' 起回想。' : '反例和相应首答已移除。'
+  resetExample()
+  emit('saved')
+}
+const checkedMessage = computed(() => {
+  const m = detail.value?.moment
+  if (!m?.result) return ''
+  switch (m.result) {
+    case 'verified': return '这次换题独立核对通过，当前进度 ' + m.validations + '/2。'
+    case 'repeated': return '和 ' + m.code + ' 出现过相同的错因。换一个能触发它的例子再试。'
+    case 'assisted': return '这次有帮助、未独立通过或未确认自检，保留后续复测。'
+    case 'new': return '已记下这次确认的错因。可以去做一道回想题。'
+    default: return '本次没有新的独立核对证据，下次继续观察。'
+  }
+})
+function revealCheck() {
+  const key = detail.value?.moment?.key
+  if (!key) return
+  void run(async () => {
+    detail.value = await api<View>(base.value + '/recall', 'POST', { key })
+  })
+}
+
 async function refresh() {
   await run(async () => {
     detail.value = await api<View>(base.value)
@@ -696,6 +754,28 @@ onUnmounted(() => {
         </div>
       </header>
 
+      <section v-if="detail.moment && !detail.practice.finishedAt && !recalled" class="recall-before" aria-label="动笔前回想">
+        <Lightbulb :size="17" />
+        <div>
+          <strong>{{ detail.moment.scheduled ? '换题复测' : '动笔前回想' }} · {{ detail.moment.code }}</strong>
+          <p>{{ detail.moment.cue || '还记得那道题漏了什么吗？先自己想一个能暴露问题的例子。' }}</p>
+          <p v-if="detail.moment.cue" class="muted small-text">已展开自检句，通过前查看会计作使用提示。</p>
+        </div>
+        <div v-if="!detail.moment.cue" class="recall-actions">
+          <button class="text-button" type="button" :disabled="busy" @click="recalled = true">我先自己做</button>
+          <button class="text-button" type="button" :disabled="busy" @click="revealCheck">看自检句（计提示）</button>
+        </div>
+        <button v-else class="text-button" type="button" @click="recalled = true">收起</button>
+      </section>
+      <button v-else-if="recalled && detail.moment && !detail.practice.finishedAt" type="button" class="text-button recall-again" @click="recalled = false">
+        <Lightbulb :size="14" />动笔前回想
+      </button>
+      <section v-if="checkedMessage && detail.practice.finishedAt" class="recall-before" aria-label="本次易错点复盘">
+        <Sparkles :size="17" />
+        <div><strong>{{ checkedMessage }}</strong><p>{{ detail.moment?.cue }}</p></div>
+        <button type="button" class="text-button" @click="emit('memory')">查看长期记忆 <ArrowUpRight :size="14" /></button>
+      </section>
+
       <!-- Dual-Column Practice Studio -->
       <div class="practice-studio-grid">
         <!-- LEFT COLUMN: Statement + Submissions + Analysis History -->
@@ -999,6 +1079,12 @@ onUnmounted(() => {
                         {{ example.source === 'model' ? 'AI 拟最小用例（建议实跑核对）' : '公开题面样例' }}
                       </strong>
                       <button
+                        v-if="!demo && !detail.practice.finishedAt"
+                        type="button"
+                        class="button outline compact-btn"
+                        @click="stageExample({input: example.input, expected: example.expected, source: example.source === 'model' ? 'AI 拟例' : '题面样例'})"
+                      >带入复盘回想</button>
+                      <button
                         type="button"
                         class="button primary compact-btn"
                         @click="sendExampleToRunner(example)"
@@ -1115,6 +1201,8 @@ onUnmounted(() => {
                 :problem-url="detail.problem.url"
                 :ai-configured="aiConfigured"
                 :initial-open="true"
+                :allow-recall="!demo && !detail.practice.finishedAt"
+                @keep-example="stageExample({ ...$event, source: '对拍反例' })"
                 @send-to-runner="emit('send-to-runner', $event)"
               />
             </div>
@@ -1141,6 +1229,16 @@ onUnmounted(() => {
                 </span>
               </div>
 
+              <div v-if="!demo && detail.moment && ['new', 'repeated'].includes(detail.moment.result)" ref="caseAnchor">
+                <button v-if="!exampleVisible" type="button" class="button outline" @click="exampleVisible = true">
+                  {{ detail.moment.cause }} · {{ detail.moment.example ? '管理反例' : '存一个反例，明天再答' }}
+                </button>
+                <RecallExampleForm v-else :memory-id="detail.moment.key" :feedback-id="detail.moment.feedbackId"
+                  :code="detail.problem.code + ' · ' + detail.moment.cause" :example="detail.moment.example"
+                  :seed="pendingCase" :busy="busy" @updated="keptExample" @close="resetExample" />
+                <p v-if="caseMessage" role="status">{{ caseMessage }}</p>
+              </div>
+              <p v-else-if="pendingCase" class="notice">这次未关联到可回想的已确认错因，样例尚未保存。可在长期记忆中选择一条相关错因再添加。</p>
               <div v-if="detail.savedReview" class="analysis-card">
                 <div v-if="detail.savedReview.confirmedCause" class="analysis-section">
                   <h3>已确认错因</h3>
@@ -1196,10 +1294,14 @@ onUnmounted(() => {
                 </template>
               </div>
 
+              <div v-if="pendingCase" ref="caseAnchor" class="notice">
+                <p>已带入{{ pendingCase.source }}，尚未保存。请先在下方点选已确认的错因，完成复盘后可核对样例并存入明日回想。</p>
+                <button type="button" class="text-button" @click="resetExample">取消带入</button>
+              </div>
               <form class="practice-form" @submit.prevent="finish">
                 <label v-if="detail.practice.reviewClaimId" class="confirm-retest">
                   <input v-model="checkedTarget" type="checkbox" />
-                  我已经核对上次的易错点，本题没有再犯。到期后独立通过可获星果。
+                  我已经核对上次的易错点，本题没有再犯。只有到期后独立通过并确认核对，才计入复测。
                 </label>
                 <div class="review-two-col">
                   <div v-if="accepted" class="accepted-banner">
@@ -1226,7 +1328,7 @@ onUnmounted(() => {
                   </label>
                 </div>
 
-                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length" class="muted small-text">
+                <p v-if="detail.practice.analysisUsed || detail.practice.hints.length || detail.moment?.cue" class="muted small-text">
                   本页已记录使用过站内提示/分析，系统会自动区分独立完成与有帮助通过。
                 </p>
 
@@ -1853,4 +1955,16 @@ onUnmounted(() => {
     grid-template-columns: 1fr;
   }
 }
+</style>
+
+<style scoped>
+.recall-before {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  padding: 12px 16px; border-radius: 13px; border: 1px solid var(--border);
+  background: var(--surface-subtle); color: var(--ink-soft); font-size: 13.5px; line-height: 1.6;
+}
+.recall-before > div:first-of-type { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
+.recall-before strong { color: var(--ink); }
+.recall-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.recall-again { justify-self: start; align-self: flex-start; }
 </style>

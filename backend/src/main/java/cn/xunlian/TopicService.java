@@ -47,6 +47,9 @@ public class TopicService {
 
     public List<Topic> topics() { return topics; }
     public Set<String> names() { return Collections.unmodifiableSet(byName.keySet()); }
+    public boolean includes(String family, String tag) {
+        return included.getOrDefault(family, Set.of(family)).contains(tag);
+    }
     public boolean matches(Problem problem, String topic) {
         return problem.tags.stream().anyMatch(included.getOrDefault(topic, Set.of(topic))::contains);
     }

@@ -18,7 +18,10 @@ public class CoachMemory {
 
     private final CoachStore store;
 
-    public CoachMemory(MemoryStore memory, CoachStore store) {
+    private final TopicService topics;
+
+    public CoachMemory(MemoryStore memory, CoachStore store, TopicService topics) {
+        this.topics = topics;
         this.memory = memory;
         this.store = store;
     }
@@ -53,13 +56,18 @@ public class CoachMemory {
         String topic = problem == null ? "" : problem.tags.stream()
                 .filter(causeText::contains).max(Comparator.comparingInt(String::length))
                 .orElse(problem.tags.isEmpty() ? "" : problem.tags.get(0));
+        // On a scheduled retest the original tag can be the second or third tag of the new problem.
+        Observation target = f.reviewClaimId == null || problem == null ? null : memory.list(userId, false).stream()
+                .filter(o -> o.id.equals(f.reviewClaimId) && topics.matches(problem, o.topic)).findFirst().orElse(null);
         String label = topic.isEmpty() ? "近期" : "「" + topic + "」";
         List<String> tags = new ArrayList<>();
         for (Nlp.Cause cause : Nlp.causes(text)) {
             tags.add(cause.tag());
             String detail = "来自 " + (problem == null ? f.problemId : problem.code) + " 的复盘 · " + clamp(text, 100);
-            memory.linkExample(userId, f, problem, topic, cause.tag(), "error_pattern",
-                    label + "训练中容易在" + cause.tag() + "上出错", detail);
+            String causeTopic = target != null && target.cause.equals(cause.tag()) ? target.topic : topic;
+            String causeLabel = causeTopic.isEmpty() ? "近期" : "「" + causeTopic + "」";
+            memory.linkExample(userId, f, problem, causeTopic, cause.tag(), "error_pattern",
+                    causeLabel + "训练中容易在" + cause.tag() + "上出错", detail);
         }
         if (problem != null && f.minutes > 0 && "independent".equals(f.outcome) && f.minutes <= problem.minutes * 0.7) {
             memory.linkExample(userId, f, problem, topic, "", "strength", label + "题目可以明显快于预估时间独立完成",

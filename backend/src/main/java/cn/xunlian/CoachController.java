@@ -31,6 +31,7 @@ public class CoachController {
     private final LocalAiSettings aiSettings;
     private final CodeforcesClient cf;
     private final CoachMemory memory;
+    private final RecallCoach recall;
     private final MemoryStore memoryStore;
     private final ProfileModeler modeler;
     private final UtilityModeler utility;
@@ -44,7 +45,7 @@ public class CoachController {
 
     public CoachController(CoachStore store, Planner planner, AiCoach ai, CodeforcesClient cf,
                            TopicService topics, ProblemLibrary library,
-                           CoachMemory memory, MemoryStore memoryStore, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
+                           CoachMemory memory, MemoryStore memoryStore, RecallCoach recall, ProfileModeler modeler, UtilityModeler utility, CodeReviewer reviewer,
                            LocalAiSettings aiSettings, CodeWorkspaceService codeWorkspaces, LocalCodeFiles localFiles,
                            AssessmentService assessments, PlanTemplateStore templates, PetStore pets, RememberMeFilter logins) {
         this.store = store;
@@ -56,6 +57,7 @@ public class CoachController {
         this.library = library;
         this.memory = memory;
         this.memoryStore = memoryStore;
+        this.recall = recall;
         this.modeler = modeler;
         this.utility = utility;
         this.reviewer = reviewer;
@@ -719,7 +721,34 @@ public class CoachController {
     @GetMapping("/memory")
     public Map<String, Object> memory(HttpSession session) {
         long id = userId(session);
-        return Map.of("observations", memoryStore.list(id, false), "events", memoryStore.events(id, 12));
+        return memoryView(id);
+    }
+
+    private Map<String, Object> memoryView(long id) {
+        List<Observation> rows = memoryStore.list(id, false);
+        return Map.of("observations", rows, "events", memoryStore.events(id, 12), "recall", recall.deck(id, rows));
+    }
+
+    @PostMapping("/memory/recall/answer")
+    public RecallCoach.Receipt recallAnswer(@RequestBody RecallCoach.Answer answer, HttpSession session) {
+        return recall.submit(userId(session), answer);
+    }
+
+    public record RecallSetting(String key, String cue, Boolean paused) {}
+
+    @PatchMapping("/memory/recall/settings")
+    public RecallCoach.Deck recallSetting(@RequestBody RecallSetting body, HttpSession session) {
+        return recall.configure(userId(session), body.key(), new RecallCoach.Preference(body.cue(), body.paused()));
+    }
+
+    @PostMapping("/memory/recall/examples")
+    public RecallCoach.Deck saveRecallExample(@RequestBody RecallExamples.Draft draft, HttpSession session) {
+        return recall.keepExample(userId(session), draft);
+    }
+
+    @DeleteMapping("/memory/recall/examples/{id}")
+    public RecallCoach.Deck deleteRecallExample(@PathVariable String id, HttpSession session) {
+        return recall.removeExample(userId(session), id);
     }
 
     public record RetestRequest(long revision, boolean preview, String problemId, Integer day,
@@ -771,7 +800,7 @@ public class CoachController {
         String kind = body.kind() != null && MEMORY_KINDS.contains(body.kind()) ? body.kind() : "goal";
         Observation item = memoryStore.upsert(id, kind, body.statement().trim(), body.detail(), "manual", null, 1.0);
         memory.event(id, "memory", "手动补充观察：" + item.statement);
-        return Map.of("observations", memoryStore.list(id, false), "events", memoryStore.events(id, 12));
+        return memoryView(id);
     }
 
     @PatchMapping("/memory/{id}")
@@ -780,7 +809,7 @@ public class CoachController {
         if (body.statement() != null && body.statement().length() > 400) bad("观察内容最多 400 个字符");
         Observation item = memoryStore.correct(userId, id, body.statement(), body.active());
         memory.event(userId, "memory", (Boolean.FALSE.equals(body.active()) ? "停用观察：" : "更正观察：") + item.statement);
-        return Map.of("observations", memoryStore.list(userId, false), "events", memoryStore.events(userId, 12));
+        return memoryView(userId);
     }
 
     @DeleteMapping("/memory/{id}")

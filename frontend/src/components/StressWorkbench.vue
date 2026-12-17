@@ -28,10 +28,12 @@ const props = defineProps<{
   aiConfigured: boolean
   initialOpen?: boolean
   embedded?: boolean
+  allowRecall?: boolean
 }>()
 
 const emit = defineEmits<{
   'send-to-runner': [payload: CapturedProblem]
+  'keep-example': [value: Sample]
 }>()
 
 type Parts = { generator: string; reference: string; candidate: string }
@@ -725,6 +727,12 @@ function sendExampleToRunner() {
               >
                 <Copy :size="12" />复制输入
               </button>
+              <button
+                v-if="allowRecall && job.status === 'found' && job.example.input && job.example.expected"
+                type="button"
+                class="button outline compact-btn"
+                @click="emit('keep-example', { input: job.example.input, expected: job.example.expected })"
+              >带入复盘回想</button>
               <button
                 v-if="job.example.input"
                 type="button"

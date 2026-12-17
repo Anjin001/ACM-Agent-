@@ -277,7 +277,84 @@ export interface MemoryEvent {
   createdAt: string
 }
 
+export interface RecallExample {
+  id: string
+  code: string
+  createdOn: string
+}
+export interface ExampleSeed {
+  input: string
+  expected: string
+  source: string
+}
+export interface RecallCard {
+  input: string
+  key: string
+  token: string
+  skill: string
+  prompt: string
+  options: string[]
+  reason: string
+}
+
+export interface RecallResult {
+  exampleId?: string
+  input?: string
+  key: string
+  token: string
+  day: string
+  skill: string
+  prompt: string
+  picked: string
+  answer: string
+  explanation: string
+  confident: boolean
+  correct: boolean
+}
+
+export interface RecallTrack {
+  feedbackId: string
+  example: RecallExample | null
+  key: string
+  topic: string
+  cause: string
+  code: string
+  problemId: string
+  sourceDay: string
+  diagnostic: boolean
+  cue: string
+  suggested: string
+  paused: boolean
+  retired: boolean
+  dueOn: string
+  lastDay: string
+  lastState: 'sureRight' | 'unsureRight' | 'sureWrong' | 'unsureWrong' | ''
+  streak: number
+  validations: number
+  transfer: 'verified' | 'repeated' | 'assisted' | ''
+  transferCode: string
+}
+
+export interface RecallDeck {
+  day: string
+  done: number
+  limit: number
+  due: number
+  cards: RecallCard[]
+  recent: RecallResult[]
+  tracks: RecallTrack[]
+  stats: {
+    count: number
+    correct: number
+    confidentWrong: number
+    unsureRight: number
+    transferred: number
+    repeated: number
+  }
+}
+
 export interface MemoryPayload {
+  recall?: RecallDeck
   observations: Observation[]
   events: MemoryEvent[]
 }

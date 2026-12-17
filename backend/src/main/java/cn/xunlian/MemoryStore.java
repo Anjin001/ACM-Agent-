@@ -121,7 +121,31 @@ public class MemoryStore {
         o.weight = o.problemCount;
         if (!"error_pattern".equals(o.kind)) return;
         o.validations = checked.size();
-        o.reminder = switch(o.cause) {
+        o.reminder = checkFor(o.topic, o.cause, o.detail);
+        if (o.validations >= 2) { o.status = "stable"; return; }
+        o.dueOn = next.toString();
+        o.due = o.active && !next.isAfter(today);
+        o.status = o.validations > 0 ? "improving" : o.problemCount >= 2 ? "recurring" : "observing";
+    }
+
+    private static String checkFor(String topic, String cause, String detail) {
+        if ("实现".equals(cause) && detail != null && detail.matches("(?s).*(溢出|long long|爆 int|整数范围).*"))
+            return "先算最坏中间值，再检查乘法之前是否已转为足够宽的类型。";
+        if ("算法".equals(cause) || "边界".equals(cause) || "审题".equals(cause)) {
+            String specific = switch (topic) {
+                case "二分", "二分答案" -> "列出左右端的含义，用重复值、全不满足、全满足各推一次。";
+                case "计算几何", "凸包" -> "核对向量顺序，分别试一次共线、左转和右转。";
+                case "字符串", "KMP", "AC自动机" -> "试全相同字符与重叠匹配，手推最后一次失配。";
+                case "前缀和与差分", "线段树", "树状数组" -> "用单点区间和从首项开始的区间，核对两个端点。";
+                case "背包DP" -> "只留一件物品，把容量设为两倍，检查转移有没有重复取。";
+                case "并查集" -> "合并已经连通的两点，检查连通块数是否保持不变。";
+                case "最短路", "Dijkstra" -> "先查边权和不可达点，再考虑节点什么时候能定型。";
+                case "构造" -> "写出构造后一定成立的条件，再找一个最小的失败输入。";
+                default -> "";
+            };
+            if (!specific.isEmpty()) return specific;
+        }
+        return switch(cause) {
             case "边界" -> "手推最小输入、重复值和最后一个位置。";
             case "实现" -> "连跑两组数据，检查初始化、数组长度和整数范围。";
             case "审题" -> "圈出比较符号、输入组数和数据范围。";
@@ -129,10 +153,6 @@ public class MemoryStore {
             case "时间" -> "先定换题时间，再写出能拿到的部分分。";
             default -> "先写状态与不变量，再用一个小样例验证。";
         };
-        if (o.validations >= 2) { o.status = "stable"; return; }
-        o.dueOn = next.toString();
-        o.due = o.active && !next.isAfter(today);
-        o.status = o.validations > 0 ? "improving" : o.problemCount >= 2 ? "recurring" : "observing";
     }
 
     boolean beginImport(long user) {
@@ -248,7 +268,13 @@ public class MemoryStore {
         return list(userId, false).stream().filter(item -> item.id.equals(id)).findFirst().orElseThrow();
     }
 
+    @org.springframework.transaction.annotation.Transactional
     public void remove(long userId, String id) {
+        if (db.queryForObject("SELECT COUNT(*) FROM observations WHERE user_id=? AND id=?", Integer.class, userId, id) == 0)
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "这条观察已不存在");
+        db.update("DELETE FROM recall_examples WHERE user_id=? AND observation_id=?", userId, id);
+        db.update("DELETE FROM recall_attempts WHERE user_id=? AND item_key=?", userId, id);
+        db.update("DELETE FROM recall_preferences WHERE user_id=? AND item_key=?", userId, id);
         db.update("DELETE FROM coach_evidence WHERE user_id=? AND observation_id=?", userId, id);
         db.update("DELETE FROM coach_claims WHERE user_id=? AND observation_id=?", userId, id);
         db.update("DELETE FROM observations WHERE id=? AND user_id=?", id, userId);

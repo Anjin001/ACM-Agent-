@@ -23,7 +23,7 @@ const emit = defineEmits<{
 }>()
 const question = defineModel<string>('instruction', { required: true })
 const associate = ref(false)
-const draftHints = ['我的最近几次失误有什么共性？', '根据我的 CF 记录，我该从多少分练起？', '这周只练字符串，每天 60 分钟']
+const draftHints = ['我的最近几次失误有什么共性？', '哪些我以为会了，换题还会再犯？', '根据我的 CF 记录，我该从多少分练起？', '这周只练字符串，每天 60 分钟']
 
 interface WorkspaceReport {
   id: string

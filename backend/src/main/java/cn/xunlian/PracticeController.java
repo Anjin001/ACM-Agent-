@@ -17,14 +17,16 @@ public class PracticeController {
     private static final int REPORT_HISTORY_LIMIT = 10;
     private final CoachStore store;
     private final CoachMemory memory;
+    private final RecallCoach recall;
     private final PetStore pets;
     private final CodeReviewer reviewer;
     private final AiCoach ai;
     private final PracticeProblemContext problemContext;
 
-    public PracticeController(CoachStore store, CoachMemory memory, CodeReviewer reviewer, AiCoach ai, PracticeProblemContext problemContext, PetStore pets) {
+    public PracticeController(CoachStore store, CoachMemory memory, RecallCoach recall, CodeReviewer reviewer, AiCoach ai, PracticeProblemContext problemContext, PetStore pets) {
         this.store = store;
         this.memory = memory;
+        this.recall = recall;
         this.pets = pets;
         this.reviewer = reviewer;
         this.ai = ai;
@@ -34,7 +36,7 @@ public class PracticeController {
     public static class Practice {
         public String taskId, problemId, title, reason, handle, feedbackId, verdict, source, assistance;
         public int plannedMinutes;
-        public String reviewClaimId;
+        public String reviewClaimId, shownRecallKey;
         public boolean analysisUsed;
         public long startedAt;
         public Long finishedAt, reviewAdviceAt;
@@ -58,7 +60,8 @@ public class PracticeController {
                            String nextCheck, List<AnalysisFinding> findings, String reportId, View view,
                            PracticeVerification.Check verification) {}
     public record SavedReview(String mistakeNote, String nextCheck, String confirmedCause) {}
-    public record View(Practice practice, Problem problem, List<Submission> submissions, boolean canSync, SavedReview savedReview) {}
+    public record View(Practice practice, Problem problem, List<Submission> submissions, boolean canSync, SavedReview savedReview,
+                       RecallCoach.Moment moment) {}
 
     @PostMapping
     @Transactional
@@ -128,6 +131,27 @@ public class PracticeController {
         long user = user(session);
         Workspace w = store.snapshot(user).workspace();
         return view(user, w, require(w, id));
+    }
+
+    public record Reveal(String key) {}
+
+    @PostMapping("/{id}/recall")
+    @Transactional
+    public View reveal(@PathVariable String id, @RequestBody Reveal input, HttpSession session) {
+        long user = user(session);
+        Snapshot snap = store.snapshot(user);
+        Workspace w = snap.workspace();
+        Practice p = require(w, id);
+        if (p.finishedAt != null) throw error(HttpStatus.CONFLICT, "练习已结束");
+        Problem problem = store.problem(p.problemId);
+        RecallCoach.Moment moment = recall.practice(user, problem, p);
+        if (moment == null || !moment.key().equals(input.key())) throw error(HttpStatus.CONFLICT, "自检项已变化，请刷新陪练");
+        if (!moment.key().equals(p.shownRecallKey)) {
+            p.shownRecallKey = moment.key();
+            memory.recordHelp(user, w, problem, "recall");
+            store.save(user, snap.revision(), w);
+        }
+        return view(user, w, p);
     }
 
     @PostMapping("/{id}/hints")
@@ -432,7 +456,8 @@ public class PracticeController {
         SavedReview saved = p.feedbackId == null ? null : w.feedback.stream()
                 .filter(f -> p.feedbackId.equals(f.id)).findFirst()
                 .map(f -> new SavedReview(f.mistakeNote, f.note, f.confirmedCause)).orElse(null);
-        return new View(p, store.problem(p.problemId), submissions(user, w, p), canSync(w, p), saved);
+        Problem problem = store.problem(p.problemId);
+        return new View(p, problem, submissions(user, w, p), canSync(w, p), saved, recall.practice(user, problem, p));
     }
 
     private boolean canSync(Workspace w, Practice p) {

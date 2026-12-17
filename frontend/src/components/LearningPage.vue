@@ -27,7 +27,7 @@ interface Challenge {
   fixes: string[]
 }
 const props = defineProps<{ state: AppState; embedded?: boolean }>()
-const emit = defineEmits<{ update: [state: AppState]; route: [names: string[]] }>()
+const emit = defineEmits<{ update: [state: AppState]; route: [names: string[]]; memory: [] }>()
 const catalog = ref<{ questions: Question[]; challenges: Challenge[] }>({
   questions: [],
   challenges: [],
@@ -253,6 +253,10 @@ function verify() {
       <div class="tag-list">
         <span v-for="name in result.suggestedTopics" :key="name" class="tag">{{ name }}</span>
       </div>
+      <div v-if="result.items.some(item => !item.correct || item.hintLevel > 0)" class="diagnostic-recall">
+        <p>有 {{ result.items.filter(item => !item.correct || item.hintLevel > 0).length }} 道题答错或看过提示。教练会换个问法，独立答对原诊断题后停止提醒。</p>
+        <button type="button" class="text-button" @click="emit('memory')">去今日回想 <ArrowRight :size="14" /></button>
+      </div>
       <button class="button outline" @click="emit('route', result.suggestedTopics)">
         根据诊断设置训练专题</button
       ><button class="text-button" @click="switchRoute(route)">开始新一轮作答</button>
@@ -342,3 +346,8 @@ function verify() {
     </div>
   </section>
 </template>
+
+<style scoped>
+.diagnostic-recall { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:12px 0; }
+.diagnostic-recall p { margin:0; }
+</style>

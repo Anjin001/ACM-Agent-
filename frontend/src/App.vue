@@ -48,6 +48,7 @@ import TaskList from './components/TaskList.vue'
 import AbilityAssessment from './components/AbilityAssessment.vue'
 import LearningPage from './components/LearningPage.vue'
 import MemoryPanel from './components/MemoryPanel.vue'
+import RecallPanel from './components/RecallPanel.vue'
 import CoachSchedule from './components/CoachSchedule.vue'
 import { outcomeLabel } from './utils/review'
 import CodeWorkspace from './components/CodeWorkspace.vue'
@@ -75,8 +76,8 @@ import type {
   SyncJob,
   Problem,
   ProfileModel,
-  Observation,
-  MemoryEvent,
+  MemoryPayload,
+  RecallDeck,
   PlanTemplate,
   TemplateIntent,
   UpsolvingItem,
@@ -288,7 +289,7 @@ watch(
   { flush: 'sync' },
 )
 
-const memoryData = ref<{ observations: Observation[]; events: MemoryEvent[] }>({
+const memoryData = ref<MemoryPayload>({
   observations: [],
   events: [],
 })
@@ -710,7 +711,7 @@ async function loadMemory() {
   const request = ++memoryRequest
   memoryBusy.value = 'memory'
   try {
-    const data = await api<{ observations: Observation[]; events: MemoryEvent[] }>('/memory')
+    const data = await api<MemoryPayload>('/memory')
     if (request !== memoryRequest) return
     memoryData.value = data
     memoryLoaded.value = true
@@ -720,12 +721,15 @@ async function loadMemory() {
     if (request === memoryRequest) memoryBusy.value = ''
   }
 }
+function receiveRecall(deck: RecallDeck) {
+  memoryData.value.recall = deck
+}
 function correctMemory(id: string, statement: string | undefined, active: boolean) {
   act('memory', async () => {
     memoryRequest++
     memoryBusy.value = ''
     stalePlan.value = !!workspace.value?.proposal
-    memoryData.value = await api<{ observations: Observation[]; events: MemoryEvent[] }>(
+    memoryData.value = await api<MemoryPayload>(
       `/memory/${id}`,
       'PATCH',
       { statement, active },
@@ -751,7 +755,7 @@ function addMemory(kind: string, statement: string) {
     memoryRequest++
     memoryBusy.value = ''
     stalePlan.value = !!workspace.value?.proposal
-    memoryData.value = await api<{ observations: Observation[]; events: MemoryEvent[] }>(
+    memoryData.value = await api<MemoryPayload>(
       '/memory',
       'POST',
       { kind, statement },
@@ -1149,6 +1153,7 @@ function openRunnerWithProblem(payload: CapturedProblem) {
 }
 function handleLearningUpdate(next: AppState) {
   adopt(next, false)
+  void loadMemory()
   void loadProfileModel()
 }
 const showOnboarding = computed(
@@ -1753,12 +1758,15 @@ onUnmounted(() => {
           <section class="memory-ribbon" aria-label="教练提醒">
             <div><Sparkles :size="17" /><strong>{{ nextCheck ? '换题复测' : '教练记忆' }}</strong>
               <span v-if="nextCheck">{{ nextCheck.topic }} · {{ nextCheck.cause }}，已在 {{ nextCheck.problemCount }} 道题中出现</span>
+              <span v-else-if="memoryData.recall?.cards.length">{{ memoryData.recall.cards[0].reason }} · 试试 {{ memoryData.recall.cards[0].skill }}</span>
               <span v-else-if="topRecurringMistake">{{ topRecurringMistake.reminder }}</span>
               <span v-else>{{ activeMemories.length }} 条有效记录 · 完成复盘后，可以更正教练的判断。</span>
             </div>
             <div>
               <button v-if="nextCheck" class="text-button" :disabled="!!busy" @click="scheduleRetest(nextCheck.id)">安排复测</button>
-              <button class="text-button" @click="openCoach('memory')">查看记忆 <ArrowRight :size="13" /></button>
+              <button class="text-button" @click="openCoach('memory')">
+                {{ memoryData.recall?.cards.length ? '今日回想 · ' + memoryData.recall.cards.length + ' 张' : '查看记忆' }} <ArrowRight :size="13" />
+              </button>
             </div>
           </section>
 
@@ -2124,6 +2132,7 @@ onUnmounted(() => {
                 embedded
                 :state="state"
                 @update="handleLearningUpdate"
+                @memory="openCoach('memory')"
                 @route="setTopics"
               />
             </template>
@@ -2163,6 +2172,10 @@ onUnmounted(() => {
               @preview="propose" @discard="dismissDraft" @accept="acceptProposal" @undo="undo" @practice="openPractice"
               @settings="openDrawer('settings')" />
           </div>
+          <RecallPanel v-if="coachTab === 'memory' && memoryData.recall" :key="'recall-' + state.username"
+            :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
+            :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
+            @retest="scheduleRetest" @learn="abilityTab = 'learning'; switchView('ability')" />
           <MemoryPanel v-if="coachTab === 'memory'" :key="state.username"
             :observations="memoryData.observations" :events="memoryData.events"
             :scheduled="scheduledChecks" :busy="memoryBusy || busy"
@@ -2229,12 +2242,14 @@ onUnmounted(() => {
           :key="state.username + ':' + practiceTaskId"
           :username="state.username"
           :task-id="practiceTaskId"
+          :demo="state.demo"
           :ai-configured="state.aiConfigured"
           :sync-status="syncJob.status"
           :open-stress="showStressOnEnter"
           @back="switchView('home')"
           @sync="syncCf('incremental')"
           @saved="refreshPracticeState"
+          @memory="openCoach('memory')"
           @practice="enterPractice"
           @send-to-runner="openRunnerWithProblem"
         />

@@ -120,6 +120,34 @@ CREATE TABLE IF NOT EXISTS coach_evidence (
     PRIMARY KEY(user_id, feedback_id, observation_id),
     FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
 );
+-- One first answer per local day. Sources are observation IDs or diagnostic question IDs.
+CREATE TABLE IF NOT EXISTS recall_attempts (
+    user_id BIGINT NOT NULL,
+    item_key VARCHAR(100) NOT NULL,
+    attempt_day VARCHAR(10) NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(user_id, item_key, attempt_day),
+    FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+-- Only the learner can confirm an example. Do not copy its payload into plans or model prompts.
+CREATE TABLE IF NOT EXISTS recall_examples (
+    user_id BIGINT NOT NULL,
+    observation_id VARCHAR(40) NOT NULL,
+    id VARCHAR(40) NOT NULL,
+    feedback_id VARCHAR(60) NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY(user_id, observation_id),
+    UNIQUE(user_id, id),
+    FOREIGN KEY(observation_id) REFERENCES observations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS recall_preferences (
+    user_id BIGINT NOT NULL,
+    item_key VARCHAR(100) NOT NULL,
+    cue VARCHAR(120) NOT NULL,
+    paused INTEGER NOT NULL,
+    PRIMARY KEY(user_id, item_key),
+    FOREIGN KEY(user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS coaching_help (
     user_id BIGINT NOT NULL,
     task_id VARCHAR(60) NOT NULL,
