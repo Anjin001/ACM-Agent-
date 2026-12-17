@@ -45,6 +45,18 @@ public class CoachMemory {
         memory.syncProfile(userId, "constraint", handle.isEmpty() ? "" : "CF handle 关联：" + handle, "用于同步公开提交记录");
     }
 
+    /** Reuse the evidence pipeline, without adding a scored feedback row or a validation. */
+    @Transactional
+    public void observeProblemNote(long userId, ProblemNote note, Problem problem) {
+        Feedback source = new Feedback();
+        source.id = note.id();
+        source.problemId = problem.id;
+        source.createdAt = note.createdAt();
+        source.confirmedTopic = note.topic();
+        source.confirmedCause = note.text();
+        observeFeedback(userId, source, problem);
+    }
+
     @Transactional
     public List<String> observeFeedback(long userId, Feedback f, Problem problem) {
         var previous = memory.detach(userId, f.id);
@@ -66,7 +78,8 @@ public class CoachMemory {
         List<String> tags = new ArrayList<>();
         for (Nlp.Cause cause : Nlp.causes(text)) {
             tags.add(cause.tag());
-            String detail = "来自 " + (problem == null ? f.problemId : problem.code) + " 的复盘 · " + clamp(text, 100);
+            String detail = "来自 " + (problem == null ? f.problemId : problem.code)
+                    + (f.id.startsWith("note-") ? " 的卡点 · " : " 的复盘 · ") + clamp(text, 100);
             String causeTopic = target != null && target.cause.equals(cause.tag()) ? target.topic : topic;
             String causeLabel = causeTopic.isEmpty() ? "近期" : "「" + causeTopic + "」";
             memory.linkExample(userId, f, problem, causeTopic, cause.tag(), "error_pattern",

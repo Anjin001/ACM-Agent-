@@ -403,11 +403,14 @@ public class CodeWorkspaceService {
         boolean askingRecall = question.matches("(?s).*(回想|记住了|记牢|还记得吗|以为会|以为懂|能用上|自信误判|有把握|换题验证|换题复测|学会了吗|还会再犯|复发).*");
         if (!recallEvidence.facts().isEmpty()) trace.add("核对首答把握程度与换题证据 · " + recallEvidence.facts().size() + " 项");
         String answer = askingRecall ? recallEvidence.localReply() : rulesReply(account, workspace, cf, report, question, recent);
-        if (linked != null) {
+        boolean practiceReview = linked != null && (question.startsWith("帮我复盘") || (!askingRecall && question.contains("复盘")));
+        if (practiceReview) {
+            answer = practiceReply(account.id(), workspace, linked, recent, question, trace);
+        } else if (linked != null) {
             answer = "这道 " + linked.code + " 可以从" + String.join("、", linked.tags) + "入手。"
                     + "先列最小样例，再根据数据范围推算可接受的复杂度。你是卡在思路、实现还是验证？";
         }
-        if (!askingRecall && !remembered.isEmpty() && (linked != null || question.matches("(?s).*(我说过|你记得|记忆|你了解|提到过).*")))
+        if (!practiceReview && !askingRecall && !remembered.isEmpty() && (linked != null || question.matches("(?s).*(我说过|你记得|记忆|你了解|提到过).*")))
             answer += "\n结合之前的记录 · " + remembered.get(0);
         if (input.useModel()) {
             JsonNode reply = ai.workspaceReply(account, """
@@ -468,6 +471,41 @@ public class CodeWorkspaceService {
             else update(account.id(), updated, updated.id, expectedRevision);
         });
         return report;
+    }
+
+    // A topic can span many tasks. For a one-problem review, use only that task's active
+    // examples. A superseded note or a different problem's latest reminder can be misleading.
+    private String practiceReply(long user, Workspace w, Problem p, List<Feedback> visible, String question, List<String> trace) {
+        ProblemNote note = w.problemNotes.get(p.id);
+        Feedback review = visible.stream().filter(f -> p.id.equals(f.problemId)).reduce((a, b) -> b).orElse(null);
+        String source = note != null ? note.id() : review == null ? null : review.id;
+        String start = p.code + (review != null && review.minutes > 0 ? " 上次复盘记录了 " + review.minutes + " 分钟。" : "。");
+        if (note != null && note.sample() != null) {
+            trace.add("本题有自存样例，未读取输入输出作为模型上下文");
+            return start + "从画像把你保存的出错样例送到本地对拍台，用修改后的代码重跑。"
+                    + "若输出仍有差异，先缩短输入，每次只删一个元素并保持输入合法，直到找到能复现问题的最小规模。"
+                    + "如果已经一致，再把关键条件改到临界值两侧各试一次。";
+        }
+        if (source != null) {
+            for (Observation o : memory.list(user, true)) {
+                if (!"error_pattern".equals(o.kind) || o.cause.isBlank()) continue;
+                for (MemoryEvidence e : o.evidence) {
+                    if (!"example".equals(e.role()) || !p.id.equals(e.problemId()) || !source.equals(e.feedbackId())) continue;
+                    trace.add("核对本题" + (note == null ? "复盘" : "卡点") + " · " + o.cause);
+                    return start + "先核对你记录的" + o.cause + "问题。" + MemoryStore.checkFor(o.topic, o.cause, e.detail())
+                            + " 把这一步的预期值和实际值发给我，我们再定位第一处差异。";
+                }
+            }
+        }
+        if (note == null && review != null && review.confirmedCause != null && review.note != null && !review.note.isBlank()) {
+            trace.add("核对本题复盘中的检查清单");
+            return start + "按你上次写的检查清单试一次。「" + clip(review.note, 240) + "」这次在哪一步和预期不同？";
+        }
+        String topic = p.tags.isEmpty() ? "" : p.tags.get(0);
+        String next = question.contains("TLE") ? "用最大输入估算循环次数，再统计最内层实际执行了几次。"
+                : question.contains("RE →") || question.contains("RE。") ? "用最小合法输入复现崩溃，逐项检查数组下标和除数。"
+                : MemoryStore.checkFor(topic, "算法", "");
+        return start + "目前还不能确定出错原因。" + next + " 你能给一组最小输入、期望输出和程序实际输出吗？";
     }
 
     /** 规则教练的本地回复：识别专题关键词，结合 CF 通过题与站内复盘给出针对性回答。 */

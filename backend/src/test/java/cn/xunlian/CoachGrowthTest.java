@@ -170,6 +170,222 @@ class CoachGrowthTest {
 
 
     @Test
+    void practicalProfileSeparatesJudgmentsFromDiagnosisAndIsolatesHandles() throws Exception {
+        Student u = student(), other = student();
+        settings(u, 1900, 120, "FixtureCoach");
+        settings(other, 1800, 60, "FixtureCoach");
+        var runs = new ArrayList<>(List.of(
+                new Submission(3, "CF-706-B", "OK", 103),
+                new Submission(1, "CF-706-B", "WRONG_ANSWER", 102),
+                new Submission(2, "CF-706-B", "TIME_LIMIT_EXCEEDED", 102),
+                new Submission(4, "CF-706-B", "RUNTIME_ERROR", 104),
+                new Submission(5, "CF-474-B", "TESTING", 105),
+                new Submission(6, "CF-363-B", "OK", 110),
+                new Submission(7, "CF-279-B", "SKIPPED", 111)));
+        for (int i = 0; i < 22; i++) runs.add(new Submission(10 + i, "CF-1251-F", "WRONG_ANSWER", 120 + i));
+        store.saveSync(u.id, "FixtureCoach", runs, synced());
+        var profile = request(u.session, get("/api/profile/practice"), null, 200);
+        var attempts = profile.get("attempts");
+        assertThat(attempts).hasSize(3);
+        assertThat(attempts.at("/0/problem/code").asText()).isEqualTo("1251F");
+        assertThat(attempts.at("/0/errors").asInt()).isEqualTo(22);
+        assertThat(attempts.at("/0/trail")).hasSize(12);
+        assertThat(attempts.at("/0/accepted").asBoolean()).isFalse();
+        assertThat(attempts.at("/1/errors").asInt()).isZero();
+        assertThat(attempts.at("/2/trail").toString()).isEqualTo(json.writeValueAsString(List.of("WRONG_ANSWER","TIME_LIMIT_EXCEEDED","OK")));
+        assertThat(attempts.at("/2/errors").asInt()).isEqualTo(2);
+        assertThat(attempts.at("/2/accepted").asBoolean()).isTrue();
+        assertThat(profile.hasNonNull("code")).isFalse();
+        note(u, "CF-474-B", "边界", "", 400);
+        assertThat(request(u.session,get("/api/profile/practice?problemId=CF-474-B"),null,200).path("attempts")).isEmpty();
+        assertThat(request(other.session,get("/api/profile/practice?problemId=CF-706-B"),null,200).path("attempts")).isEmpty();
+        assertThat(deck(u).get("tracks")).isEmpty();
+        assertThat(request(other.session, get("/api/profile/practice"), null, 200).get("attempts")).isEmpty();
+        settings(u, 1800, 60, "ChangedHandle");
+        assertThat(request(u.session, get("/api/profile/practice"), null, 200).get("attempts")).isEmpty();
+    }
+
+    @Test
+    void pagingKeepsCompleteAttemptHistoryAndIgnoresPendingVerdicts() throws Exception {
+        Student u = student();
+        settings(u, 1800, 120, "FixtureCoach");
+        var rows = new ArrayList<Submission>();
+        for (int i = 1; i <= 32; i++) rows.add(new Submission(i,"CF-" + i + "-A","WRONG_ANSWER",100+i));
+        for (int i = 33; i <= 95; i++) rows.add(new Submission(i,"CF-" + i + "-A","PENDING",150+i));
+        rows.add(new Submission(100,"CF-1-A","OK",140));
+        store.saveSync(u.id, "FixtureCoach", rows, synced());
+        String path = "/api/profile/practice";
+        var first = request(u.session, get(path), null, 200).path("attempts");
+        var rest = request(u.session, get(path + "?offset=30"), null, 200).path("attempts");
+        assertThat(first).hasSize(30);
+        assertThat(first.at("/0/problemId").asText()).isEqualTo("CF-1-A");
+        assertThat(first.at("/0/errors").asInt()).isEqualTo(1);
+        assertThat(rest).hasSize(2);
+        assertThat(rest.at("/0/problemId").asText()).isEqualTo("CF-3-A");
+        assertThat(rest.at("/1/problemId").asText()).isEqualTo("CF-2-A");
+        var old = request(u.session, get(path + "?problemId=CF-2-A"), null, 200);
+        assertThat(old.path("attempts")).hasSize(1);
+        assertThat(old.at("/attempts/0/problemId").asText()).isEqualTo("CF-2-A");
+        assertThat(old.hasNonNull("code")).isFalse();
+        request(u.session, get(path + "?problemId=invalid"), null, 400);
+        request(u.session, get(path + "?problemId=CF-2-A&offset=30"), null, 400);
+        request(u.session, get(path + "?offset=-1"), null, 400);
+    }
+
+    private JsonNode note(Student u, String problem, String text, String topic, int expected) throws Exception {
+        return request(u.session, put("/api/profile/practice/note"), Map.of("revision",store.snapshot(u.id).revision(),
+                "problemId", problem, "text", text, "topic", topic), expected);
+    }
+
+    @Test
+    void oneLineAnnotationCanBeCorrectedWithoutAddingASolveOrChangingOriginalReview() throws Exception {
+        Student u = student(), other = student();
+        settings(u, 1900, 120, "FixtureCoach");
+        store.saveSync(u.id, "FixtureCoach", List.of(new Submission(20,"CF-706-B","WRONG_ANSWER",200)), synced());
+        var before = store.snapshot(u.id);
+        var rewards = pets.view(u.id);
+        note(other, "CF-706-B", "边界", "", 400);
+        note(u, "CF-706-B", "边界", "凸包", 400);
+        note(u, "CF-706-B", "x".repeat(401), "二分", 400);
+        note(u, "CF-706-B", "  ", "", 400);
+        var state = note(u, "CF-706-B", "等于预算的那一件没算进去", "二分", 200);
+        var id = state.at("/workspace/problemNotes/CF-706-B/id").asText();
+        assertThat(id).startsWith("note-");
+        assertThat(state.at("/workspace/feedback")).isEmpty();
+        assertThat(state.get("solvedIds")).isEmpty();
+        var first = claim(u, "边界");
+        assertThat(first.problemCount).isOne();
+        assertThat(first.evidence.get(0).feedbackId()).isEqualTo(id);
+        assertThat(first.reminder).contains("[2, 3, 3, 5]");
+        assertThat(deck(u).get("tracks")).hasSize(1);
+        request(u.session, put("/api/profile/practice/note"), Map.of("revision",before.revision(),
+                "problemId","CF-706-B","text","越界"), 409);
+        assertThat(claim(u, "边界").detail).contains("等于预算");
+        note(u, "CF-706-B", "lower_bound 和 upper_bound 用反了", "二分", 200);
+        var corrected = claim(u, "边界");
+        assertThat(corrected.practiceCount).isOne();
+        assertThat(corrected.evidence.get(0).createdAt()).isEqualTo(first.evidence.get(0).createdAt());
+        assertThat(corrected.detail).contains("用反了").doesNotContain("等于预算");
+        var unique = note(u, "CF-706-B", "排序之前把询问顺序改了", "", 200);
+        assertThat(unique.at("/workspace/problemNotes/CF-706-B/text").asText()).contains("询问顺序");
+        assertThat(deck(u).get("tracks")).isEmpty();
+        assertThat(request(u.session, get("/api/profile/model"), null, 200).path("samples").asInt()).isZero();
+        assertThat(pets.view(u.id)).isEqualTo(rewards);
+        assertThat(request(other.session, get("/api/state"), null, 200).at("/workspace/problemNotes")).isEmpty();
+        var deleted = note(u, "CF-706-B", "", "", 200);
+        assertThat(deleted.at("/workspace/problemNotes")).isEmpty();
+        assertThat(deleted.at("/workspace/plan").isNull()).isTrue();
+    }
+
+    @Test
+    void debuggingSampleKeepsWhitespaceAndStaysOutOfCoachAndScoring() throws Exception {
+        Student u = student(), other = student();
+        String id = "CF-706-B", route = "/api/profile/practice/note";
+        request(u.session,post("/api/practice/revisit"),Map.of("problemId",id),200);
+        var state = store.snapshot(u.id);
+        var data = new HashMap<String,Object>();
+        data.put("problemId",id);
+        data.put("revision",state.revision());
+        data.put("sample",Map.of("input","test","expected"," "));
+        request(u.session,put(route),data,400);
+        data.put("sample",Map.of("input","x".repeat(4097),"expected","3"));
+        request(u.session,put(route),data,400);
+        String sample = "4\n2  3 3 5\n1\n3\n";
+        data.put("sample",Map.of("input",sample,"expected","3\n","actual","PRIVATE_SAMPLE_45"));
+        var saved = request(u.session,put(route),data,200);
+        assertThat(saved.at("/workspace/problemNotes/CF-706-B/sample/input").asText()).isEqualTo(sample);
+        assertThat(saved.at("/workspace/problemNotes/CF-706-B/sample/actual").asText()).isEqualTo("PRIVATE_SAMPLE_45");
+        assertThat(saved.at("/workspace/feedback")).isEmpty();
+        assertThat(request(other.session,get("/api/state"),null,200).at("/workspace/problemNotes")).isEmpty();
+        assertThat(request(u.session,get("/api/profile/model"),null,200).get("samples").asInt()).isZero();
+        assertThat(request(u.session,get("/api/memory"),null,200).toString()).doesNotContain("PRIVATE_SAMPLE_45");
+        assertThat(deck(u).path("tracks")).isEmpty();
+        var reply = request(u.session,post("/api/code/workspace/chat"),Map.of("question","帮我复盘 706B"),200);
+        assertThat(reply.at("/messages/1/text").asText()).contains("本地对拍台").doesNotContain("PRIVATE_SAMPLE_45");
+        data.put("revision",store.snapshot(u.id).revision());
+        data.put("text","漏算等于预算的情况");
+        request(u.session,put(route),data,200);
+        var claim = claim(u,"边界");
+        assertThat(claim.problemCount).isOne();
+        data.put("revision",store.snapshot(u.id).revision());
+        data.put("sample",Map.of("input","1\n3\n1\n3","expected","1"));
+        request(u.session,put(route),data,200);
+        assertThat(claim(u,"边界").updatedAt).isEqualTo(claim.updatedAt);
+        assertThat(claim(u,"边界").practiceCount).isOne();
+        assertThat(note(u,id,"","",200).at("/workspace/problemNotes")).isEmpty();
+        assertThat(deck(u).path("tracks")).isEmpty();
+    }
+
+    @Test
+    void practiceQuestionUsesOnlyTheCurrentProblemsActiveEvidence() throws Exception {
+        Student u = student();
+        settings(u, 1900, 120, "FixtureCoach");
+        store.saveSync(u.id, "FixtureCoach", List.of(new Submission(20,"CF-706-B","WRONG_ANSWER",200)), synced());
+        note(u, "CF-706-B", "lower_bound 和 upper_bound 用反了", "二分", 200);
+        String path = "/api/code/workspace/chat";
+        String question = "帮我复盘 706B。判题记录为 WA。";
+        var reply = request(u.session, post(path), Map.of("question",question), 200);
+        assertThat(reply.at("/messages/1/text").asText()).contains("706B", "[2, 3, 3, 5]", "预期值");
+        assertThat(reply.at("/messages/1/evidenceUsed").toString()).contains("核对本题卡点");
+        request(u.session,patch("/api/memory/" + claim(u,"边界").id),Map.of("active",false),200);
+        var after = request(u.session,post(path),Map.of("question",question,"workspaceId",reply.get("id").asText(),
+                "revision",reply.get("revision").asLong()),200);
+        assertThat(after.at("/messages/3/text").asText()).contains("还不能确定").doesNotContain("[2, 3, 3, 5]", "用反了");
+        note(u, "CF-706-B", "忘了开 long long，整数溢出", "二分", 200);
+        var edited = request(u.session, post(path), Map.of("question",question,"workspaceId",after.get("id").asText(),
+                "revision",after.get("revision").asLong()),200);
+        assertThat(edited.at("/messages/5/text").asText()).contains("最坏中间值").doesNotContain("[2, 3, 3, 5]");
+        var other = student();
+        assertThat(request(other.session,post(path),Map.of("question",question),200).at("/messages/1/text").asText())
+                .contains("还不能确定").doesNotContain("最坏中间值", "[2, 3, 3, 5]");
+    }
+
+    @Test
+    void revisitUsesOneOpenSessionAndDoesNotInheritPastResultsOrReplaceThePlan() throws Exception {
+        Student u = student();
+        settings(u, 1900, 120, "");
+        String path = "/api/practice/revisit";
+        request(u.session, post(path), Map.of("problemId","garbage"), 404);
+        var p = Map.of("problemId", "CF-1251-F");
+        var start = request(u.session, post(path), p, 200).get("practice");
+        var sessionId = start.get("taskId").asText();
+        assertThat(request(u.session, post(path), p, 200).at("/practice/taskId").asText()).isEqualTo(sessionId);
+        assertThat(store.snapshot(u.id).workspace().plan).isNull();
+        var body = Map.of("result","not_passed","externalHelp","none","minutes",25,
+                "confirmedCause","漏了补零后的最高项","confirmedTopic","多项式与FFT");
+        request(u.session, post("/api/practice/" + sessionId + "/finish"), body, 200);
+        var again = request(u.session, post(path), p, 200);
+        assertThat(again.at("/practice/taskId").asText()).isNotEqualTo(sessionId);
+        assertThat(again.at("/practice/finishedAt").isNull()).isTrue();
+        assertThat(again.at("/practice/hints")).isEmpty();
+        assertThat(again.at("/submissions")).isEmpty();
+        assertThat(again.at("/practice/reviewClaimId").isNull()).isTrue();
+        note(u,"CF-1251-F","忘了开 long long，整数溢出","多项式与FFT",200);
+        assertThat(request(u.session,get("/api/practice/" + sessionId),null,200)
+                .at("/savedReview/confirmedCause").asText()).isEqualTo("漏了补零后的最高项");
+        assertThat(store.snapshot(u.id).workspace().feedback).hasSize(1);
+        Task task = add(u, "CF-706-B");
+        var planned = request(u.session, post(path), Map.of("problemId", task.problemId), 200);
+        assertThat(planned.at("/practice/taskId").asText()).isEqualTo(task.id);
+    }
+
+    @Test
+    void codeCluesNeverExposeChatHistorySourceOrUnrelatedTopicMatches() {
+        var report = new CodeWorkspaceService.Report();
+        report.folder = "training";
+        report.scannedFiles = 1005;
+        report.messages.add(new CodeWorkspaceService.Message("user", "CHAT_MARKER", "", false, List.of()));
+        report.evidence.add(new CodeWorkspaceService.Evidence("二分", "a.cpp", 3, "出现相关实现线索"));
+        report.evidence.add(new CodeWorkspaceService.Evidence("边界", "b.cpp", 11, "中点计算可能溢出"));
+        report.recurringIssues.add(new CodeWorkspaceService.TopicCount("边界", 4));
+        var signals = PracticeProfile.code(report);
+        assertThat(signals.clues()).hasSize(1);
+        assertThat(signals.files()).isEqualTo(1005);
+        assertThat(signals.clues().get(0).affectedFiles()).isEqualTo(4);
+        assertThat(store.encode(signals)).contains("b.cpp", "中点计算").doesNotContain("CHAT_MARKER", "a.cpp", "training");
+    }
+
+    @Test
     void busyResponseDoesNotExposeSQLOrMisclassifyOtherDatabaseErrors() throws Exception {
         var errors = new ApiErrors();
         for (var reason : List.of(org.sqlite.SQLiteErrorCode.SQLITE_BUSY,

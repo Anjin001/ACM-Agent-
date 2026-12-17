@@ -679,6 +679,72 @@ public class CoachController {
 
     // ---------------------------------------------------------------- 能力画像
 
+    @GetMapping("/profile/practice")
+    public PracticeProfile.View practiceProfile(HttpSession session, @RequestParam(defaultValue = "0") int offset,
+                                                 @RequestParam(defaultValue = "") String problemId) {
+        if (offset < 0) bad("记录偏移量不能为负");
+        if (!problemId.isEmpty() && (offset != 0 || !problemId.matches("CF-[1-9][0-9]{0,5}-[A-Z][0-9]?")))
+            bad("请指定一个有效的 CF 题号");
+        long user = userId(session);
+        Workspace workspace = store.snapshot(user).workspace();
+        String handle = workspace.profile.handle;
+        boolean synced = !handle.isBlank() && handle.equalsIgnoreCase(workspace.sync.handle) && workspace.sync.syncedAt != null;
+        if (!problemId.isEmpty()) {
+            var rows = synced ? store.problemSubmissions(user, handle, problemId) : List.<Submission>of();
+            return new PracticeProfile.View(PracticeProfile.attempts(rows, store), null);
+        }
+        return new PracticeProfile.View(synced ? PracticeProfile.attempts(store.recentProblemRuns(user, handle, offset), store) : List.of(),
+                offset == 0 ? PracticeProfile.code(codeWorkspaces.current(user)) : null);
+    }
+
+    public record NoteRequest(long revision, String problemId, String text, String topic, DebugSample sample) {}
+
+    @PutMapping("/profile/practice/note")
+    @Transactional
+    public Map<String, Object> saveProblemNote(@RequestBody NoteRequest body, HttpSession session) {
+        long user = userId(session);
+        if (store.account(user).demo()) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "登录个人空间后可记录卡点");
+        Workspace w = checked(user, body.revision()).workspace();
+        Problem p = store.problem(Objects.toString(body.problemId(), ""));
+        if (p == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "题库中找不到这道题");
+        String text = Objects.toString(body.text(), "").strip();
+        String topic = Objects.toString(body.topic(), "").strip();
+        if (text.length() > 400 || (!topic.isEmpty() && !p.tags.contains(topic))) bad("卡点最多 400 字，专题须属于本题");
+        ProblemNote old = w.problemNotes.get(p.id);
+        String handle = w.profile.handle;
+        boolean seen = old != null || w.feedback.stream().anyMatch(f -> p.id.equals(f.problemId))
+                || w.practices.values().stream().anyMatch(practice -> p.id.equals(practice.problemId))
+                || (!handle.isBlank() && handle.equalsIgnoreCase(w.sync.handle) && w.sync.syncedAt != null
+                    && store.problemSubmissions(user, handle, p.id).stream().anyMatch(PracticeProfile::judged));
+        if (!seen) bad("只能给练过的题记录卡点");
+        DebugSample sample = body.sample();
+        if (sample != null) {
+            String input = Objects.toString(sample.input(), "");
+            String expected = Objects.toString(sample.expected(), "");
+            String actual = Objects.toString(sample.actual(), "");
+            if (input.isBlank() || expected.isBlank()) bad("请填写出错输入和预期输出");
+            if (input.length() > 4096 || expected.length() > 4096 || actual.length() > 4096)
+                bad("请缩小到一组可复现的样例，每项最多 4096 字");
+            // Preserve leading spaces, newlines and tabs in the user's test data.
+            sample = new DebugSample(input, expected, actual);
+        }
+        boolean remove = text.isEmpty() && sample == null;
+        if (remove && old == null) bad("请写下卡点或保留一组出错样例");
+        boolean sameCause = old != null && text.equals(old.text()) && topic.equals(old.topic());
+        if (sameCause && Objects.equals(sample, old.sample())) return state(session);
+        String key = old == null ? "note-" + UUID.randomUUID() : old.id();
+        // Corrections keep the original date. Never change a verdict, generate a completion,
+        // overwrite a finished practice or mint pet rewards by editing a note.
+        ProblemNote note = new ProblemNote(key, p.id, text, topic, old == null ? Instant.now().toString() : old.createdAt(), sample);
+        if (remove) w.problemNotes.remove(p.id);
+        else w.problemNotes.put(p.id, note);
+        if (!sameCause && (!text.isEmpty() || (old != null && !old.text().isEmpty())))
+            memory.observeProblemNote(user, note, p);
+        store.save(user, body.revision(), w);
+        memory.event(user, "memory", (remove ? "移除卡点 · " : "记录卡点 · ") + p.code);
+        return state(session);
+    }
+
     @GetMapping("/profile/model")
     public ProfileModel profileModel(HttpSession session) {
         long id = userId(session);

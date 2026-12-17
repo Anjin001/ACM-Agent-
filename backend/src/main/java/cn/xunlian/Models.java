@@ -183,10 +183,16 @@ public final class Models {
         public List<PetLog> recentLogs = new ArrayList<>();
     }
 
+    /** A short personal annotation is distinct from a scored or timed training session. */
+    /** User-supplied debugging fixture. Excluded from memory extraction and coach prompts. */
+    public record DebugSample(String input, String expected, String actual) {}
+    public record ProblemNote(String id, String problemId, String text, String topic, String createdAt, DebugSample sample) {}
+
     public static class Workspace {
         public Profile profile = new Profile();
         public Plan plan;
         public List<Feedback> feedback = new ArrayList<>();
+        public Map<String, ProblemNote> problemNotes = new java.util.HashMap<>();
         public Map<String, PracticeController.Practice> practices = new java.util.HashMap<>();
         public List<Plan> history = new ArrayList<>();
         public Proposal proposal;

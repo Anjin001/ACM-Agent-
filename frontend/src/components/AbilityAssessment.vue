@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, RefreshCw, TrendingDown, TrendingUp } from 'lucide-vue-next'
 import AbilityRadarChart from './charts/AbilityRadarChart.vue'
 import RatingDistributionChart from './charts/RatingDistributionChart.vue'
@@ -13,24 +13,29 @@ const props = defineProps<{
   loading: boolean
   error: string
   demo: boolean
-  initialTab?: 'diagnosis' | 'learning' | 'timed'
+
 }>()
 const emit = defineEmits<{
   refresh: []
   openPlan: []
+  locate: [problemId: string]
   openSettings: []
   'drill-problems': [payload: { topic?: string; minRating?: number; maxRating?: number; completion?: string; label: string }]
 }>()
 
-const activeTab = ref<'diagnosis' | 'learning' | 'timed'>(props.initialTab || 'diagnosis')
+const activeTab = defineModel<'practice' | 'diagnosis' | 'timed'>('activeTab', { default: 'practice' })
+const sections = [
+  { key: 'practice', name: '实战复盘' },
+  { key: 'diagnosis', name: '专题能力' },
+  { key: 'timed', name: '限时实战' },
+] as const
+function moveTab(event: KeyboardEvent, offset: number) {
+  const next = sections[(sections.findIndex(s => s.key === activeTab.value) + offset + sections.length) % sections.length]
+  activeTab.value = next.key
+  const group = event.currentTarget as HTMLElement
+  group.querySelector<HTMLButtonElement>('#ability-' + next.key)?.focus()
+}
 const hoveredArea = ref<string | null>(null)
-watch(
-  () => props.initialTab,
-  (val) => {
-    if (val) activeTab.value = val
-  },
-)
-
 const openGroup = ref<string>('')
 const openEvidence = ref<string>('')
 const showFormula = ref(false)
@@ -91,48 +96,30 @@ function biasText(bias: number) {
 </script>
 
 <template>
-  <div class="page-heading">
+  <div class="page-heading profile-heading">
     <div>
       <h1>能力画像</h1>
-      <p>融合 Codeforces 提交、站内复盘与限时短测的算法能力剖面，所有图表支持点击直接下钻刷题。</p>
+      <p v-if="activeTab === 'practice'">回看提交和调试过程，找到下一次要检查的地方。</p>
+      <p v-else-if="activeTab === 'diagnosis'">查看专题覆盖和独立完成情况，点击图表筛选题目。</p>
+      <p v-else>用 60 分钟独立做题，结束后结合 CF 提交复盘。</p>
     </div>
-    <div class="heading-actions">
-      <div class="subtab-bar" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'diagnosis'"
-          :class="{ active: activeTab === 'diagnosis' }"
-          @click="activeTab = 'diagnosis'"
-        >
-          诊断报告
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'learning'"
-          :class="{ active: activeTab === 'learning' }"
-          @click="activeTab = 'learning'"
-        >
-          概念快诊
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="activeTab === 'timed'"
-          :class="{ active: activeTab === 'timed' }"
-          @click="activeTab = 'timed'"
-        >
-          限时短测 (60m)
+    <div class="profile-tools">
+      <div class="subtab-bar" role="tablist" aria-label="能力画像"
+        @keydown.left.prevent="moveTab($event, -1)" @keydown.right.prevent="moveTab($event, 1)">
+        <button v-for="section in sections" :id="'ability-' + section.key" :key="section.key" type="button" role="tab"
+          :aria-selected="activeTab === section.key" :tabindex="activeTab === section.key ? 0 : -1"
+          :class="{ active: activeTab === section.key }" @click="activeTab = section.key">
+          {{ section.name }}
         </button>
       </div>
-      <button class="button outline" type="button" :disabled="loading" @click="$emit('refresh')">
-        <RefreshCw :size="14" :class="{ spinning: loading }" />刷新
+      <button v-if="activeTab !== 'timed'" class="button outline pp-refresh" type="button" aria-label="刷新画像" title="刷新画像"
+        :disabled="loading" @click="$emit('refresh')">
+        <RefreshCw :size="14" :class="{ spinning: loading }" /><span>刷新</span>
       </button>
     </div>
   </div>
 
-  <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+  <p v-if="error && activeTab === 'diagnosis'" class="notice error" role="alert">{{ error }}</p>
   <div v-if="loading && !model && activeTab === 'diagnosis'" class="diag-skeleton-stack" aria-busy="true">
     <div class="skeleton-box sk-strip" />
     <div class="skeleton-box sk-matrix" />
@@ -142,8 +129,8 @@ function biasText(bias: number) {
     </div>
   </div>
 
-  <template v-if="activeTab === 'learning'">
-    <slot name="learning" />
+  <template v-if="activeTab === 'practice'">
+    <slot name="practice" />
   </template>
 
   <template v-else-if="activeTab === 'timed'">
@@ -154,20 +141,20 @@ function biasText(bias: number) {
     <section v-if="isColdStart" class="panel cold-start-banner">
       <div>
         <strong>你的能力雷达正在等待第一批真实训练证据</strong>
-        <p class="muted small-text">可以绑定 Codeforces 同步历史提交，也可以先做概念快诊或生成本周计划。</p>
+        <p class="muted small-text">同步 Codeforces 提交，或在实战练习后记录独立完成情况。</p>
       </div>
       <div class="cold-start-actions">
         <button type="button" class="button primary compact-btn" @click="$emit('openSettings')">绑定 CF Handle</button>
-        <button type="button" class="button outline compact-btn" @click="activeTab = 'learning'">做概念快诊</button>
+        <button type="button" class="button outline compact-btn" @click="activeTab = 'practice'">去实战复盘</button>
         <button type="button" class="button outline compact-btn" @click="$emit('openPlan')">回主场生成计划</button>
       </div>
     </section>
 
     <section class="hairline-strip">
       <div class="hairline-cell">
-        <span class="hairline-label">已定级领域</span>
+        <span class="hairline-label">有记录的领域</span>
         <strong class="mono">{{ rated }}<em> / {{ areas.length }}</em></strong>
-        <small>同领域至少 3 题有有效复盘或评分</small>
+        <small>含按 CF 通过难度估算的领域</small>
       </div>
       <div class="hairline-cell">
         <span class="hairline-label">独立解决率</span>
@@ -189,7 +176,7 @@ function biasText(bias: number) {
             {{ model.utility.slope > 0 ? '上升' : model.utility.slope < 0 ? '回落' : '持平' }}
           </span>
         </div>
-        <small>掌握增益 + ZPD 命中 − 超时成本</small>
+        <small>结合难度、进步与用时估算</small>
       </div>
     </section>
 
@@ -292,12 +279,12 @@ function biasText(bias: number) {
       <div class="panel diag-section">
         <div class="diag-sec-head">
           <div>
-            <h2>高频易错点</h2>
-            <p>按近 30 条复盘聚合，定位反复失误类型。</p>
+            <h2>复盘中提到的问题</h2>
+            <p>按近 30 条复盘中的描述归类，可回看最近一次记录。</p>
           </div>
         </div>
         <div v-if="!model.recurringMistakes.length" class="empty-inline">
-          <CheckCircle2 :size="15" />暂无高频失误记录。
+          <CheckCircle2 :size="15" />暂无可归类的记录。
         </div>
         <div v-else class="mistake-list">
           <article v-for="item in model.recurringMistakes" :key="item.name" class="mistake-card">
@@ -308,7 +295,7 @@ function biasText(bias: number) {
             <div class="mistake-bar">
               <i :style="{ width: Math.round((item.count / (model.recurringMistakes[0]?.count || 1)) * 100) + '%' }" />
             </div>
-            <p class="mistake-note">{{ item.lastProblem }} — {{ item.lastNote }}</p>
+            <button type="button" class="mistake-note pp-origin" @click="emit('locate', item.lastProblem)">{{ item.lastProblem }} · {{ item.lastNote }} ↗</button>
             <p class="mistake-tip">自检：{{ item.reminder }}</p>
           </article>
         </div>
@@ -352,12 +339,12 @@ function biasText(bias: number) {
             </div>
           </button>
           <div v-if="openEvidence === t.name && t.evidence.length" class="te-detail">
-            <div v-for="ev in t.evidence" :key="ev.problemId + ev.date" class="te-ev-row">
+            <button type="button" v-for="ev in t.evidence" :key="ev.problemId + ev.date" class="te-ev-row pp-origin" @click="emit('locate', ev.problemId)">
               <span class="mono muted">{{ ev.code }}</span>
               <strong class="te-ev-title">{{ ev.title }}</strong>
               <span class="status-label" :class="ev.outcome">{{ outcomeLabel(ev.outcome) }}</span>
-              <span class="mono muted small-text">{{ ev.minutes }}m / 估 {{ ev.estimate }}m</span>
-            </div>
+              <span class="mono muted small-text">{{ ev.minutes }}m / 估 {{ ev.estimate }}m ↗</span>
+            </button>
           </div>
         </div>
       </div>
@@ -394,6 +381,29 @@ function biasText(bias: number) {
 </template>
 
 <style scoped>
+.profile-heading { align-items: center; gap: 12px; }
+.profile-tools { display: flex; gap: 10px; align-items: center; }
+.profile-heading p { font-size: 13.5px; }
+.pp-origin { display: block; width: 100%; text-align: left; overflow-wrap: anywhere; }
+.pp-origin:hover { text-decoration: underline; }
+.pp-refresh { height: 36px; }
+@media (min-width: 920px) {
+  .profile-heading ~ .hairline-strip { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .hairline-cell { gap: 4px; padding: 14px; }
+  .hairline-cell strong { font-size: 24px; }
+}
+@media (max-width: 660px) {
+  .profile-tools { width: 100%; gap: 5px; }
+  .subtab-bar { flex: 1; min-width: 0; }
+  .subtab-bar button { justify-content: center; padding: 7px 3px; font-size: 13px; flex: 1; }
+  .pp-refresh { padding: 0 10px; }
+  .pp-refresh span { display: none; }
+  .profile-heading ~ .hairline-strip { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .hairline-cell { padding: 11px; gap: 5px; }
+  .hairline-cell strong { font-size: 20px; }
+  .hairline-cell small { font-size: 12px; }
+}
+
 .section-gap { margin-bottom: 18px; }
 .hairline-val-row { display: flex; align-items: center; gap: 9px; }
 .slope-pill { display: inline-flex; align-items: center; gap: 3px; padding: 2px 8px; border-radius: 5px; font-size: 12px; font-weight: 650; }
@@ -493,6 +503,12 @@ function biasText(bias: number) {
 }
 @media (max-width: 600px) {
   .area-hairline-grid { grid-template-columns: 1fr; }
-  .te-ev-row { grid-template-columns: 1fr auto; }
+  .te-ev-row { grid-template-columns: minmax(0,1fr) auto; }
+  .te-summary { flex-wrap: wrap; }
+  .te-name, .te-metrics { flex-wrap: wrap; }
+  .skill-grid-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .skill-grid-row strong { grid-column: 1/-1; }
+  .diag-section, .chart-box { padding: 14px; }
+  .diag-section > *, .diag-charts-grid > * { min-width: 0; }
 }
 </style>

@@ -6,6 +6,33 @@ const { maxSamples } = require('./runner-limits.json')
 
 const RUN_ROOT = path.join(os.tmpdir(), 'xunlian-runner')
 const MAX_OUTPUT_BYTES = 128 * 1024
+let cppCommand = 'g++'
+
+// On some Windows installations the g++ on PATH can print its version but cannot
+// create temporary files. Retry only that toolchain failure, never a source error.
+function cppEnvironment(compiler, cwd) {
+  const env = { ...process.env, TMPDIR: cwd, TMP: cwd, TEMP: cwd }
+  if (path.isAbsolute(compiler)) {
+    const key = Object.keys(env).find(k => k.toLowerCase() === 'path') || 'PATH'
+    env[key] = path.dirname(compiler) + path.delimiter + (env[key] || '')
+  }
+  return env
+}
+
+async function compileCpp(src, dest, cwd) {
+  const args = ['-std=gnu++20', '-O2', '-pipe', src, '-o', dest]
+  const build = cmd => runProcess(cmd, args, { cwd, timeoutMs: 15000, compiler: cmd })
+  const primary = cppCommand
+  const first = await build(primary)
+  if (process.platform !== 'win32' || primary !== 'g++' || first.timedOut || first.exitCode !== 3 ||
+      !/^Cannot create temporary file in [^\r\n]+: Permission denied/i.test(first.stderr)) return first
+  const drive = path.parse(process.env.SystemRoot || 'C:\\Windows').root
+  const installed = path.join(drive, 'mingw', 'mingw64', 'bin', 'g++.exe')
+  if (!fs.existsSync(installed)) return first
+  const retry = await build(installed)
+  if (retry.exitCode === 0 && !retry.timedOut) cppCommand = installed
+  return retry
+}
 
 function probeCommand(cmd, args) {
   return new Promise((resolve) => {
@@ -24,7 +51,7 @@ function probeCommand(cmd, args) {
 }
 
 async function detectToolchains() {
-  const cpp = await probeCommand('g++', ['--version'])
+  const cpp = await probeCommand(cppCommand, ['--version'])
   let python = await probeCommand('py', ['-3', '--version'])
   let pythonArgs = ['-3']
   if (!python.available) {
@@ -60,7 +87,7 @@ function normalizeOutput(text) {
     .trimEnd()
 }
 
-function runProcess(command, args, { cwd, input = '', timeoutMs = 2000 }) {
+function runProcess(command, args, { cwd, input = '', timeoutMs = 2000, compiler }) {
   return new Promise((resolve) => {
     const startNs = process.hrtime.bigint()
     let stdout = ''
@@ -72,6 +99,7 @@ function runProcess(command, args, { cwd, input = '', timeoutMs = 2000 }) {
 
     const child = spawn(command, args, {
       cwd,
+      env: compiler ? cppEnvironment(compiler, cwd) : process.env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -176,11 +204,7 @@ async function runSamples({ language = 'cpp', code = '', tests = [], timeLimitMs
       const srcPath = path.join(workDir, 'main.cpp')
       const outPath = path.join(workDir, process.platform === 'win32' ? 'main.exe' : 'main')
       fs.writeFileSync(srcPath, code, 'utf8')
-      const comp = await runProcess(
-        'g++',
-        ['-std=gnu++20', '-O2', '-pipe', srcPath, '-o', outPath],
-        { cwd: workDir, timeoutMs: 15000 },
-      )
+      const comp = await compileCpp(srcPath, outPath, workDir)
       compileMs = comp.elapsedMs
       if (comp.timedOut || comp.exitCode !== 0) {
         return {
@@ -248,6 +272,7 @@ async function runSamples({ language = 'cpp', code = '', tests = [], timeLimitMs
       const res = await runProcess(execCmd, execArgs, {
         cwd: workDir,
         input,
+        compiler: language === 'cpp' ? cppCommand : undefined,
         timeoutMs: safeLimit,
       })
 
@@ -307,11 +332,7 @@ async function compileOrPrepare(role, language, code, workDir, toolchains) {
     const srcPath = path.join(workDir, `${role}.cpp`)
     const outPath = path.join(workDir, process.platform === 'win32' ? `${role}.exe` : role)
     fs.writeFileSync(srcPath, code, 'utf8')
-    const comp = await runProcess(
-      'g++',
-      ['-std=gnu++20', '-O2', '-pipe', srcPath, '-o', outPath],
-      { cwd: workDir, timeoutMs: 15000 },
-    )
+    const comp = await compileCpp(srcPath, outPath, workDir)
     if (comp.timedOut || comp.exitCode !== 0) {
       return {
         ok: false,
@@ -394,6 +415,7 @@ async function runStressTest({
     for (let round = 1; round <= safeRounds; round++) {
       const seedStr = String(round)
       const genRes = await runProcess(genBin.cmd, [...genBin.args, seedStr], {
+        compiler: language === 'cpp' ? cppCommand : undefined,
         cwd: workDir,
         input: `${seedStr}\n`,
         timeoutMs: 2500,
@@ -413,6 +435,7 @@ async function runStressTest({
 
       const inputData = genRes.stdout
       const bruteRes = await runProcess(bruteBin.cmd, bruteBin.args, {
+        compiler: language === 'cpp' ? cppCommand : undefined,
         cwd: workDir,
         input: inputData,
         timeoutMs: Math.max(safeLimit, 3000),
@@ -440,6 +463,7 @@ async function runStressTest({
       }
 
       const solRes = await runProcess(solBin.cmd, solBin.args, {
+        compiler: language === 'cpp' ? cppCommand : undefined,
         cwd: workDir,
         input: inputData,
         timeoutMs: safeLimit,

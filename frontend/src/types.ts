@@ -107,8 +107,59 @@ export interface SyncJob {
   pages: number
   readCount: number
 }
+export interface DebugSample {
+  input: string
+  expected: string
+  actual: string
+}
+
+export interface ProblemNote {
+  sample?: DebugSample | null
+  id: string
+  problemId: string
+  text: string
+  topic: string
+  createdAt: string
+}
+
+export interface PracticeSnapshot {
+  finishedAt: number | null
+  startedAt?: number
+  problemId: string
+  title?: string
+  feedbackId?: string
+  submissions?: { verdict: string; createdAt: number }[]
+  reports?: {
+    kind: string
+    diagnosis: string
+    nextCheck: string
+    at: number
+    findings?: { line: number; observation: string; nextCheck: string }[]
+  }[]
+}
+
+export interface ProblemRun {
+  problemId: string
+  problem: Problem | null
+  lastAt: number
+  accepted: boolean
+  errors: number
+  trail: string[]
+}
+
+export interface PracticeEvidence {
+  attempts: ProblemRun[]
+  code: {
+    analyzedAt: string
+    files: number
+    topics: { name: string; files: number }[]
+    clues: { kind: string; file: string; line: number; observation: string; affectedFiles: number }[]
+  } | null
+}
+
 export interface Workspace {
-  practices?: Record<string, { finishedAt: number | null; problemId: string; title?: string }>
+  practices?: Record<string, PracticeSnapshot>
+  problemNotes?: Record<string, ProblemNote>
   profile: Profile
   plan: Plan | null
   feedback: Feedback[]

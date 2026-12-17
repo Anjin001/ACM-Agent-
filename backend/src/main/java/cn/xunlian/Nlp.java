@@ -135,6 +135,14 @@ public final class Nlp {
     private static final List<String> INTENSIFIERS = List.of("又", "还是", "总是", "经常", "老是", "反复");
     private static final List<String> SOFTENERS = List.of("有点", "稍微", "偶尔", "一次");
 
+    // Match an actual failure description. Merely naming upper_bound or a heap is not an error.
+    private static final Pattern MISSED_EQUALITY = Pattern.compile(
+            "(?:lower_bound|upper_bound)(?:(?!没有|并非|不是|没用反)[^，。；,;！？!?]){0,25}(?:用反|搞反|弄反|写反|混淆|选错|用错)"
+            + "|(?:等于|恰好相等|刚好相等)[^，。；,;！？!?]{0,15}(?:漏掉|漏算|没算|没计|少算|多算|漏了|没包含)"
+            + "|(?:漏掉|漏算|没算|没计|少算|没考虑|没处理)[^，。；,;！？!?]{0,10}(?:等于|相等的|相等时)");
+    private static final Pattern STALE_HEAP = Pattern.compile(
+            "(?:忘了|忘记|漏掉|漏了|没有|没|未)(?:判断|过滤|跳过|排除|去掉)(?:了)?(?:过期|失效|旧)(?:的)?(?:堆|节点|结点|状态|距离|元素)");
+
     public static List<Cause> causes(String note) {
         if (note == null || note.isBlank()) return List.of();
         String s = normalize(note).toLowerCase(Locale.ROOT);
@@ -144,7 +152,10 @@ public final class Nlp {
                 int at = s.indexOf(word);
                 while (at >= 0) {
                     String before = clauseBefore(s, at);
-                    if (NEGATIONS.stream().noneMatch(before::contains)) {
+                    // “二分边界写错” describes one failure, not a second implementation mistake.
+                    boolean generic = word.equals("写错") && (before.matches(".*(?:边界|端点|等号|区间|上下界)(?:条件)?(?:又|给|都|也)?$")
+                            || s.startsWith("了边界", at + word.length()) || s.startsWith("边界", at + word.length()));
+                    if (!generic && NEGATIONS.stream().noneMatch(before::contains)) {
                         double weight = 1.0;
                         if (INTENSIFIERS.stream().anyMatch(before::contains)) weight = 1.6;
                         else if (SOFTENERS.stream().anyMatch(before::contains)) weight = 0.7;
@@ -157,9 +168,23 @@ public final class Nlp {
                 }
             }
         });
+        addDescription(found, s, MISSED_EQUALITY, "边界");
+        addDescription(found, s, STALE_HEAP, "实现");
         return found.values().stream()
                 .sorted(Comparator.comparingDouble(Cause::weight).reversed())
                 .toList();
+    }
+
+    private static void addDescription(Map<String, Cause> found, String text, Pattern clue, String category) {
+        if (found.containsKey(category)) return;
+        Matcher match = clue.matcher(text);
+        while (match.find()) {
+            String before = clauseBefore(text, match.start());
+            if (NEGATIONS.stream().noneMatch(before::contains)) {
+                found.put(category, new Cause(category, 1, match.group()));
+                return;
+            }
+        }
     }
 
     /** 取同一小句内、命中词之前最多 8 个字符，避免否定词跨句误伤。 */

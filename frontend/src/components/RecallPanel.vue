@@ -257,15 +257,15 @@ function configure(key: string, change: { cue?: string; paused?: boolean }) {
       <div v-else class="rest">
         <template v-if="!deck.tracks.length">
           <strong>从上次卡住的地方开始</strong>
-          <p>完成理解诊断，或复盘时写下具体错因。教练会选出最多 3 张短题，帮你检验自己还记得多少。</p>
-          <button type="button" class="button outline" @click="emit('learn')">去做理解诊断 <ArrowRight :size="14" /></button>
+          <p>在实战复盘里记下具体卡点。以后可以回看错题、保存反例或换题验证。</p>
+          <button type="button" class="button outline" @click="emit('learn')">去实战复盘 <ArrowRight :size="14" /></button>
         </template>
         <template v-else>
           <strong>{{ deck.done ? '今天已完成 ' + deck.done + ' 张' : '今天没有到期的回想' }}</strong>
           <p v-if="deck.due && deck.done >= deck.limit">今天最多 3 张，还有 {{ deck.due }} 项将留到下次。</p>
           <p v-else-if="nextDate">下一次在 {{ nextDate.slice(5) }}。答错或不确定，次日再试。连续有把握地答对，间隔延长到 3、7、14 天。</p>
           <p v-else>出现新的复盘错因，或理解诊断需要提示时，教练会在这里出题。</p>
-          <button v-if="focus?.diagnostic && !focus.retired" type="button" class="text-button" @click="emit('learn')">重做理解诊断 <ArrowRight :size="14" /></button>
+          <button v-if="focus?.diagnostic && !focus.retired" type="button" class="text-button" @click="emit('learn')">去实战复盘 <ArrowRight :size="14" /></button>
         </template>
       </div>
 

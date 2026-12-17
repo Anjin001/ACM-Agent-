@@ -20,6 +20,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   'add-to-plan': [problem: Problem]
   'clear-drill': []
+  practice: [problemId: string]
 }>()
 
 const query = ref('')
@@ -36,7 +37,10 @@ const groups = computed(() => [...new Set(props.topics.map((item) => item.catego
 const inPlanSet = computed(() => new Set(props.planProblemIds || []))
 let serial = 0
 let timer: ReturnType<typeof setTimeout>
-const ratings = Array.from({ length: 28 }, (_, i) => 800 + i * 100)
+const ratings = computed(() => [...new Set([
+  ...Array.from({ length: 28 }, (_, i) => 800 + i * 100),
+  minRating.value, maxRating.value,
+])].filter(Boolean).sort((a,b) => a-b))
 
 async function fetchProblems() {
   const request = ++serial
@@ -133,6 +137,7 @@ function acceptedDate(seconds: number) {
       </select>
       <select v-model="topic" aria-label="筛选专题">
         <option value="all">全部专题</option>
+        <option v-if="initialTopic && initialTopic !== 'all' && !initialTopic.startsWith('area:') && !topics.some(t => t.name === initialTopic)" :value="initialTopic">{{ initialTopic }}</option>
         <option v-if="initialTopic?.startsWith('area:')" :value="initialTopic">{{ initialTopic.slice(5) }} · 全部子类</option>
         <optgroup v-for="group in groups" :key="group" :label="group">
           <option
@@ -267,6 +272,8 @@ function acceptedDate(seconds: number) {
             </td>
             <td class="col-actions">
               <div class="row-action-group">
+                <button v-if="!acceptedOnly" type="button" class="lib-add-btn quick-run" :disabled="!!busy"
+                  :aria-label="'练习 ' + row.problem.code" @click="emit('practice', row.problem.id)">练习</button>
                 <button
                   v-if="!acceptedOnly"
                   type="button"
@@ -308,3 +315,8 @@ function acceptedDate(seconds: number) {
     </div>
   </section>
 </template>
+
+<style scoped>
+.row-action-group { flex-wrap: wrap; }
+.lib-add-btn.quick-run { background: var(--ink); color: var(--surface-subtle); }
+</style>

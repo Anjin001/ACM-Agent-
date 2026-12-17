@@ -200,6 +200,8 @@ public class CoachStore {
         if (workspace.proposal != null) workspace.proposal.plan.tasks.forEach(task -> ids.add(task.problemId));
         workspace.history.forEach(plan -> plan.tasks.forEach(task -> ids.add(task.problemId)));
         workspace.feedback.forEach(feedback -> ids.add(feedback.problemId));
+        ids.addAll(workspace.problemNotes.keySet());
+        workspace.practices.values().forEach(practice -> ids.add(practice.problemId));
         if (workspace.assessment != null) ids.addAll(workspace.assessment.problemIds);
         workspace.assessmentHistory.forEach(assessment -> ids.addAll(assessment.problemIds));
         return ids.stream().map(catalogById::get).filter(Objects::nonNull).toList();
@@ -263,6 +265,32 @@ public class CoachStore {
                 WHERE user_id=? AND LOWER(handle)=LOWER(?) AND submitted_at>=? AND submitted_at<?
                 """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
                 userId, handle, start, end);
+    }
+
+    // Direct lookup for old problems. Do not fetch or page through other submission histories.
+    List<Submission> problemSubmissions(long user, String handle, String problemId) {
+        return db.query("""
+                SELECT submission_id,problem_id,verdict,submitted_at FROM cf_submissions
+                 WHERE user_id=? AND LOWER(handle)=LOWER(?) AND problem_id=?
+                """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
+                user, handle, problemId);
+    }
+
+    // Limit by distinct problems, not submissions: a long debugging session counts only once.
+    List<Submission> recentProblemRuns(long user, String handle, int offset) {
+        return db.query("""
+                SELECT s.submission_id,s.problem_id,s.verdict,s.submitted_at
+                  FROM cf_submissions s JOIN (
+                    SELECT problem_id FROM cf_submissions
+                     WHERE user_id=? AND LOWER(handle)=LOWER(?)
+                       AND verdict IN ('OK','WRONG_ANSWER','TIME_LIMIT_EXCEEDED','MEMORY_LIMIT_EXCEEDED',
+                                       'RUNTIME_ERROR','COMPILATION_ERROR','PRESENTATION_ERROR',
+                                       'IDLENESS_LIMIT_EXCEEDED','CHALLENGED','PARTIAL')
+                     GROUP BY problem_id ORDER BY MAX(submitted_at) DESC, MAX(submission_id) DESC, problem_id LIMIT 30 OFFSET ?
+                  ) recent ON recent.problem_id=s.problem_id
+                 WHERE s.user_id=? AND LOWER(s.handle)=LOWER(?)
+                """, (rs, row) -> new Submission(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4)),
+                user, handle, offset, user, handle);
     }
 
     public int todaySolved(long user, Workspace workspace) {

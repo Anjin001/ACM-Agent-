@@ -128,7 +128,12 @@ public class MemoryStore {
         o.status = o.validations > 0 ? "improving" : o.problemCount >= 2 ? "recurring" : "observing";
     }
 
-    private static String checkFor(String topic, String cause, String detail) {
+    static String checkFor(String topic, String cause, String detail) {
+        if ("实现".equals(cause) && detail != null && detail.matches("(?s).*(过期|失效|旧)的?(堆|节点|结点|状态|距离|元素).*"))
+            return "让同一节点先以 10、再以 3 入堆。弹出旧值 10 时，检查是否跳过了重复扩展。";
+        if ("边界".equals(cause) && detail != null && (detail.contains("upper_bound") || detail.contains("lower_bound")
+                || detail.contains("等于预算")))
+            return "在 [2, 3, 3, 5] 中查 3。小于 3 的有 1 个，不大于 3 的有 3 个，核对题目需要哪一个。";
         if ("实现".equals(cause) && detail != null && detail.matches("(?s).*(溢出|long long|爆 int|整数范围).*"))
             return "先算最坏中间值，再检查乘法之前是否已转为足够宽的类型。";
         if (detail != null && (detail.contains("数组越界") || detail.contains("下标越界")))

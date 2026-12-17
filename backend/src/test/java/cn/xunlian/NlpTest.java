@@ -86,4 +86,18 @@ class NlpTest {
         double soft = Nlp.causes("有点边界问题").get(0).weight();
         assertThat(strong).isGreaterThan(soft);
     }
+    @Test
+    void preciseProgrammingReportsAreNotDoubleCountedOrGuessedFromNames() {
+        for (String text : List.of("等于预算的那一件没算进去", "lower_bound 和 upper_bound 用反了", "二分边界写错，漏了等号"))
+            assertThat(Nlp.causes(text)).extracting(Nlp.Cause::tag).containsExactly("边界");
+        assertThat(Nlp.causes("Dijkstra 忘了跳过过期堆元素")).extracting(Nlp.Cause::tag).containsExactly("实现");
+        assertThat(Nlp.causes("这次用了 upper_bound 和 lower_bound")).isEmpty();
+        assertThat(Nlp.causes("upper_bound 没有用反")).isEmpty();
+        assertThat(Nlp.causes("lower_bound 没问题，比较函数用反了")).isEmpty();
+        assertThat(Nlp.causes("刚好等于预算。另一问漏算了")).isEmpty();
+        assertThat(Nlp.causes("不是忘了跳过过期堆元素")).isEmpty();
+        assertThat(Nlp.causes("不是等于预算的那件没算进去")).isEmpty();
+        assertThat(Nlp.causes("边界写错，另外变量名写错")).extracting(Nlp.Cause::tag)
+                .containsExactlyInAnyOrder("边界", "实现");
+    }
 }

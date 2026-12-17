@@ -32,12 +32,30 @@ const composer = computed({
     else recallQuestion.value = text
   },
 })
+const practiceQuestion = ref(false)
+const codePanel = ref<'report' | 'folder' | null>(null)
+const reportElement = ref<HTMLDetailsElement>()
+const folderElement = ref<HTMLDetailsElement>()
+function openCodeSection(showReport: boolean) {
+  codePanel.value = showReport ? 'report' : 'folder'
+  void nextTick(() => {
+    const target = showReport ? reportElement.value : folderElement.value
+    target?.scrollIntoView({ block: 'center' })
+    if (!showReport) folderElement.value?.querySelector('input')?.focus({ preventScroll: true })
+  })
+}
+function discussProblem(text: string) {
+  practiceQuestion.value = true
+  recallQuestion.value = text
+  void nextTick(() => input.value?.focus())
+}
 function discussRecall(topic: string, cause: string) {
+  practiceQuestion.value = false
   const subject = topic ? topic + '的' + cause : cause
   recallQuestion.value = '关于' + subject + '，我真的记住了吗？请对照我的回想首答和换题记录，给我一个下次能执行的检查动作。'
   void nextTick(() => input.value?.focus())
 }
-defineExpose({ discussRecall })
+defineExpose({ discussRecall, discussProblem, openCodeSection })
 const draftHints = ['我的最近几次失误有什么共性？', '哪些我以为会了，换题还会再犯？', '根据我的 CF 记录，我该从多少分练起？', '这周只练字符串，每天 60 分钟']
 
 interface WorkspaceReport {
@@ -119,6 +137,7 @@ function find(page = 0) {
 function view(file: string, line: number) {
   void run('view', async () => {
     source.value = await api<Source>('/code/local/file?' + new URLSearchParams({ file, line: String(line) }))
+    if (folderElement.value) folderElement.value.open = true
     await nextTick()
     document.getElementById('workspace-source-preview')?.scrollIntoView({ block: 'nearest' })
   })
@@ -196,6 +215,7 @@ onBeforeUnmount(() => { mounted = false })
 onMounted(() => run('load', async () => {
   const saved = await api<{ report: WorkspaceReport | null }>('/code/workspace')
   report.value = saved.report
+  if (codePanel.value === 'report') openCodeSection(!!saved.report?.folder)
   if (props.demo) return
   folder.value = (await api<{ folder: Folder | null }>('/code/local')).folder
   if (folder.value) {
@@ -220,7 +240,7 @@ onMounted(() => run('load', async () => {
       <button type="button" @click="emit('memory')">{{ memoryCount }} 条有效记忆 →</button>
     </div>
     <p v-if="demo" class="workspace-hint">演示对话使用示例记录，离开后清空。登录个人空间后可记住自述、分析本机目录。</p>
-    <details v-if="report?.folder" class="workspace-report">
+    <details v-if="report?.folder" ref="reportElement" class="workspace-report" :open="codePanel === 'report'">
       <summary>目录分析报告 · {{ report.folder }}</summary>
       <div class="workspace-header">
         <div>
@@ -288,7 +308,7 @@ onMounted(() => run('load', async () => {
           <button v-if="!previewing" type="button" class="text-button inspect-draft" @click="seeDraft">查看变动 ↓</button>
           <p>{{ previewing ? '正在核对可用时间、已做题和专题范围…' : planReply }}</p>
         </div>
-    <details v-if="!demo" class="workspace-tools">
+    <details v-if="!demo" ref="folderElement" class="workspace-tools" :open="codePanel === 'folder'">
       <summary>{{ folder ? folder.path : '本地目录与源码' }}</summary>
     <form class="workspace-actions" @submit.prevent="openFolder">
       <input v-model="path" class="workspace-path" aria-label="本机目录路径" placeholder="例如 D:\\ACM\\solutions" />
@@ -347,7 +367,8 @@ onMounted(() => run('load', async () => {
 
         <form class="workspace-compose" @submit.prevent="ask">
           <div v-if="recallQuestion !== null" class="recall-consult">
-            <span>追问回想 · 保留原草稿，不附带自检句、反例或源码</span>
+            <span v-if="practiceQuestion">实战追问 · 可修改后发送，保留原草稿。同题求助会计入提示。</span>
+            <span v-else>追问回想 · 保留原草稿，不附带自检句、反例或源码</span>
             <button type="button" class="text-button" :disabled="!!busy" @click="recallQuestion = null">返回原草稿</button>
           </div>
           <textarea ref="input" v-model="composer" rows="3" maxlength="1000" aria-label="回复教练"

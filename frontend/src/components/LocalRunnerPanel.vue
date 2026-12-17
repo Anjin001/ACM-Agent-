@@ -446,7 +446,11 @@ function applyCapturedProblem(item: CapturedProblem) {
   } else {
     tests.value = [{ input: '', expected: '' }]
   }
-  if (item.codeText && item.codeText.trim()) {
+  if (item.source === 'practice-note') {
+    // Load the saved input and oracle only. Preset solutions can mask the original mistake.
+    if (!linkedFilePath.value) code.value = ''
+    mode.value = 'sample'
+  } else if (item.codeText && item.codeText.trim()) {
     code.value = item.codeText
     mode.value = 'sample'
   } else if (!linkedFilePath.value && matchedPreset) {

@@ -100,14 +100,36 @@ public class PracticeController {
         return view(user, w, p);
     }
 
+    public record Revisit(String problemId) {}
+
+    /** Re-use unfinished work (including the retest identity) or start a fresh, non-plan attempt.
+     * A replay of a finished exercise must not inherit its old AC, hints, timer or validation. */
+    @PostMapping("/revisit")
+    @Transactional
+    public View revisit(@RequestBody Revisit body, HttpSession session) {
+        long user = user(session);
+        Snapshot snap = store.snapshot(user);
+        Workspace w = snap.workspace();
+        Problem problem = store.problem(Objects.toString(body.problemId(), ""));
+        if (problem == null) throw error(HttpStatus.NOT_FOUND, "题库中找不到这道题");
+        Task planned = w.plan == null ? null : w.plan.tasks.stream()
+                .filter(t -> "todo".equals(t.status) && problem.id.equals(t.problemId)).findFirst().orElse(null);
+        if (planned != null) return start(new Start(planned.id), session);
+        return standalone(user, snap, problem, problem.minutes, "实战练习，不改动周计划。");
+    }
+
     @PostMapping("/lab")
     @Transactional
     public View startLab(HttpSession session) {
         long user = user(session);
         Snapshot snap = store.snapshot(user);
-        Workspace w = snap.workspace();
         Problem problem = store.problem(CounterexamplePack.SOURCE);
         if (problem == null) throw error(HttpStatus.NOT_FOUND, "反例试验题不在当前题库");
+        return standalone(user, snap, problem, 15, "反例实验题，不改变你的周计划。");
+    }
+
+    private View standalone(long user, Snapshot snap, Problem problem, int minutes, String reason) {
+        Workspace w = snap.workspace();
         Practice existing = w.practices.values().stream()
                 .filter(other -> other.finishedAt == null && problem.id.equals(other.problemId))
                 .min(Comparator.comparingLong((Practice other) -> other.startedAt).thenComparing(other -> other.taskId))
@@ -117,8 +139,8 @@ public class PracticeController {
         p.taskId = UUID.randomUUID().toString();
         p.problemId = problem.id;
         p.title = problem.title;
-        p.reason = "反例实验题，不改变你的周计划。";
-        p.plannedMinutes = 15;
+        p.reason = reason;
+        p.plannedMinutes = minutes;
         p.handle = w.profile.handle;
         p.startedAt = Instant.now().toEpochMilli();
         w.practices.put(p.taskId, p);

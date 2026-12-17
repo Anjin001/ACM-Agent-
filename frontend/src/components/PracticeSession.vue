@@ -38,11 +38,13 @@ const props = defineProps<{
   syncStatus: SyncJob['status']
   aiConfigured: boolean
   openStress?: boolean
+  origin?: 'home' | 'ability' | 'library'
   demo?: boolean
 }>()
 
 const emit = defineEmits<{
   back: []
+  profile: [problemId: string]
   sync: []
   saved: []
   memory: []
@@ -452,7 +454,7 @@ const checkedMessage = computed(() => {
     case 'verified': return '这次换题独立核对通过，当前进度 ' + m.validations + '/2。'
     case 'repeated': return '和 ' + m.code + ' 出现过相同的错因。换一个能触发它的例子再试。'
     case 'assisted': return '这次有帮助、未独立通过或未确认自检，保留后续复测。'
-    case 'new': return '已记下这次确认的错因。可以去做一道回想题。'
+    case 'new': return '已记下这次确认的错因。以后可以换题独立验证。'
     case 'stable': return '这个错因已完成两次换题核对。可在长期记忆里查看记录和管理旧反例。'
     default: return '本次没有新的独立核对证据，下次继续观察。'
   }
@@ -699,7 +701,7 @@ onUnmounted(() => {
   <div class="practice-studio">
     <div class="studio-breadcrumb-bar">
       <button type="button" class="back-pill" @click="emit('back')">
-        <ArrowLeft :size="14" />返回训练主场
+        <ArrowLeft :size="14" />{{ origin === 'ability' ? '返回能力画像' : origin === 'library' ? '返回题库' : '返回训练主场' }}
       </button>
 
       <div v-if="detail" class="timer-cluster">
@@ -1238,6 +1240,7 @@ onUnmounted(() => {
             <template v-if="detail.practice.finishedAt">
               <div class="card-head">
                 <h2><CheckCircle2 :size="18" class="text-green" />{{ recovered ? '已有一份保存的复盘' : '复盘已归档' }}</h2>
+                <button type="button" class="text-button" @click="emit('profile', detail.problem.id)">查看实战复盘 ↗</button>
               </div>
 
               <div v-if="recovered" class="notice">
@@ -1281,7 +1284,7 @@ onUnmounted(() => {
               <div class="coach-intro-row">
                 <div>
                   <h2><BookOpen :size="16" />训练复盘与归档</h2>
-                  <p class="muted small-text">点选错因芯片或一键生成复盘草稿，将本次经验沉淀进能力画像与教练记忆。</p>
+                  <p class="muted small-text">写下这次实际遇到的问题。确认的错因会出现在实战复盘里。</p>
                 </div>
                 <button
                   class="button outline compact-btn"
@@ -1321,7 +1324,7 @@ onUnmounted(() => {
               </div>
 
               <div v-if="pendingCase" ref="caseAnchor" class="notice">
-                <p>已带入{{ pendingCase.source }}，尚未保存。请先在下方点选已确认的错因，完成复盘后可核对样例并存入明日回想。</p>
+                <p>已带入{{ pendingCase.source }}，尚未保存。写下已确认的错因，完成复盘后可以保存这个反例。</p>
                 <button type="button" class="text-button" @click="resetExample">取消带入</button>
               </div>
               <form class="practice-form" @submit.prevent="finish">
@@ -1369,8 +1372,18 @@ onUnmounted(() => {
                   <button v-if="manualMinutes !== null" type="button" class="text-button" :disabled="busy" @click="manualMinutes = null">恢复计时用时</button>
                 </div>
 
-                <div class="field-stack">
-                  <span>快捷错因标签（点选写入「已确认错因」，用于能力画像统计）</span>
+                <label class="field-stack">
+                  <span>已确认错因（选填）</span>
+                  <textarea
+                    v-model="confirmedCause"
+                    maxlength="400"
+                    rows="2"
+                    placeholder="例如：第一次入堆就标记访问，错过了后来更短的路径"
+                  />
+                </label>
+
+                <details class="optional-causes">
+                  <summary>常用错因标签（可选）</summary>
                   <div class="quick-mistake-chips">
                     <button
                       v-for="chip in QUICK_MISTAKES"
@@ -1383,17 +1396,7 @@ onUnmounted(() => {
                       <Check v-if="hasQuickChip(chip)" :size="12" />{{ chip }}
                     </button>
                   </div>
-                </div>
-
-                <label class="field-stack">
-                  <span>已确认错因（选填）</span>
-                  <textarea
-                    v-model="confirmedCause"
-                    maxlength="400"
-                    rows="2"
-                    placeholder="点选上方标签，或补充具体定位到的错因"
-                  />
-                </label>
+                </details>
 
                 <label v-if="canChooseTopic" class="field-stack">
                   <span>这次错因属于哪个专题（选填）</span>
@@ -1401,7 +1404,7 @@ onUnmounted(() => {
                     <option value="">根据错因和题目标签判断</option>
                     <option v-for="tag in detail.problem.tags" :key="tag" :value="tag">{{ tag }}</option>
                   </select>
-                  <small class="muted">用于选择回想题和后续复测，不会改动题库标签。</small>
+                  <small class="muted">用于安排后续换题验证，不会改动题库标签。</small>
                 </label>
 
                 <div class="review-two-col">
@@ -1428,6 +1431,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.optional-causes summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.optional-causes[open] summary { margin-bottom: 10px; }
 .review-source-row {
   display: flex;
   flex-wrap: wrap;

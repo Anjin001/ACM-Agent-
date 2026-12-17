@@ -46,6 +46,7 @@ import {
 } from 'lucide-vue-next'
 import TaskList from './components/TaskList.vue'
 import AbilityAssessment from './components/AbilityAssessment.vue'
+import PracticeProfile from './components/PracticeProfile.vue'
 import LearningPage from './components/LearningPage.vue'
 import MemoryPanel from './components/MemoryPanel.vue'
 import RecallPanel from './components/RecallPanel.vue'
@@ -161,7 +162,12 @@ const coachTabs = [
   { key: 'journal', name: '复盘记录' },
 ] as const
 const templateTab = ref<TemplateDrawerTab>('templates')
-const abilityTab = ref<'diagnosis' | 'learning' | 'timed'>('diagnosis')
+const abilityTab = ref<'practice' | 'diagnosis' | 'timed'>('practice')
+const profileSelection = ref('')
+const profileReload = ref(0)
+const practiceOrigin = ref<'home' | 'ability' | 'library'>('home')
+const legacyLearning = ref(false)
+const showRecall = ref(false)
 const practiceTaskId = ref('')
 const showStressOnEnter = ref(false)
 const focusedTaskId = ref('')
@@ -176,6 +182,7 @@ function applyHash(rawHash: string) {
     return
   }
   practiceTaskId.value = ''
+  showStressOnEnter.value = false
   const h = rawHash.replace('#', '')
   if (h === 'plan') {
     view.value = 'home'
@@ -202,11 +209,13 @@ function applyHash(rawHash: string) {
     view.value = 'library'
     drawer.value = null
   } else if (h === 'learning') {
-    view.value = 'ability'
-    abilityTab.value = 'learning'
+    view.value = 'coach'
+    coachTab.value = 'memory'
+    legacyLearning.value = true
     drawer.value = null
   } else if (h === 'ability') {
     view.value = 'ability'
+    abilityTab.value = 'practice'
     drawer.value = null
   } else if (['coach', 'code', 'memory', 'review'].includes(h)) {
     view.value = 'coach'
@@ -274,6 +283,15 @@ watch(
   () => state.value?.username,
   () => {
     profileRequest++
+    memoryRequest++
+    profileSelection.value = ''
+    if (runnerProblem.value?.source === 'practice-note') {
+      runnerProblem.value = null
+      if (drawer.value === 'runner') drawer.value = null
+    }
+    practiceOrigin.value = 'home'
+    showRecall.value = false
+    legacyLearning.value = location.hash === '#learning'
     profileModel.value = null
     profileError.value = ''
     profileLoading.value = false
@@ -475,7 +493,7 @@ const filteredReviews = computed(() => {
   return recentFeedback.value.filter(f => {
     if (journalStatus.value && journalStatus.value !== f.outcome) return false
     const p = problemMap.value[f.problemId]
-    return [p?.code,p?.title,f.problemId,f.note,f.mistakeNote,f.editorialNotes,f.causes?.join(' '),outcomeLabel(f.outcome),formatDate(f.createdAt)]
+    return [p?.code,p?.title,f.problemId,f.note,f.confirmedCause,f.confirmedTopic,f.mistakeNote,f.editorialNotes,f.causes?.join(' '),outcomeLabel(f.outcome),formatDate(f.createdAt)]
       .join(' ').toLowerCase().includes(query)
   })
 })
@@ -489,6 +507,10 @@ function openCoach(tab: CoachTab = 'workspace') {
   if (withinCoach && tab === 'memory') void loadMemory()
 }
 function locateReview(problemId: string) {
+  if (!workspace.value?.feedback.some(f => f.problemId === problemId) && workspace.value?.problemNotes?.[problemId]) {
+    openPracticeCase(problemId)
+    return
+  }
   journalStatus.value = ''
   journalSearch.value = problemId
   openCoach('journal')
@@ -562,6 +584,7 @@ const drawerMeta = computed(() => {
 })
 
 function switchView(next: MainView) {
+  if (next === 'ability') abilityTab.value = 'practice'
   view.value = next
   drawer.value = null
   location.hash = next === 'home' ? 'dashboard' : next
@@ -639,9 +662,14 @@ function handleHash() {
   applyHash(location.hash)
 }
 watch(view, (value, previous) => {
-  if (previous === 'library' && value !== 'library') clearLibraryDrill()
+  if (previous === 'library' && value !== 'library' && value !== 'practice') clearLibraryDrill()
+  if (previous === 'practice' && value !== 'library' && practiceOrigin.value === 'library') clearLibraryDrill()
   if (value === 'ability' || value === 'home') void loadProfileModel()
-  if (value === 'coach' || value === 'home') void loadMemory()
+  if (value === 'coach' || value === 'home' || value === 'ability') void loadMemory()
+  if (value !== 'coach') {
+    showRecall.value = false
+    legacyLearning.value = false
+  }
   if (value === 'library' || value === 'home') void loadUpsolving()
 })
 watch(modal, async (value, oldValue) => {
@@ -1102,6 +1130,58 @@ function setTopics(names: string[]) {
     notify('训练方向已更新')
   })
 }
+function openPracticeCase(problemId: string) {
+  profileSelection.value = problemId
+  switchView('ability')
+}
+async function refreshProfile() {
+  try { await refreshAssessmentState() } catch { notify('训练记录更新失败，请重试', true) }
+  profileReload.value++
+  await Promise.all([loadProfileModel(), loadMemory()])
+}
+function profileNoteSaved(data: AppState) {
+  if (state.value?.username !== data.username) return
+  if (runnerProblem.value?.source === 'practice-note') runnerProblem.value = null
+  if (state.value.revision <= data.revision) adopt(data, false)
+  memoryChanged()
+}
+function practiceTopic(topic: string) {
+  const level = workspace.value?.profile.manualLevel || (canAssess.value && workspace.value?.sync.rating)
+    ? trainingLevel.value : null
+  const band = level ? Math.round(level / 100) * 100 : 0
+  const minRating = band ? Math.max(0, band - 200) : 0
+  const maxRating = band ? band + 200 : 0
+  drillToProblems({
+    topic: topic || 'all', completion: 'unsolved', minRating, maxRating,
+    label: (topic || '未完成题目') + (band ? ' · CF ' + minRating + '–' + maxRating : ''),
+  })
+}
+async function discussProblem(question: string) {
+  openCoach('workspace')
+  await nextTick()
+  coachChat.value?.discussProblem(question)
+}
+async function inspectCode(report: boolean) {
+  if (state.value?.demo && !report) { modal.value = 'auth'; return }
+  openCoach('workspace')
+  await nextTick()
+  coachChat.value?.openCodeSection(report)
+}
+function revisit(problemId: string, stress = false) {
+  if (!state.value) return
+  if (state.value.demo) { modal.value = 'auth'; return }
+  const owner = state.value.username
+  const origin = view.value === 'ability' ? 'ability' : 'library'
+  act('practice', async () => {
+    const opened = await api<{ practice: { taskId: string } }>('/practice/revisit', 'POST', { problemId })
+    const latest = await api<AppState>('/state')
+    if (state.value?.username !== owner || latest.username !== owner) return
+    adopt(latest, false)
+    if (view.value !== origin) return
+    profileSelection.value = problemId
+    enterPractice(opened.practice.taskId, stress, origin)
+  })
+}
 function openPractice(task: Task, showStress = false) {
   if (state.value?.demo) {
     modal.value = 'auth'
@@ -1123,7 +1203,8 @@ function openCounterexampleLab() {
     enterPractice(opened.practice.taskId, true)
   })
 }
-function enterPractice(id: string, showStress = false) {
+function enterPractice(id: string, showStress = false, origin: 'home' | 'ability' | 'library' = 'home') {
+  practiceOrigin.value = origin
   showStressOnEnter.value = showStress
   practiceTaskId.value = id
   view.value = 'practice'
@@ -1716,9 +1797,9 @@ onUnmounted(() => {
               </div>
               <div v-else class="focus-pillar-body">
                 <h2>{{ plan ? '当前没有待做题' : '开始第一道练习' }}</h2>
-                <p class="focus-rationale">从站内小练习开始，或让教练按你的时间和目标排题。不用先绑定 CF。</p>
+                <p class="focus-rationale">直接选一道题开始写代码，或让教练按你的时间和目标排题。</p>
                 <div class="focus-pillar-actions">
-                  <button class="focus-cta" @click="abilityTab = 'learning'; switchView('ability')">试试微练习</button>
+                  <button class="focus-cta" @click="practiceTopic('')">去题库练习</button>
                   <button class="focus-ghost" @click="generate">生成计划草稿</button>
                 </div>
               </div>
@@ -1764,15 +1845,12 @@ onUnmounted(() => {
           <section class="memory-ribbon" aria-label="教练提醒">
             <div><Sparkles :size="17" /><strong>{{ nextCheck ? '换题复测' : '教练记忆' }}</strong>
               <span v-if="nextCheck">{{ nextCheck.topic }} · {{ nextCheck.cause }}，已在 {{ nextCheck.problemCount }} 道题中出现</span>
-              <span v-else-if="memoryData.recall?.cards.length">{{ memoryData.recall.cards[0].reason }} · 试试 {{ memoryData.recall.cards[0].skill }}</span>
               <span v-else-if="topRecurringMistake">{{ topRecurringMistake.reminder }}</span>
               <span v-else>{{ activeMemories.length }} 条有效记录 · 完成复盘后，可以更正教练的判断。</span>
             </div>
             <div>
               <button v-if="nextCheck" class="text-button" :disabled="!!busy" @click="scheduleRetest(nextCheck.id)">安排复测</button>
-              <button class="text-button" @click="openCoach('memory')">
-                {{ memoryData.recall?.cards.length ? '今日回想 · ' + memoryData.recall.cards.length + ' 张' : '查看记忆' }} <ArrowRight :size="13" />
-              </button>
+              <button class="text-button" @click="switchView('ability')">实战复盘 <ArrowRight :size="13" /></button>
             </div>
           </section>
 
@@ -2089,6 +2167,7 @@ onUnmounted(() => {
             :plan-problem-ids="planProblemIds"
             :busy="busy"
             @add-to-plan="addLibraryProblem"
+            @practice="revisit"
             @clear-drill="clearLibraryDrill"
           />
 
@@ -2127,20 +2206,20 @@ onUnmounted(() => {
             :loading="profileLoading"
             :error="profileError"
             :demo="state.demo"
-            :initial-tab="abilityTab"
-            @refresh="loadProfileModel"
+            v-model:active-tab="abilityTab"
+            @refresh="refreshProfile"
+            @locate="openPracticeCase"
             @open-plan="switchView('home')"
             @open-settings="openCfBinding"
             @drill-problems="drillToProblems"
           >
-            <template #learning>
-              <LearningPage
-                embedded
-                :state="state"
-                @update="handleLearningUpdate"
-                @memory="openCoach('memory')"
-                @route="setTopics"
-              />
+            <template #practice>
+              <PracticeProfile :key="state.username" v-model:selection="profileSelection"
+                :state="state" :problems="problemMap" :memory="memoryData" :busy="!!busy || !!memoryBusy"
+                :planned="currentPlanWeek ? tasks.filter(t => t.status === 'todo') : []" :refresh-key="profileReload"
+                @login="modal = 'auth'" @journal="locateReview" @discuss="discussProblem" @code="inspectCode"
+                @settings="openCfBinding" @browse="practiceTopic" @practice="revisit" @replay="openRunnerWithProblem"
+                @memory="openCoach('memory')" @retest="scheduleRetest" @update="profileNoteSaved" @refresh="refreshProfile" />
             </template>
             <TimedAssessment
               :key="state.username"
@@ -2178,16 +2257,26 @@ onUnmounted(() => {
               @preview="propose" @discard="dismissDraft" @accept="acceptProposal" @undo="undo" @practice="openPractice"
               @settings="openDrawer('settings')" />
           </div>
-          <RecallPanel v-if="coachTab === 'memory' && memoryData.recall" :key="'recall-' + state.username"
-            :feedback="workspace!.feedback" @ask="discussRecall"
-            :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
-            :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
-            @retest="scheduleRetest" @learn="abilityTab = 'learning'; switchView('ability')" />
           <MemoryPanel v-if="coachTab === 'memory'" :key="state.username"
             :observations="memoryData.observations" :events="memoryData.events" :tracks="memoryData.recall?.tracks"
             :scheduled="scheduledChecks" :busy="memoryBusy || busy"
             @correct="correctMemory" @remove="removeMemory" @add="addMemory" @refresh="loadMemory"
             @retest="scheduleRetest" @locate="locateReview" />
+          <div v-if="coachTab === 'memory'" class="optional-recall">
+            <details :open="showRecall" @toggle="showRecall = ($event.target as HTMLDetailsElement).open">
+              <summary>回想与反例记录 · 选做</summary>
+              <RecallPanel v-if="showRecall && memoryData.recall" :key="'recall-' + state.username"
+            :feedback="workspace!.feedback" @ask="discussRecall"
+            :deck="memoryData.recall" :demo="state.demo" :scheduled="scheduledChecks" :observations="memoryData.observations"
+            :busy="!!memoryBusy || !!busy" @updated="receiveRecall" @refresh="loadMemory" @locate="locateReview"
+            @retest="scheduleRetest" @learn="switchView('ability')" />
+            </details>
+            <details :open="legacyLearning" @toggle="legacyLearning = ($event.target as HTMLDetailsElement).open">
+              <summary>概念自测与历史记录 · 选做</summary>
+              <LearningPage v-if="legacyLearning" embedded :state="state" @update="handleLearningUpdate"
+                @memory="legacyLearning = false; showRecall = true" @route="setTopics" />
+            </details>
+          </div>
           <template v-if="coachTab === 'journal'">
           <section class="panel review-panel">
             <div class="panel-heading">
@@ -2224,7 +2313,9 @@ onUnmounted(() => {
                   <button class="button outline" :disabled="!!busy" @click="confirmPass(item.id,'none')">我独立完成了</button>
                   <button class="button outline" :disabled="!!busy" @click="confirmPass(item.id,'used')">我用过提示或题解</button>
                 </div>
-                <p v-if="item.mistakeNote">卡点 · {{ item.mistakeNote }}</p>
+                <p v-if="item.confirmedCause">已确认错因{{ item.confirmedTopic ? ' · ' + item.confirmedTopic : '' }} · {{ item.confirmedCause }}</p>
+                <p v-if="item.mistakeNote">{{ item.confirmedCause != null ? '待核对' : '卡点' }} · {{ item.mistakeNote }}</p>
+                <button type="button" class="text-button" @click="openPracticeCase(item.problemId)">回看实战记录 ↗</button>
                 <p v-if="item.note">{{ item.note }}</p>
                 <p v-if="item.editorialNotes">题解 · {{ item.editorialNotes }}</p>
                 <p v-if="item.firstHelpAt" class="muted small-text">本次有教练或毛怪的同题提示记录</p>
@@ -2253,7 +2344,9 @@ onUnmounted(() => {
           :ai-configured="state.aiConfigured"
           :sync-status="syncJob.status"
           :open-stress="showStressOnEnter"
-          @back="switchView('home')"
+          :origin="practiceOrigin"
+          @back="switchView(practiceOrigin)"
+          @profile="openPracticeCase"
           @sync="syncCf('incremental')"
           @saved="refreshPracticeState"
           @memory="openCoach('memory')"
@@ -2632,20 +2725,6 @@ onUnmounted(() => {
               <input v-model="feedback.checkedTarget" type="checkbox" />
               已核对上次的易错点，本题没有再犯。到期后独立通过可获星果。
             </label>
-            <div class="field-label">快捷错因标签（点选）</div>
-            <div class="quick-mistake-chips">
-              <button
-                v-for="chip in quickMistakes"
-                :key="chip"
-                type="button"
-                class="mistake-chip"
-                :class="{ selected: hasMistakeChip(chip) }"
-                @click="toggleMistakeChip(chip)"
-              >
-                <Check v-if="hasMistakeChip(chip)" :size="12" />{{ chip }}
-              </button>
-            </div>
-
             <label>
               实际用时（分钟）
               <input v-model.number="feedback.minutes" type="number" min="1" max="600" required />
@@ -2653,8 +2732,17 @@ onUnmounted(() => {
 
             <label>
               失误备注（选填）
-              <input v-model="feedback.mistakeNote" maxlength="400" placeholder="点选上方标签，或简短补充" />
+              <input v-model="feedback.mistakeNote" maxlength="400" placeholder="哪组数据错了？你改了哪一行？" />
             </label>
+            <details class="optional-causes">
+              <summary>常用错因标签（可选）</summary>
+              <div class="quick-mistake-chips">
+                <button v-for="chip in quickMistakes" :key="chip" type="button" class="mistake-chip"
+                  :class="{ selected: hasMistakeChip(chip) }" @click="toggleMistakeChip(chip)">
+                  <Check v-if="hasMistakeChip(chip)" :size="12" />{{ chip }}
+                </button>
+              </div>
+            </details>
 
             <button type="button" class="text-button" @click="showExtraReview = !showExtraReview">
               {{ showExtraReview ? '收起详细笔记' : '+ 补充思路与题解要点（选填）' }}
@@ -2733,3 +2821,11 @@ onUnmounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.optional-recall { display: grid; gap: 10px; margin-top: 16px; }
+.optional-recall > details { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+.optional-recall > details > summary, .optional-causes summary { cursor: pointer; color: var(--ink-soft); font-size: 13px; }
+.optional-recall > details > summary { padding: 14px 18px; }
+.optional-causes[open] summary { margin-bottom: 8px; }
+</style>
