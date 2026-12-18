@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { topicDefinitions, cfTagMap, curatedProblems } from './topics.mjs'
+import { topicDefinitions, cfTagMap, curatedProblems, supplementalProblems } from './topics.mjs'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const data = process.argv[2]
   ? JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
@@ -54,6 +54,21 @@ for (const [code, title, tags, level] of curatedProblems)
     maxLevel: level + 400,
     provenance: '人工精选；名称为训练主题，难度与内容以洛谷原题为准',
   })
+for (const { code, title, tags, minutes } of supplementalProblems) {
+  problems.push({
+    id: `LG-${code}`,
+    platform: 'LG',
+    code,
+    title,
+    url: `https://www.luogu.com.cn/problem/${code}`,
+    tags,
+    rating: null,
+    difficulty: '专项练习',
+    minutes,
+    provenance: '人工精选，阶段标签仅供排期参考',
+  })
+}
+const luogu = problems.filter((p) => p.platform === 'LG').length
 const topics = topicDefinitions.map((topic) => ({
   ...topic,
   examples: curatedProblems.filter((p) => p[2].includes(topic.name)).map((p) => `LG-${p[0]}`),
@@ -67,7 +82,7 @@ fs.writeFileSync(
     {
       snapshot: date,
       cf: problems.filter((p) => p.platform === 'CF').length,
-      luogu: curatedProblems.length,
+      luogu,
       topics: topics.length,
     },
     null,
@@ -78,6 +93,6 @@ console.log(
   JSON.stringify({
     problems: problems.length,
     topics: topics.length,
-    luogu: curatedProblems.length,
+    luogu,
   }),
 )

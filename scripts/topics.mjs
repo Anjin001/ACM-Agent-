@@ -766,3 +766,9 @@ export const curatedProblems = [
   ['P3804', '后缀自动机', ['后缀自动机'], 2400],
   ['P3803', '多项式乘法', ['多项式与FFT', 'NTT'], 2100],
 ]
+
+// Extra practice in the merged catalog, without a target rating or a route example.
+export const supplementalProblems = [
+  { code: 'P1452', title: '[USACO03FALL] Beauty Contest G', tags: ['计算几何'], minutes: 65 },
+  { code: 'P1742', title: '最小圆覆盖', tags: ['计算几何'], minutes: 75 },
+]
