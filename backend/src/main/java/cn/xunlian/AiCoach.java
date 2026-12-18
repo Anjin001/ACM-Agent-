@@ -3,6 +3,8 @@ package cn.xunlian;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.net.http.*;
@@ -294,6 +296,23 @@ public class AiCoach {
         }
     }
 
+    JsonNode diagnosticReply(Account account, String system, Object context, int timeout) {
+        try {
+            var config = credentials(account);
+            if (config == null) throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "请先在个人设置中保存模型配置。");
+            JsonNode result = json.readTree(complete(config, system, context, timeout, true));
+            if (result == null || !result.isObject()) throw new IllegalArgumentException();
+            return result;
+        } catch (ResponseStatusException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            if (ex instanceof InterruptedException) Thread.currentThread().interrupt();
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY, failureMessage(ex) + " 当前题组和作答已保留。");
+        }
+    }
+
     JsonNode workspaceReply(Account account, String system, Object context) {
         try {
             LocalAiSettings.Credentials config = credentials(account);
@@ -386,8 +405,13 @@ public class AiCoach {
     }
 
     private String complete(LocalAiSettings.Credentials config, String system, Object context, int timeoutSeconds) throws Exception {
+        return complete(config, system, context, timeoutSeconds, context instanceof DiagnosisModel.Input);
+    }
+
+    private String complete(LocalAiSettings.Credentials config, String system, Object context, int timeoutSeconds,
+                            boolean fastJson) throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
-        var requested=requestModel(config.baseUrl(),config.model(),context instanceof DiagnosisModel.Input);
+        var requested=requestModel(config.baseUrl(),config.model(),fastJson);
         body.put("model",requested.model());
         if (!requested.thinking().isBlank()) body.put("thinking",Map.of("type",requested.thinking()));
         body.put("messages", List.of(

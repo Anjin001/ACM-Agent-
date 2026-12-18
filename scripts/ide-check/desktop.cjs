@@ -94,6 +94,9 @@ async function run() {
   const win=await waitFor('desktop window',()=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().startsWith(base+'/')))
   const pet=await waitFor('desktop precheck',()=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/pet.html')))
   await waitFor('companion readiness',async()=> (await health()).service==='xunlian-ide-bridge')
+  // A window URL is visible before Electron's first loadURL promise settles.
+  // Navigating earlier cancels startup with ERR_ABORTED on slower machines.
+  await waitFor('initial desktop navigation',()=>!win.webContents.isLoadingMainFrame())
   await win.loadURL(base+'/#ability')
   await waitFor('profile',()=>win.webContents.executeJavaScript("!!document.querySelector('.practice-profile')"))
   const inspect=()=>win.webContents.executeJavaScript("document.querySelector('.diagnosis')?.innerText || ''")

@@ -313,6 +313,113 @@ test('八维雷达悬停时图例和图形位置稳定，点击仍能按领域�
   assert.equal(await page.getByLabel('筛选专题').inputValue(), 'area:查找与决策')
 })
 
+test('AI 出题须主动触发，复核、换题失败保护、重开原题、实战资源和长期回想贯通', async t => {
+  const calls = []
+  let fail = false
+  let generated = []
+  const provider = createServer(async (req, res) => {
+    req.setEncoding('utf8')
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const payload = JSON.parse(body)
+    const input = JSON.parse(payload.messages[1].content)
+    calls.push(input)
+    if (fail) {
+      res.writeHead(429).end('local-test-only')
+      return
+    }
+    let reply
+    if (input.kind === 'diagnostic-generate') {
+      generated = input.tasks.map(({ topic }, i) => ({
+        topic, prompt: '【' + topic + '】' + [
+          '同一个点可以从两条边走到，怎样避免重复加入队列？',
+          '在网格中从多个边界同时出发，何时记录已经到过的格子？',
+          '无权图中的最短步数应该在哪个阶段首次确定？',
+          '按层遍历时如何防止重复边引起队列额外增长？',
+          '对于有环的状态图，怎样确保每个状态至多处理一次？',
+          '从一组起点同时搜索，什么做法能避免相邻节点间反复探索？',
+        ][i],
+        options: ['第一次入队时标记', '只在出队时标记', '每次都清空标记', '完全忽略入队标记'],
+        answer: 0,
+        hints: ['观察第一次入队', '考虑两个相邻的点', '检查访问标记何时生效'],
+        explanation: '第一次入队就记录访问状态，可以避免在出队之前又被别的点加入。'
+      }))
+      reply = { questions: generated }
+    } else {
+      reply = { answers: input.questions.map(q => q.options.indexOf('第一次入队时标记')) }
+    }
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] }))
+  }).listen(0, '127.0.0.1')
+  t.after(() => provider.close())
+  await once(provider, 'listening')
+  const { page, api, button } = await profileFixture(t)
+  await page.goto('/#learning')
+  const quiz = page.getByRole('region', { name: '理解题诊断' })
+  const rows = quiz.locator('.diagnostic-question')
+  await rows.nth(5).waitFor()
+  await button('AI 出题').click()
+  await button('去配置模型').click()
+  await page.locator('#ai-settings-section').waitFor()
+  await api('/settings/ai', {
+    baseUrl: 'http://127.0.0.1:' + provider.address().port + '/v1', model: 'private-model', apiKey: 'local-test-only',
+  }, 'PUT')
+  await page.goto('/#learning')
+  await page.reload()
+  await rows.nth(5).waitFor()
+  await button('算法进阶').click()
+  await button('AI 出题').click()
+  await button('拓展新专题').click()
+  for (const width of [320, 390, 1024, 1440]) {
+    await page.setViewportSize({ width, height: 890 })
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'AI 面板 ' + width)
+  }
+  assert.equal(calls.length, 0)
+  await button('生成 6 道题').click()
+  await quiz.getByText('AI 出题 6 道', { exact: true }).waitFor()
+  assert.deepEqual(calls.map(c => c.kind), ['diagnostic-generate', 'diagnostic-review'])
+  assert.equal(calls[0].route, 'algorithms')
+  assert.equal(new Set(calls[0].tasks.map(x => x.topic)).size, 6)
+  assert.equal(calls[0].tasks.some(x => x.revisit), false)
+  assert.doesNotMatch(JSON.stringify(calls[1]), /answer|explanation|hint|local-test-only/)
+  assert.equal(await rows.locator('.answer-explanation').count(), 0)
+  const original = await rows.locator('h3').allInnerTexts()
+  assert.deepEqual(original, generated.map(q => q.prompt))
+  await rows.first().locator('label').nth(1).click()
+  fail = true
+  await button('AI 出题').click()
+  await button('生成 6 道题').click()
+  const alert = quiz.getByRole('alert')
+  await alert.waitFor()
+  assert.match(await alert.innerText(), /限流/)
+  assert.doesNotMatch(await alert.innerText(), /local-test-only/)
+  assert.equal(await rows.locator('input:checked').count(), 1)
+  assert.deepEqual(await rows.locator('h3').allInnerTexts(), original)
+  await quiz.getByRole('button', { name: '取消', exact: true }).click()
+  for (let i=1; i<6; i++) await rows.nth(i).locator('label').first().click()
+  await button('提交诊断并查看解释').click()
+  await quiz.getByText('本次理解题答对 5 / 6').waitFor()
+  assert.equal(await rows.locator('.follow-up a').count(), 12)
+  for (const href of await rows.locator('.follow-up a').evaluateAll(links => links.map(a => a.href))) {
+    assert.match(href, /^https:\/\/(oi-wiki\.org\/[a-z0-9/-]+|cses\.fi\/problemset\/task\/\d+\/)$/)
+  }
+  await page.reload()
+  await rows.nth(5).waitFor()
+  assert.notDeepEqual(await rows.locator('h3').allInnerTexts(), original)
+  await button('上次 AI 题').click()
+  await quiz.getByText('AI 出题 6 道', { exact: true }).waitFor()
+  assert.deepEqual(await rows.locator('h3').allInnerTexts(), original)
+  await page.goto('/#memory')
+  const recall = page.getByRole('region', { name: '今日回想' })
+  await recall.getByText(original[0], { exact: true }).first().waitFor()
+  await recall.locator('.choices label').first().click()
+  await recall.getByText('有把握', { exact: true }).click()
+  await button('提交回想').click()
+  await button('重做理解诊断').click()
+  await quiz.locator('.diagnostic-question:focus').waitFor()
+  assert.deepEqual(await rows.locator('h3').allInnerTexts(), original)
+  assert.equal(calls.length, 3, '刷新、上次 AI 题和重做均不得扣费')
+})
+
 test('理解题刷新、换组与重做互相独立，换题失败保留原有作答', async t => {
   const { page, api, button } = await profileFixture(t)
   await page.goto('/#learning')

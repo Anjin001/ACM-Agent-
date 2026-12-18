@@ -582,6 +582,129 @@ class CoachFlowTest {
     }
 
     @Test
+    void aiDiagnosticsRequireBlindReviewAndArePrivateAndReplayable() throws Exception {
+        MockHttpSession owner = register(), other = register();
+        long user = (Long) owner.getAttribute("userId");
+        var prior = store.snapshot(user);
+        var w = prior.workspace();
+        w.profile.handle = "must-never-send-this";
+        w.profile.manualLevel = true;
+        w.profile.level = 1937;
+        w.assessments.add(new Assessment("history", "algorithms", 0, 1, "2026-01-01T00:00:00Z",
+                List.of(new AssessmentItem("a-kmp", "KMP", 0, 1, false, 0, "PRIVATE-REVIEW")), List.of("KMP")));
+        store.save(user, prior.revision(), w);
+        var calls = new java.util.concurrent.CopyOnWriteArrayList<JsonNode>();
+        var mode = new java.util.concurrent.atomic.AtomicReference<>("good");
+        String key = "local-diagnostics-fixture";
+        HttpServer provider = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        provider.createContext("/v1/chat/completions", exchange -> {
+            try (exchange) {
+                String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode request = json.readTree(raw);
+                if (!("Bearer " + key).equals(exchange.getRequestHeaders().getFirst("Authorization")) ||
+                        raw.contains("must-never-send-this") || raw.contains(key) || raw.contains("PRIVATE-REVIEW") ||
+                        raw.contains("1937") || !request.path("model").asText().equals("private-model")) {
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                JsonNode context = json.readTree(request.at("/messages/1/content").asText());
+                calls.add(context);
+                Object reply;
+                if (context.path("kind").asText().equals("diagnostic-generate")) {
+                    var tasks = context.get("tasks");
+                    List<Object> draft = new ArrayList<>();
+                    for (int i = 0; i < tasks.size(); i++) {
+                        String topic = tasks.get(i).get("topic").asText();
+                        String prompt = switch (mode.get()) {
+                            case "repeat" -> "只改动一个数的相同题目是 " + i + " 吗？";
+                            case "rename" -> "即使把当前专题改写成「" + topic + "」，下面哪个选项才是正确的？";
+                            default -> mode.get() + "「" + topic + "」" + List.of("找出最小可行输入的必要条件是什么？",
+                                    "重复出现的状态中应该丢弃哪个？","在什么前提下可以提前结束算法？","加入一个新元素后哪些信息要更新？",
+                                    "当边权为负时哪一种推论将会失效？","这组数据用何种结构能在时限内完成？").get(i);
+                        };
+                        draft.add(Map.of("prompt",prompt, "topic",topic,
+                                "options",List.of("第一项","第二项","第三项","第四项"),"answer",i%4,
+                                "hints",List.of("先看输入边界","再列出可能状态","最后检验不变量"),
+                                "explanation","只应在判分之后才显示的解释"));
+                    }
+                    reply = Map.of("questions",draft);
+                } else {
+                    var questions = context.path("questions");
+                    List<Integer> answers = new ArrayList<>();
+                    for (int i=0;i<questions.size();i++) {
+                        var choices = questions.get(i).get("options");
+                        int correct = json.convertValue(choices,List.class).indexOf(List.of("第一项","第二项","第三项","第四项").get(i%4));
+                        answers.add(mode.get().equals("wrong") || mode.get().equals("partial") && i==1 ? -1 : correct);
+                    }
+                    reply = Map.of("answers",answers);
+                }
+                byte[] bytes = json.writeValueAsBytes(Map.of("choices",List.of(Map.of("message",
+                        Map.of("content", json.writeValueAsString(reply))))));
+                exchange.sendResponseHeaders(200,bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        provider.start();
+        try {
+            send(owner,"PUT","/api/settings/ai",Map.of("model","private-model","apiKey",key,
+                    "baseUrl","http://127.0.0.1:"+provider.getAddress().getPort()+"/v1"));
+            String url = "/api/learning/generate";
+            Map<String,String> request = Map.of("route","algorithms","mode","review","after","a-kmp");
+            var generated = send(owner,"POST",url,request).get("questions");
+            assertThat(generated.size()).isEqualTo(6);
+            assertThat(generated.toString()).doesNotContain(key,"只应在判分","answer","先看输入");
+            assertThat(generated.at("/0/topic").asText()).isEqualTo("KMP");
+            assertThat(calls).hasSize(2);
+            assertThat(calls.get(0).at("/tasks/0/revisit").asBoolean()).isTrue();
+            assertThat(calls.get(0).path("levelBand").asText()).isEqualTo("竞赛提高");
+            assertThat(calls.get(1).path("kind").asText()).isEqualTo("diagnostic-review");
+            assertThat(calls.get(1).toString()).doesNotContain("explanation","answer","先看输入","hint");
+            assertThat(calls.get(1).at("/questions/0/options/0").asText()).isNotEqualTo("第一项");
+            String id = generated.at("/0/id").asText();
+            assertThat(getJson(owner,"/api/learning").at("/latest/algorithms").asText()).isEqualTo(id);
+            assertThat(getJson(other,"/api/learning").get("latest").size()).isZero();
+            assertThat(state(owner).toString()).doesNotContain("只应在判分");
+            assertThat(catalog(owner, "?route=algorithms&focus="+id)).isEqualTo(generated);
+            mvc.perform(get("/api/learning?focus="+id).session(other)).andExpect(status().isBadRequest());
+            mvc.perform(post("/api/learning/hint").session(other).contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("revision",0,"questionId",id)))).andExpect(status().isBadRequest());
+            long revision = state(owner).get("revision").asLong();
+            var hint = send(owner,"POST","/api/learning/hint",Map.of("questionId",id,"revision",revision));
+            assertThat(hint.path("hint").asText()).isEqualTo("先看输入边界");
+            var choices = new LinkedHashMap<String,Integer>();
+            for(int i=5;i>=0;i--) choices.put(generated.get(i).get("id").asText(),i%4);
+            mvc.perform(post("/api/learning/assessment").session(other).contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("revision",0,"route","algorithms","answers",choices))))
+                    .andExpect(status().isBadRequest());
+            var assessment = send(owner,"POST","/api/learning/assessment",Map.of("revision",hint.at("/state/revision").asLong(),
+                    "route","algorithms","answers",choices));
+            assertThat(assessment.at("/result/correct").asInt()).isEqualTo(6);
+            assertThat(assessment.at("/result/items/0/hintLevel").asInt()).isEqualTo(1);
+            assertThat(assessment.at("/result/items/0/explanation").asText()).contains("只应在判分");
+            assertThat(calls).hasSize(2);
+            for (String failure : List.of("repeat","rename","wrong")) {
+                mode.set(failure);
+                mvc.perform(post(url).session(owner).contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsBytes(request))).andExpect(status().isUnprocessableEntity());
+                assertThat(getJson(owner, "/api/learning").at("/latest/algorithms").asText()).isEqualTo(id);
+            }
+            assertThat(calls).hasSize(6); // Near-duplicates never incur a second model call.
+            mode.set("partial");
+            var replacement = send(owner,"POST",url,Map.of("route","algorithms","mode","explore","after",id)).get("questions");
+            assertThat(replacement.at("/5/source").asText()).isEqualTo("local");
+            assertThat(replacement.at("/4/source").asText()).isEqualTo("ai");
+            assertThat(catalog(owner,"?route=algorithms&focus="+id)).isEqualTo(generated);
+            assertThat(calls.get(6).get("tasks").toString()).doesNotContain("\"revisit\":true");
+            mvc.perform(post(url).session(other).contentType(MediaType.APPLICATION_JSON)
+                    .content(json.writeValueAsBytes(Map.of("route","algorithms","mode","explore","after",id))))
+                    .andExpect(status().isBadRequest());
+            assertThat(calls).hasSize(8);
+        } finally {
+            provider.stop(0);
+        }
+    }
+
+    @Test
     void diagnosticSheetsRotateWithoutLosingAnEarlierSubmissionOrItsHints() throws Exception {
         MockHttpSession session = register();
         var first = catalog(session, "");

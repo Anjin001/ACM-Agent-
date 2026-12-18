@@ -10,6 +10,17 @@ CREATE TABLE IF NOT EXISTS workspaces (
     payload TEXT NOT NULL,
     FOREIGN KEY (user_id) REFERENCES accounts(id)
 );
+-- Keep generated questions and answer keys outside the browser-visible workspace.
+CREATE TABLE IF NOT EXISTS diagnostic_sheets (
+    user_id BIGINT NOT NULL,
+    id VARCHAR(40) NOT NULL,
+    route VARCHAR(16) NOT NULL,
+    created_at BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (user_id, id),
+    FOREIGN KEY (user_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_sheets_recent ON diagnostic_sheets(user_id, route, created_at);
 CREATE TABLE IF NOT EXISTS problems (
     id TEXT PRIMARY KEY,
     payload TEXT NOT NULL

@@ -5,12 +5,15 @@ import {
   History,
   Lightbulb,
   RefreshCw,
+  Sparkles,
+  ExternalLink,
   CheckCircle2,
   CircleHelp,
   ArrowRight,
   FlaskConical,
 } from 'lucide-vue-next'
 import { api } from '../api'
+import { resourcesFor } from '../diagnosticResources'
 import type { AppState, Assessment, ChallengeResult } from '../types'
 interface Question {
   id: string
@@ -19,6 +22,7 @@ interface Question {
   prompt: string
   options: string[]
   hintCount: number
+  source: 'ai' | 'local'
 }
 interface Challenge {
   id: string
@@ -29,13 +33,12 @@ interface Challenge {
   fixes: string[]
 }
 const props = defineProps<{ state: AppState; initialQuestion?: string }>()
-const emit = defineEmits<{ update: [state: AppState]; route: [names: string[]]; memory: [] }>()
+const emit = defineEmits<{ update: [state: AppState]; route: [names: string[]]; memory: []; settings: [] }>()
 const catalog = ref<{ questions: Question[]; challenges: Challenge[] }>({
   questions: [],
   challenges: [],
 })
 const route = ref<string>(history.state?.diagnosticRoute === 'algorithms' ? 'algorithms' : 'foundation')
-const confirmSwitch = ref(false)
 const answers = ref<Record<string, number>>({})
 const hints = ref<Record<string, string>>({})
 const results = ref<Record<string, Assessment>>({})
@@ -83,22 +86,44 @@ async function run(name: string, action: () => Promise<void>) {
     if (mounted) busy.value = ''
   }
 }
+type Change = 'local' | 'generate' | 'resume'
+const aiPanel = ref(false)
+const aiMode = ref<'review' | 'explore'>('review')
+const pending = ref<Change>()
+const latest = ref<Record<string, string>>({})
+const canGenerate = computed(() => !props.state.demo && props.state.aiConfigured)
+const modelCount = computed(() => questions.value.filter(q => q.source === 'ai').length)
+const canResume = computed(() => !!latest.value[route.value] && latest.value[route.value] !== questions.value[0]?.id)
+function closeOptions() {
+  aiPanel.value = false
+  pending.value = undefined
+  if (['generate', 'resume', 'replace'].includes(failed.value)) failed.value = ''
+}
+function toggleAI() {
+  if (aiPanel.value) closeOptions()
+  else {
+    closeOptions()
+    aiPanel.value = true
+  }
+}
 function chooseRoute(name: string) {
   route.value = name
-  confirmSwitch.value = false
-  // A recall link targets the exact original question once. F5 should then open a fresh set on this route.
+  closeOptions()
+  // Consume a one-time recall link. Reloading is always free, even after an AI sheet.
   history.replaceState({ ...history.state, diagnosticRoute: name, diagnosticAfter: questions.value[0]?.id }, '', '#learning')
 }
 
-function load() {
+function load(ignoreFocus = false) {
   run('load', async () => {
     const params = new URLSearchParams()
-    if (props.initialQuestion) params.set('focus', props.initialQuestion)
+    const focus = ignoreFocus ? '' : props.initialQuestion
+    if (focus) params.set('focus', focus)
     else if (history.state?.diagnosticAfter) params.set('after', history.state.diagnosticAfter)
-    const data = await api<typeof catalog.value>('/learning' + (params.size ? '?' + params : ''))
+    const data = await api<typeof catalog.value & { latest: Record<string, string> }>('/learning' + (params.size ? '?' + params : ''))
     if (!mounted) return
     catalog.value = data
-    const target = data.questions.find(q => q.id === props.initialQuestion)
+    latest.value = data.latest ?? {}
+    const target = data.questions.find(q => q.id === focus)
     chooseRoute(target?.route ?? route.value)
     if (target) {
       await nextTick()
@@ -110,24 +135,33 @@ function load() {
 }
 load()
 
-function replaceSet() {
+function replaceSet(change: Change = 'local') {
   if (busy.value || !questions.value.length) return
-  if (answered.value && !result.value && !confirmSwitch.value) {
-    confirmSwitch.value = true
+  if (change === 'generate' && !canGenerate.value) return
+  if (change !== 'generate' && answered.value && !result.value && pending.value !== change) {
+    closeOptions()
+    pending.value = change
     return
   }
   const name = route.value
   const previous = questions.value
   const fromResult = !!result.value
-  run('replace', async () => {
-    const params = new URLSearchParams({ route: name, after: previous[0].id })
-    const data = await api<typeof catalog.value>('/learning?' + params)
+  run(change === 'local' ? 'replace' : change, async () => {
+    const params = new URLSearchParams({ route: name })
+    if (change === 'resume') params.set('focus', latest.value[name])
+    else params.set('after', previous[0].id)
+    type Sheet = { questions: Question[]; latest?: Record<string, string> }
+    const data = change === 'generate'
+      ? await api<Sheet>('/learning/generate', 'POST', { route: name, after: previous[0].id, mode: aiMode.value })
+      : await api<Sheet>('/learning?' + params)
     if (!mounted) return
     const incoming = data.questions.filter(q => q.route === name)
     if (incoming.length !== previous.length || incoming.some(q => previous.some(old => old.id === q.id))) {
       throw new Error('暂未获取到新题，原有作答已保留，请重试。')
     }
-    // Commit only once the request succeeds. Keep the other route and the counterexample editor intact.
+    if (data.latest) latest.value = data.latest
+    if (change === 'generate') latest.value[name] = incoming[0].id
+    // Keep the other route and the counterexample editor intact until a new set is ready.
     delete results.value[name]
     for (const question of previous) {
       delete answers.value[question.id]
@@ -137,7 +171,7 @@ function replaceSet() {
     chooseRoute(name)
     await nextTick()
     quiz.value?.focus({ preventScroll: true })
-    if (fromResult) quiz.value?.scrollIntoView({ block: 'start' })
+    if (fromResult || change !== 'local') quiz.value?.scrollIntoView({ block: 'start' })
   })
 }
 function hint(id: string) {
@@ -164,7 +198,7 @@ function assess() {
     if (mounted) {
       emit('update', data.state)
       results.value[route.value] = data.result
-      confirmSwitch.value = false
+      closeOptions()
       await nextTick()
       quiz.value?.querySelector<HTMLElement>('.assessment-result')?.focus()
     }
@@ -214,7 +248,8 @@ function verify() {
 
 <template>
   <div v-if="failed === 'load'" class="notice error" role="alert">
-    {{ error }} <button type="button" class="text-button" @click="load">重试</button>
+    {{ error }} <button type="button" class="text-button" @click="load()">重试</button>
+    <button v-if="initialQuestion" type="button" class="text-button" @click="load(true)">打开新题组</button>
   </div>
   <div v-else-if="busy === 'load' && !catalog.questions.length" class="notice" role="status">正在读取理解题与反例挑战…</div>
 
@@ -235,19 +270,52 @@ function verify() {
           <button type="button" :aria-pressed="route === 'algorithms'" :disabled="!!busy" @click="chooseRoute('algorithms')">算法进阶</button>
         </div>
         <div class="quiz-tools">
-          <button class="text-button" type="button" :disabled="!!busy || confirmSwitch" @click="replaceSet">
+          <button class="text-button ai-trigger" type="button" :disabled="!!busy || !!pending" :aria-expanded="aiPanel"
+            aria-controls="diagnostic-ai" @click="toggleAI"><Sparkles :size="15" />AI 出题</button>
+          <button class="text-button" type="button" :disabled="!!busy || !!pending" @click="replaceSet()">
             <RefreshCw :size="15" />{{ busy === 'replace' ? '正在换题…' : '换一组' }}
           </button>
           <button class="text-button jump" type="button" @click="challengePanel?.focus()">反例挑战 ↓</button>
         </div>
       </div>
-      <div v-if="confirmSwitch" class="switch-confirm" role="group" aria-label="确认换题">
-        <span>本组已答 {{ answered }} 题，换题后未提交的答案会清空。</span>
-        <button type="button" class="text-button" :disabled="!!busy" @click="confirmSwitch = false">继续作答</button>
-        <button type="button" class="button outline" :disabled="!!busy" @click="replaceSet">确认换题</button>
+      <div v-if="aiPanel" id="diagnostic-ai" class="ai-options" role="group" aria-label="AI 出题设置">
+        <template v-if="canGenerate">
+          <div class="ai-choice" role="group" aria-label="出题方式">
+            <button type="button" :disabled="!!busy" :aria-pressed="aiMode === 'review'" @click="aiMode = 'review'">优先补弱</button>
+            <button type="button" :disabled="!!busy" :aria-pressed="aiMode === 'explore'" @click="aiMode = 'explore'">拓展新专题</button>
+          </div>
+          <p>{{ aiMode === 'review' ? '优先练近期答错、用过提示或确认过错因的专题，最多选两个，其余练新专题。' : '尽量避开最近练过的专题，轮换代码跟踪、反例和算法选择等题型。' }}</p>
+          <p class="ai-budget">生成和复核最多调用模型两次，可能产生费用。只发送路线、能力档位、专题和出题要求，复核时发送新题和打乱后的选项。</p>
+          <p v-if="!result && answered" class="ai-warning">新题就绪后会清空当前 {{ answered }} 道未提交的作答。</p>
+          <div class="ai-actions">
+            <button class="button primary" type="button" :disabled="!!busy" @click="replaceSet('generate')">
+              <Sparkles :size="15" />{{ busy === 'generate' ? '正在生成并复核…' : '生成 6 道题' }}
+            </button>
+            <span v-if="busy === 'generate'" role="status">旧题会保留到新题通过检查。</span>
+            <button v-else type="button" class="text-button" @click="closeOptions">取消</button>
+          </div>
+        </template>
+        <template v-else>
+          <p>{{ state.demo ? '登录个人账号后可以使用自己的模型出题。' : '先在个人设置中配置 DeepSeek 或兼容模型，就能根据近期错题生成新题。' }}普通换题始终免费。</p>
+          <button class="text-button" type="button" @click="emit('settings')">{{ state.demo ? '登录个人账号' : '去配置模型' }} <ArrowRight :size="14" /></button>
+        </template>
       </div>
-      <p v-if="failed === 'replace'" class="notice error" role="alert">{{ error }}</p>
-      <p v-if="!result" class="learning-description">每题单选，提交后查看解析。刷新会换题，已提交的记录会保留。</p>
+      <div v-if="pending" class="switch-confirm" role="group" aria-label="确认换题">
+        <span>本组已答 {{ answered }} 题，换题后未提交的答案会清空。</span>
+        <button type="button" class="text-button" :disabled="!!busy" @click="closeOptions">继续作答</button>
+        <button type="button" class="button outline" :disabled="!!busy" @click="replaceSet(pending)">确认换题</button>
+      </div>
+      <p v-if="['replace', 'generate', 'resume'].includes(failed)" class="notice error" role="alert">{{ error }}</p>
+      <div class="set-info">
+        <p v-if="modelCount" class="learning-description">
+          <strong>AI 出题 {{ modelCount }} 道</strong><template v-if="modelCount < questions.length"> · 本地补充 {{ questions.length - modelCount }} 道</template>
+          · 已打乱选项复核，仍可能有误。
+        </p>
+        <p v-else-if="!result" class="learning-description">本地出题 · 刷新免费换题，提交后查看解析和实战题。</p>
+        <button v-if="canResume" type="button" class="text-button" :disabled="!!busy || !!pending" @click="replaceSet('resume')">
+          <History :size="14" />上次 AI 题
+        </button>
+      </div>
 
       <form @submit.prevent="assess">
         <article v-for="(question, index) in questions" :id="'question-' + question.id" :key="question.id"
@@ -255,7 +323,7 @@ function verify() {
           <div class="diagnostic-title">
             <span class="number">{{ index + 1 }}</span>
             <h3 :id="'prompt-' + question.id">{{ question.prompt }}</h3>
-            <small>{{ question.topic }}</small>
+            <small>{{ modelCount && question.source === 'local' ? '本地 · ' : '' }}{{ question.topic }}</small>
           </div>
           <fieldset class="diagnostic-options" :aria-labelledby="'prompt-' + question.id" :disabled="quizLocked">
             <label v-for="(option, optionIndex) in question.options" :key="optionIndex"
@@ -282,6 +350,14 @@ function verify() {
               {{ result.items[index].correct ? '回答正确' : '需要再检查' }} · 正确选项 {{ question.options[result.items[index].answer] }}
             </strong>
             <p>{{ result.items[index].explanation }}</p>
+            <div v-if="resourcesFor(question.topic)" class="follow-up">
+              <a :href="resourcesFor(question.topic)?.lesson" target="_blank" rel="noopener noreferrer">
+                OI Wiki · {{ question.topic }} <ExternalLink :size="12" />
+              </a>
+              <a :href="resourcesFor(question.topic)?.task" target="_blank" rel="noopener noreferrer">
+                CSES · {{ resourcesFor(question.topic)?.title }} <ExternalLink :size="12" />
+              </a>
+            </div>
           </div>
         </article>
         <p v-if="failed === 'assess'" class="notice error" role="alert">{{ error }}</p>
@@ -302,7 +378,7 @@ function verify() {
         </div>
         <div class="actions">
           <button class="button outline" type="button" @click="emit('route', result.suggestedTopics)">根据诊断设置训练专题</button>
-          <button class="text-button" type="button" :disabled="!!busy" @click="replaceSet">开始新一轮作答</button>
+          <button class="text-button" type="button" :disabled="!!busy" @click="replaceSet()">开始新一轮作答</button>
         </div>
       </div>
     </section>
@@ -362,7 +438,7 @@ function verify() {
           <span class="small-text muted">已保存 {{ state.workspace.assessments.length }} 次</span>
         </div>
         <div v-for="item in [...state.workspace.assessments].reverse().slice(0, 5)" :key="item.id" class="assessment-history">
-          <span>{{ item.route === 'foundation' ? '基础路线' : '算法进阶' }}</span>
+          <span>{{ item.route === 'foundation' ? '基础路线' : '算法进阶' }}{{ item.items[0]?.questionId.startsWith('ai-') ? ' · AI' : '' }}</span>
           <strong>{{ item.correct }} / {{ item.total }}</strong>
           <small>{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</small>
         </div>
@@ -403,6 +479,31 @@ function verify() {
 .route-row { justify-content: space-between; }
 .quiz-tools, .switch-confirm { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .quiz-tools .text-button { padding-inline: 0; color: var(--teal); }
+.quiz-tools .ai-trigger {
+  border: 1px solid color-mix(in srgb, var(--teal) 24%, var(--border)); border-radius: 9px;
+  background: var(--tint); padding: 7px 11px;
+}
+.quiz-tools .ai-trigger[aria-expanded="true"], .ai-choice button[aria-pressed="true"] {
+  color: var(--surface); background: var(--teal); border-color: var(--teal);
+}
+.ai-options { margin-top: 14px; padding: 14px; background: var(--tint); border: 1px solid var(--border); border-radius: 12px; }
+.ai-options p { margin: 6px 0; color: var(--ink-soft); font-size: 13px; line-height: 1.65; }
+.ai-options .ai-budget, .ai-actions span { color: var(--muted); font-size: 12px; }
+.ai-options .ai-warning { color: var(--warm); }
+.ai-actions, .ai-choice, .set-info, .follow-up { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; }
+.ai-actions, .follow-up { margin-top: 10px; }
+.ai-actions .primary { font-size: 13px; padding: 8px 13px; }
+.ai-choice { gap: 5px; margin-bottom: 8px; }
+.ai-choice button {
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--ink-soft); font-size: 13px; font-weight: 600;
+}
+.set-info { justify-content: space-between; gap: 4px 10px; }
+.set-info .text-button, .follow-up a, .set-info strong { color: var(--teal); font-weight: 650; font-size: 12.5px; }
+.set-info .text-button { margin-top: 8px; padding: 3px 0; }
+.follow-up a { display: inline-flex; gap: 4px; align-items: center; overflow-wrap: anywhere; text-decoration: none; }
+.follow-up a:hover { text-decoration: underline; }
+.diagnostic-question h3, .diagnostic-options label span, .answer-explanation p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .switch-confirm { margin-top: 12px; padding: 10px 12px; background: var(--tint); border-radius: 10px; font-size: 13px; }
 .switch-confirm span { flex: 1 1 180px; }
 .routes { gap: 5px; }

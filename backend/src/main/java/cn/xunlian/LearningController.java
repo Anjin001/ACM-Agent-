@@ -1,10 +1,7 @@
 package cn.xunlian;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -18,14 +15,35 @@ public class LearningController {
     private final CoachStore store;
     private final CoachController coach;
     private final PetStore pets;
-    private final LearningQuestions questions;
+    private final DiagnosticSheets sheets;
+    private final DiagnosticGenerator generator;
 
-    public LearningController(CoachStore store, CoachController coach, ObjectMapper json, PetStore pets) throws Exception {
+    public LearningController(CoachStore store, CoachController coach, PetStore pets,
+                              DiagnosticSheets sheets, DiagnosticGenerator generator) {
         this.pets = pets;
-        this.store = store; this.coach = coach;
-        try (var input = new ClassPathResource("questions.json").getInputStream()) {
-            questions = new LearningQuestions(json.readValue(input, new TypeReference<>() {}));
+        this.store = store;
+        this.coach = coach;
+        this.sheets = sheets;
+        this.generator = generator;
+    }
+
+    private static List<Map<String,Object>> visible(DiagnosticSheets.Sheet sheet) {
+        List<Map<String,Object>> items = new ArrayList<>();
+        for (Question q : sheet.questions()) {
+            items.add(Map.of("id",q.id(),"route",q.route(),"topic",q.topic(),"prompt",q.prompt(),
+                    "options",q.options(),"hintCount",q.hints().size(),
+                    "source", items.size() < sheet.modelCount() ? "ai" : "local"));
         }
+        return items;
+    }
+
+    @PostMapping("/generate")
+    public Map<String,Object> generate(@RequestBody DiagnosticGenerator.Request request, HttpSession session,
+                                        HttpServletResponse response) {
+        long user = userId(session);
+        response.setHeader("Cache-Control", "no-store");
+        var sheet = generator.generate(user, request);
+        return Map.of("questions", visible(sheet));
     }
 
     @GetMapping
@@ -36,28 +54,30 @@ public class LearningController {
         long user = userId(session);
         response.setHeader("Cache-Control", "no-store");
         if (!route.isEmpty() && !LearningQuestions.ROUTES.contains(route)) throw bad("诊断路线不存在");
-        Question target = focus.isEmpty() ? null : questions.question(focus);
-        if (!focus.isEmpty() && (target == null || !route.isEmpty() && !route.equals(target.route()))) {
+        var target = focus.isEmpty() ? null : sheets.resolve(user, focus);
+        if (!focus.isEmpty() && (target == null || !route.isEmpty() && !route.equals(target.questions().get(0).route()))) {
             throw bad("没有找到要重做的诊断题");
         }
-        Question previous = questions.question(after);
-        List<Question> visible = new ArrayList<>();
-        // Only the rotation cursor lives in the session. Other tabs can still submit their own set.
+        Question previous = sheets.local.question(after);
+        List<Map<String,Object>> publicQuestions = new ArrayList<>();
+        // Switching or refreshing local sheets never incurs a model request.
         synchronized (org.springframework.web.util.WebUtils.getSessionMutex(session)) {
             for (String name : LearningQuestions.ROUTES) {
                 if (!route.isEmpty() && !route.equals(name)) continue;
                 String key = "learning." + user + "." + name;
+                if (target != null && name.equals(target.questions().get(0).route())) {
+                    publicQuestions.addAll(visible(target));
+                    if (target.modelCount() == 0) session.setAttribute(key, sheets.local.setOf(target.questions().get(0)));
+                    continue;
+                }
                 int last = session.getAttribute(key) instanceof Integer value ? value : -1;
-                if (previous != null && name.equals(previous.route())) last = questions.setOf(previous);
-                int index = target != null && name.equals(target.route())
-                        ? questions.setOf(target) : (last + 1) % LearningQuestions.SET_COUNT;
+                if (previous != null && name.equals(previous.route())) last = sheets.local.setOf(previous);
+                int index = (last + 1) % LearningQuestions.SET_COUNT;
                 session.setAttribute(key, index);
-                visible.addAll(questions.sheet(name, index));
+                publicQuestions.addAll(visible(new DiagnosticSheets.Sheet(sheets.local.sheet(name, index), 0)));
             }
         }
-        List<Map<String,Object>> publicQuestions = visible.stream().map(question -> Map.<String,Object>of(
-                "id",question.id(),"route",question.route(),"topic",question.topic(),"prompt",question.prompt(),"options",question.options(),"hintCount",question.hints().size())).toList();
-        return Map.of("questions",publicQuestions,"challenges",List.of(
+        return Map.of("questions",publicQuestions,"latest",sheets.latest(user),"challenges",List.of(
                 Map.of("id","binary","title","二分边界检查","topic","二分","description","程序可能遗漏最后一个候选位置。输入有序数组和目标值，构造反例。","code","while (left < right) {\n  int mid = (left + right) / 2;\n  if (a[mid] == target) return true;\n  if (a[mid] < target) left = mid + 1;\n  else right = mid - 1;\n}\nreturn false;","fixes",List.of("找到目标后继续缩小区间","使用 left <= right 并维护闭区间更新","始终把 left 设为 0")),
                 Map.of("id","overflow","title","整数累加的范围","topic","复杂度分析","description","预设程序用 32 位有符号整数累加。构造一个总和超出范围的数组。","code","int total = 0;\nfor (int x : a) total += x;\nreturn total;","fixes",List.of("使用 64 位整数进行累加","计算后把结果转成字符串","把数组倒序后继续用 int 累加")),
                 Map.of("id","average","title","平均值为什么变小了","topic","模拟","description","预设程序先做整数除法再返回结果。构造一个平均值带小数的数组。","code","long long total = 0;\nfor (int x : a) total += x;\nreturn total / a.size();","fixes",List.of("先排序再求平均","对最后结果取绝对值","在除法前将 total 转换为浮点数"))));
@@ -67,7 +87,7 @@ public class LearningController {
     public Map<String,Object> hint(@RequestBody HintRequest body, HttpSession session) {
         long id = userId(session);
         Snapshot snapshot = checked(id,body.revision());
-        Question question = questions.question(body.questionId());
+        Question question = sheets.lookup(id).apply(body.questionId());
         if (question == null) throw bad("诊断题不存在");
         int level = Math.min(question.hints().size(),snapshot.workspace().learningHints.getOrDefault(question.id(),0)+1);
         snapshot.workspace().learningHints.put(question.id(),level);
@@ -78,9 +98,9 @@ public class LearningController {
     @PostMapping("/assessment")
     @org.springframework.transaction.annotation.Transactional
     public Map<String,Object> assess(@RequestBody AssessmentRequest body, HttpSession session) {
-        List<Question> selected = questions.submitted(body.route(), body.answers());
-        if (selected.isEmpty()) throw bad("请完成同一组的全部理解题后再提交");
         long id=userId(session);
+        List<Question> selected = sheets.submitted(id, body.route(), body.answers());
+        if (selected.isEmpty()) throw bad("请完成同一组的全部理解题后再提交");
         Snapshot snapshot=checked(id,body.revision());
         List<AssessmentItem> items=new ArrayList<>();
         Set<String> suggested=new LinkedHashSet<>();

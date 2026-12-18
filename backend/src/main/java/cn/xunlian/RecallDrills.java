@@ -252,7 +252,7 @@ final class RecallDrills {
         return choice(rng, skill, prompt, "" + value, explanation, wrong.toArray(String[]::new));
     }
 
-    private static Drill choice(Random rng, String skill, String prompt, String answer, String explanation, String... wrong) {
+    static Drill choice(Random rng, String skill, String prompt, String answer, String explanation, String... wrong) {
         List<String> options = new ArrayList<>(List.of(wrong));
         options.add(answer);
         Collections.shuffle(options, rng);

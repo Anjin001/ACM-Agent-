@@ -10,7 +10,8 @@ final class LearningQuestions {
     static final List<String> ROUTES = List.of("foundation", "algorithms");
     // Preserve original IDs and freeze the version of generated questions used in saved assessments.
     private static final String VERSION = "-v1-";
-    static final int SET_COUNT = 13;
+    static final int SET_COUNT = 26;
+    private final Map<String, Integer> positions = new HashMap<>();
     private final Map<String, Question> byId = new HashMap<>();
     private final Map<String, List<List<Question>>> sheets = new LinkedHashMap<>();
 
@@ -21,7 +22,10 @@ final class LearningQuestions {
             for (int n = 0; n < SET_COUNT; n++) {
                 List<Question> set = new ArrayList<>();
                 for (int slot = 0; slot < base.size(); slot++) {
-                    Question q = n == 0 ? base.get(slot) : variant(base.get(slot), slot, n);
+                    // Alternate the original drills with other topics. Never renumber a saved legacy question.
+                    Question q = n % 2 == 1 ? DiagnosticPractice.question(route, n / 2, slot)
+                            : n == 0 ? base.get(slot) : variant(base.get(slot), slot, n / 2);
+                    positions.put(q.id(), n);
                     if (byId.put(q.id(), q) != null) throw new IllegalStateException("Duplicate question " + q.id());
                     set.add(q);
                 }
@@ -38,23 +42,12 @@ final class LearningQuestions {
 
     Question question(String id) { return byId.get(id); }
 
-    int setOf(Question q) {
-        int marker = q.id().indexOf(VERSION);
-        return marker < 0 ? 0 : Integer.parseInt(q.id().substring(marker + VERSION.length()));
-    }
+    int setOf(Question q) { return positions.get(q.id()); }
 
     List<Question> sheet(String route, int index) { return sheets.get(route).get(index); }
 
-    // Look up the entire set from server-owned IDs, never trust submitted order or accept mixed sheets.
-    List<Question> submitted(String route, Map<String, Integer> answers) {
-        if (answers == null || answers.isEmpty()) return List.of();
-        Question first = question(answers.keySet().iterator().next());
-        if (first == null || !first.route().equals(route)) return List.of();
-        var selected = sheet(route, setOf(first));
-        if (answers.size() != selected.size() || selected.stream().anyMatch(q -> !answers.containsKey(q.id()))) {
-            return List.of();
-        }
-        return selected;
+    List<Question> pool(String route) {
+        return sheets.get(route).stream().flatMap(Collection::stream).toList();
     }
 
     private static Question variant(Question base, int slot, int n) {

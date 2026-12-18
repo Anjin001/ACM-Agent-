@@ -22,8 +22,11 @@ public class RecallCoach {
     private final JdbcTemplate db;
     private final TopicService topics;
     private final RecallExamples examples;
+    private final DiagnosticSheets sheets;
 
-    public RecallCoach(CoachStore store, MemoryStore memory, JdbcTemplate db, TopicService topics, RecallExamples examples) {
+    public RecallCoach(CoachStore store, MemoryStore memory, JdbcTemplate db, TopicService topics, RecallExamples examples,
+                       DiagnosticSheets sheets) {
+        this.sheets = sheets;
         this.store = store;
         this.topics = topics;
         this.examples = examples;
@@ -184,6 +187,7 @@ public class RecallCoach {
         Map<String,List<Result>> byKey = rows.stream().collect(Collectors.groupingBy(Result::key));
         List<Result> history = new ArrayList<>();
         List<Entry> entries = new ArrayList<>();
+        var diagnostic = sheets.lookup(user);
         boolean advanced = Planner.trainingLevel(w) >= 1600;
         for (Source s : sources(observations, w)) {
             List<Result> attempts = byKey.getOrDefault(s.key(), List.of());
@@ -200,7 +204,7 @@ public class RecallCoach {
                     && "example".equals(e.role()))) ex = null;
             // Retiring a reminder must not strand a saved example that has never been answered.
             if (s.retired() && attempts.isEmpty() && !prefs.containsKey(s.key()) && ex == null) continue;
-            Entry item = entry(user, s, attempts, settings, today, advanced, ex);
+            Entry item = entry(user, s, attempts, settings, today, advanced, ex, diagnostic);
             if (!settings.paused()) history.addAll(attempts);
             entries.add(item);
         }
@@ -225,7 +229,7 @@ public class RecallCoach {
     }
 
     private static Entry entry(long user, Source s, List<Result> attempts, Preference settings, LocalDate today, boolean advanced,
-                               RecallExamples.Example example) {
+                               RecallExamples.Example example, java.util.function.Function<String, Models.Question> diagnostic) {
         Result last = attempts.isEmpty() ? null : attempts.get(0);
         boolean fresh = last == null || !s.sourceId().equals(last.sourceId());
         int streak = 0;
@@ -279,7 +283,12 @@ public class RecallCoach {
         }
         int seed = Objects.hash(user, s.key());
         String question = s.diagnostic() ? s.key().substring("diagnosis/".length()) : "";
-        RecallDrills.Drill drill = RecallDrills.make(s.topic(), s.cause(), LearningQuestions.originalId(question), s.detail(), seed, attempts.size(), advanced);
+        // New topics may not have an equivalent replay drill. Keep the exact exercise instead of a generic substitute.
+        var exact = question.startsWith("ai-") || question.startsWith("practice-") ? diagnostic.apply(question) : null;
+        RecallDrills.Drill drill = exact == null
+                ? RecallDrills.make(s.topic(), s.cause(), LearningQuestions.originalId(question), s.detail(), seed, attempts.size(), advanced)
+                : new RecallDrills.Drill(exact.topic(), exact.prompt(), exact.options(), exact.answer(), exact.explanation());
+        if (exact != null && !fresh && !surprise) reason = "到期了，重做原题检验掌握情况";
         String material = "v1|" + user + "|" + today + "|" + s.key() + "|" + s.sourceId() + "|" + attempts.size()
                 + "|" + drill.prompt() + "|" + drill.options();
         String token = UUID.nameUUIDFromBytes(material.getBytes(StandardCharsets.UTF_8)).toString();

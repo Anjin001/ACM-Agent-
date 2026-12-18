@@ -596,6 +596,14 @@ const drawerMeta = computed(() => {
   }
 })
 
+function openDiagnosticSettings() {
+  if (state.value?.demo) {
+    modal.value = 'auth'
+    return
+  }
+  openDrawer('settings')
+  void nextTick(() => document.getElementById('ai-settings-section')?.scrollIntoView({ block: 'start' }))
+}
 function openLearning(questionId = '') {
   location.hash = questionId ? 'learning/' + questionId : 'learning'
   window.scrollTo(0, 0)
@@ -2263,7 +2271,7 @@ onUnmounted(() => {
             </template>
             <template #learning>
               <LearningPage :key="state.username" :state="state" :initial-question="learningQuestion"
-                @update="handleLearningUpdate" @memory="openCoach('memory')" @route="setTopics" />
+                @update="handleLearningUpdate" @settings="openDiagnosticSettings" @memory="openCoach('memory')" @route="setTopics" />
             </template>
             <TimedAssessment
               :key="state.username"
@@ -2627,7 +2635,7 @@ onUnmounted(() => {
             </div>
           </section>
 
-          <section class="panel form-panel">
+          <section id="ai-settings-section" class="panel form-panel">
             <h2>大模型教练配置</h2>
             <div class="engine-status">
               <span class="status-dot" :class="{ online: state.aiConfigured }" />
