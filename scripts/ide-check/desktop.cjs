@@ -170,6 +170,9 @@ async function run() {
   const fresh=await precheck()
   assert.equal(fresh.localVerdict,'AC')
   assert.ok(!fresh.autoOjLaunched)
+  assert.ok(fresh.context.lastCheck?.id)
+  assert.equal(fresh.context.lastCheck.localVerdict,'AC')
+  assert.ok(!('context' in fresh.context.lastCheck),'Check history must not recursively include earlier tests')
   flag('switch-test')
   await waitFor('other editor pending',()=>seen('other-dirty'))
   const second=path.join(root,'second-workspace')
@@ -181,6 +184,16 @@ async function run() {
   const otherCheck=await precheck()
   assert.equal(otherCheck.localVerdict,'AC')
   assert.equal(otherCheck.codeLength,correct.length)
+  assert.notEqual(otherCheck.context.lastCheck.id,fresh.context.lastCheck.id)
+  const staleButton=await pet.webContents.executeJavaScript(
+    'window.maoguaiPet.recordLocalComplete({markCompleted:false,checkId:'+JSON.stringify(fresh.context.lastCheck.id)+'})')
+  assert.equal(staleButton.ok,false,'A button from the previous check recorded the new solution')
+  const staleTarget=await pet.webContents.executeJavaScript(
+    'window.maoguaiPet.runPetSubmit({autoSubmitOj:false,target:'+JSON.stringify({
+      filePath:fresh.context.filePath,problemId:fresh.context.problemId,taskId:fresh.context.taskId,
+    })+'})')
+  assert.equal(staleTarget.stage,'target-changed','A stale submission button checked another file')
+  log('Stale pet actions were rejected and check snapshots stay flat')
   flag('switch-checked')
   await waitFor('unrelated document untouched',()=>seen('untouched'))
   fs.writeFileSync(path.join(second,'standalone.cpp'),'int main(){}')
@@ -229,7 +242,14 @@ async function run() {
   fs.writeFileSync(opened.codePath,'')
   await pause(500)
   assert.equal((await precheck()).stage,'empty-code','The last AC must not be reused after clearing main.cpp')
-  log('Template save, second workspace and unbound .cpp checks passed')
+  await waitFor('empty file cleared the previous verdict',async()=>{
+    const state=await health()
+    return !!state.activeContext && !state.activeContext.lastCheck && !state.lastSubmitOutcome
+  })
+  flag('can-apply')
+  await waitFor('empty bound file reset',()=>seen('applied'))
+  assert.ok(fs.readFileSync(opened.codePath,'utf8').includes('@xunlian problemId:CF-706-B'))
+  log('Template save, second workspace, unbound .cpp and bound starter reset checks passed')
   flag('passed')
   log('PASS')
 }

@@ -649,16 +649,13 @@ function renderIdePill(ctx) {
   idePill.classList.remove('hidden')
 }
 
-async function handleLaunchOjSubmit(silent = false) {
+async function handleLaunchOjSubmit(checkId) {
   if (!activeIdeContext) return
   const plat = platformName(activeIdeContext.platform)
   setMood('thinking')
-  showBubble(
-    silent ? `正在后台静默提交至 ${plat}…` : `正在打开 ${plat} 提交窗口并自动填入 C++ 代码…`,
-    6500,
-  )
+  showBubble(`正在准备提交至 ${plat}…`, 6500)
   try {
-    const res = await bridge.launchOjSubmit({ silent })
+    const res = await bridge.launchOjSubmit({ silent: true, checkId })
     if (!res?.ok) {
       setMood('puffed', 4000)
       showBubble(res?.error || '提交至 OJ 失败', 5000)
@@ -669,12 +666,12 @@ async function handleLaunchOjSubmit(silent = false) {
   }
 }
 
-async function handleRecordLocalComplete() {
+async function handleRecordLocalComplete(checkId) {
   if (!activeIdeContext) return
   try {
     const label = activeIdeContext.platform + ' ' + activeIdeContext.code
     const owner = accountEpoch
-    const res = await bridge.recordLocalComplete({ markCompleted: false })
+    const res = await bridge.recordLocalComplete({ markCompleted: false, checkId })
     if (owner !== accountEpoch) return
     if (res?.ok) {
       if (res.pet) applyPetState(res.pet)
@@ -694,6 +691,8 @@ async function triggerPetSubmit() {
     showBubble('先在 VS Code 侧边栏点开一道训练题（或在我面板里点「IDE写」），写完再点我提交！', 5500)
     return
   }
+  const owner = accountEpoch
+  const { problemId, taskId, filePath } = activeIdeContext
   submittingNow = true
   ideSubmitBtn.disabled = true
   ideSubmitLabel.textContent = '评测中…'
@@ -703,13 +702,16 @@ async function triggerPetSubmit() {
   showBubble(`收到！毛怪正在用 g++ 编译 ${activeIdeContext.code} 并跑样例 + 防罚时审查…`, 0)
 
   try {
-    const res = await bridge.runPetSubmit({ autoSubmitOj: true })
+    const res = await bridge.runPetSubmit({ autoSubmitOj: true, target: { problemId, taskId, filePath } })
+    if (owner !== accountEpoch) return
     if (!res || !res.ok) {
       setMood('puffed', 4500)
       showBubble(res?.message || '本地评测未能启动，请检查代码文件和 g++ 工具链。', 6500)
       return
     }
-    if (res.context) renderIdePill(res.context)
+    const checkId = res.context?.lastCheck?.id
+    // The main process broadcasts the matching check before resolving this request.
+    if (!checkId || activeIdeContext?.lastCheck?.id !== checkId) return
 
     if (!res.passedLocal) {
       setMood('puffed', 6500)
@@ -734,11 +736,15 @@ async function triggerPetSubmit() {
       }
       showBubble(msg, 12000, [
         { label: '🔁 改完重测', accent: true, onClick: () => void triggerPetSubmit() },
-        { label: `强行交 ${plat}`, onClick: () => void handleLaunchOjSubmit(true) },
+        { label: `强行交 ${plat}`, onClick: () => void handleLaunchOjSubmit(checkId) },
       ])
       return
     }
 
+    if (!res.autoOjLaunched) {
+      showBubble(res.ojError || '本地样例通过，尚未提交原站。', 7000)
+      return
+    }
     setMood('thinking')
     bounceAndSpark('⚡', 2)
     idePillMeta.textContent = `本地全AC · 静默交${activeIdeContext.platform === 'LG' ? '洛谷' : 'CF'}…`
@@ -751,7 +757,7 @@ async function triggerPetSubmit() {
     }
     showBubble(`${sampleText}${warnText}！正在后台一键提交至 ${plat} 并盯判题结果…`, 0, [
       { label: '👁 查看提交页', onClick: () => void bridge.showOjWindow() },
-      { label: '✅ 改为记本地完成', onClick: () => void handleRecordLocalComplete() },
+      { label: '✅ 改为记本地结果', onClick: () => void handleRecordLocalComplete(checkId) },
     ])
   } catch (err) {
     setMood('puffed', 4500)
@@ -1001,6 +1007,8 @@ bridge.onIdeContext((ctx) => {
 
 bridge.onOjStatus((status) => {
   if (!status) return
+  const checkId = status.problem?.checkId
+  if (!checkId || checkId !== activeIdeContext?.lastCheck?.id) return
   const plat = status.platform === 'LG' ? '洛谷' : 'CF'
   if (status.phase === 'submitting') {
     setMood('thinking')
@@ -1022,10 +1030,10 @@ bridge.onOjStatus((status) => {
     const acts = []
     if (status.phase === 'judging' || status.phase === 'submitting') {
       acts.push({ label: '👁 查看评测页', onClick: () => void bridge.showOjWindow() })
-      acts.push({ label: '✅ 记本地完成', onClick: () => void handleRecordLocalComplete() })
+      acts.push({ label: '✅ 记本地结果', onClick: () => void handleRecordLocalComplete(checkId) })
     } else if (status.phase === 'error' || status.phase === 'timeout') {
-      acts.push({ label: '🔁 重试提交', accent: true, onClick: () => void handleLaunchOjSubmit(true) })
-      acts.push({ label: '✅ 记本地完成', onClick: () => void handleRecordLocalComplete() })
+      acts.push({ label: '🔁 重试提交', accent: true, onClick: () => void handleLaunchOjSubmit(checkId) })
+      acts.push({ label: '✅ 记本地结果', onClick: () => void handleRecordLocalComplete(checkId) })
     }
     showBubble(status.text, status.phase === 'judging' || status.phase === 'submitting' ? 0 : 9500, acts)
   }
@@ -1036,7 +1044,7 @@ bridge.onOjVerdict((verdict) => {
   const code = verdict.problem?.code || ''
   const syncNote = !verdict.saved ? '本地记录保存失败，请到原站核对。'
     : verdict.taskUpdated ? '计划已更新，独立性待确认。' : '已保存判题记录，计划未更改。'
-  if (verdict.problem?.id && activeIdeContext?.problemId !== verdict.problem.id) {
+  if (!verdict.problem?.checkId || activeIdeContext?.lastCheck?.id !== verdict.problem.checkId) {
     showBubble(code + ' · ' + verdict.verdict + '。' + syncNote, 8000)
     void refreshData()
     return

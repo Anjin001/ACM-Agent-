@@ -14,6 +14,7 @@ const {
 } = require('electron')
 const path = require('path')
 const fs = require('fs')
+const { createHash, randomUUID } = require('node:crypto')
 const http = require('http')
 const { spawn } = require('child_process')
 const { detectToolchains, runSamples, runStressTest } = require('./local-runner')
@@ -115,6 +116,20 @@ function stillCurrent(ctx, source) {
   try { return fs.readFileSync(ctx.filePath, 'utf8') === source } catch { return false }
 }
 
+function sourceDigest(code) {
+  return createHash('sha256').update(code).digest('hex')
+}
+
+// A completed check authorizes actions on one saved revision only.
+function matchesCheck(ctx, checkId, code) {
+  if (!checkId || ctx?.lastCheck?.id !== checkId || ctx.dirty) return false
+  try {
+    return ctx.checkedDigest === sourceDigest(code ?? fs.readFileSync(ctx.filePath, 'utf8'))
+  } catch {
+    return false
+  }
+}
+
 function sanitizeIdeContext(ctx) {
   if (!ctx) return null
   return {
@@ -173,10 +188,7 @@ async function hydrateIdeContext(incoming) {
     contentSnapshot: typeof incoming.content === 'string' ? incoming.content : null,
     editor: incoming.editor || 'vscode',
     updatedAt: new Date().toISOString(),
-    lastCheck:
-      sameFile && activeIdeContext.taskId === boundTask && activeIdeContext.problemId === (incoming.problemId || parsed?.problemId)
-        ? activeIdeContext.lastCheck
-        : null,
+    lastCheck: null,
   }
   if (!merged.problemId && !merged.code) return null
   const version = ++ideContextVersion
@@ -210,6 +222,13 @@ async function hydrateIdeContext(incoming) {
 
   // An older statement fetch must not take over after a newer editor selection.
   if (merged.accountEpoch !== accountEpoch || version !== ideContextVersion) return null
+  if (!merged.dirty && currentIdeTarget(merged) &&
+      matchesCheck(activeIdeContext, activeIdeContext.lastCheck?.id, merged.contentSnapshot)) {
+    merged.lastCheck = activeIdeContext.lastCheck
+    merged.checkedDigest = activeIdeContext.checkedDigest
+  } else {
+    lastSubmitOutcome = null
+  }
   activeIdeContext = merged
   if (merged.traceLinked && !merged.dirty && merged.contentSnapshot) {
     void ideDiagnosis.then(trace => trace?.saved(merged, merged.contentSnapshot))
@@ -219,7 +238,9 @@ async function hydrateIdeContext(incoming) {
 }
 
 async function openProblemWorkspace({ problemId, taskId = '', launchVsCode = false, rootDir = '', overwrite = false, templateId = '' }) {
+  const owner = accountEpoch
   const data = await backendApi(`/ide/problems/${encodeURIComponent(problemId)}/statement`, 'GET')
+  if (owner !== accountEpoch) throw new Error('账号已切换，请重新打开题目。')
   const problem = data.problem
   const statement = data.statement
   const targetRoot = rootDir || ideWorkspaceRoot
@@ -312,6 +333,7 @@ async function runPetSubmitCheck(options = {}) {
     companion.broadcastIdeEvent('submit-progress', { stage: 'cancelled', code: ctx.code, text: message })
     return { ok: false, stage: 'target-changed', message }
   }
+  if (options.target && !currentIdeTarget({ ...options.target, accountEpoch })) return changed()
   const ack = await requestIdeSave(ctx.filePath)
   if (!currentIdeTarget(ctx)) return changed()
   if ((ack && ack.saved !== true) || (!ack && (ctx.dirty || activeIdeContext.dirty))) {
@@ -424,14 +446,16 @@ async function runPetSubmitCheck(options = {}) {
       suggestion: f.suggestion,
     })),
     reviewSummary: reviewResult?.summary || '',
-    context: sanitizeIdeContext(ctx),
     codeLength: latestCode.length,
     checkedAt: new Date().toISOString(),
   }
 
   if (!stillCurrent(ctx, latestCode)) return changed()
   ctx = activeIdeContext
-  ctx.lastCheck = summaryPayload
+  // Keep a flat snapshot. Embedding the prior context here would grow on each re-run.
+  ctx.lastCheck = { ...summaryPayload, id: randomUUID() }
+  ctx.checkedDigest = sourceDigest(latestCode)
+  summaryPayload.context = sanitizeIdeContext(ctx)
   lastSubmitOutcome = summaryPayload
   broadcastIdeContext()
   companion.broadcastIdeEvent('submit-progress', {
@@ -455,16 +479,20 @@ async function runPetSubmitCheck(options = {}) {
     const result = await launchOjSubmitFromPet({ silent: true }, { ctx, code: latestCode })
     if (result?.stage === 'target-changed') return changed()
     summaryPayload.autoOjLaunched = !!result?.ok
+    if (!result?.ok) summaryPayload.ojError = result?.error || '未启动原站提交。'
   }
 
   return summaryPayload
 }
 
-async function launchOjSubmitFromPet({ silent = true } = {}, verified = null) {
+async function launchOjSubmitFromPet({ silent = true, checkId } = {}, verified = null) {
   const ctx = verified?.ctx || activeIdeContext
   if (!ctx) {
     return { ok: false, error: '当前没有锁定的题目' }
   }
+  const id = verified ? ctx.lastCheck?.id : checkId
+  const changed = { ok: false, stage: 'target-changed', error: '题目或代码已变更，请重新评测。' }
+  if (!matchesCheck(ctx, id, verified?.code)) return changed
   let code = verified?.code
   if (!verified) {
     try {
@@ -483,10 +511,11 @@ async function launchOjSubmitFromPet({ silent = true } = {}, verified = null) {
   } catch {
     // ignore
   }
-  if (!stillCurrent(ctx, code)) return { ok: false, stage: 'target-changed', error: '题目或代码已变更，请保存解法后重试。' }
+  if (!stillCurrent(ctx, code) || !matchesCheck(activeIdeContext, id, code)) return changed
   return ojSubmitter.openSubmit({
     problem: {
       accountEpoch,
+      checkId: id,
       traceLinked: !!ctx.traceLinked,
       id: ctx.problemId,
       platform: ctx.platform,
@@ -496,6 +525,7 @@ async function launchOjSubmitFromPet({ silent = true } = {}, verified = null) {
     },
     code,
     handle,
+    localCheck: ctx.lastCheck,
     taskId: ctx.taskId || '',
     silent,
   })
@@ -508,7 +538,7 @@ async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', oj
     taskId: ctx.taskId || '',
     problemId: ctx.problemId || ctx.code,
     mode: ojVerdict ? 'local+oj' : 'local',
-    localVerdict: check.localVerdict || 'AC',
+    localVerdict: check.localVerdict || '未核对',
     passedSamples: check.passedCount || 0,
     totalSamples: check.totalCount || 0,
     findingsCount: check.findingsCount || 0,
@@ -574,13 +604,13 @@ const ojSubmitter = createOjSubmitter({
     }
     companion.broadcastIdeEvent('oj-status', status)
   },
-  async onVerdict(verdict) {
+  async onVerdict(verdict, localCheck) {
     // The editor may have switched problems while the judge was running.
     const submitted = verdict.problem
     if (!submitted?.id || submitted.accountEpoch !== accountEpoch) return
     const ctx = {
       problemId: submitted.id, taskId: verdict.taskId || '',
-      lastCheck: activeIdeContext?.problemId === submitted.id ? activeIdeContext.lastCheck : null,
+      lastCheck: localCheck,
     }
     void ideDiagnosis.then(trace => trace?.judged({ ...ctx, accountEpoch: submitted.accountEpoch,
       traceLinked: !!submitted.traceLinked }, verdict.verdict))
@@ -690,17 +720,14 @@ const companion = createCompanionServer({
       return res
     }
     if (pathname === '/ide/templates/render-starter' && method === 'POST') {
-      const problem = body?.problem || (activeIdeContext ? {
-        id: activeIdeContext.problemId,
-        platform: activeIdeContext.platform,
-        code: activeIdeContext.code,
-        title: activeIdeContext.title,
-        url: activeIdeContext.url,
-      } : { id: 'CF-474-B', platform: 'CF', code: '474B', title: 'Worms', url: 'https://codeforces.com/problemset/problem/474/B' })
+      // Require the editor's own binding; never borrow another tab's task or problem.
+      const problem = body?.problem
+      if (!problem?.id && !problem?.code) throw new Error('请先打开已绑定的题目文件')
       const rendered = templateStore.renderStarterCode({
         problem,
-        taskId: body?.taskId || activeIdeContext?.taskId || '',
+        taskId: body?.taskId || '',
         templateId: body?.templateId || '',
+        draftCode: body?.draftCode,
       })
       return { ok: true, ...rendered }
     }
@@ -708,6 +735,7 @@ const companion = createCompanionServer({
       if (body?.clear) {
         ideContextVersion++
         activeIdeContext = null
+        lastSubmitOutcome = null
         broadcastIdeContext()
         return { ok: true, activeContext: null }
       }
@@ -1288,6 +1316,7 @@ ipcMain.handle('desktop:spotlight-shortcut', () => spotlightShortcut)
 ipcMain.on('desktop:notify-event', (_event, payload) => {
   if (payload?.type === 'account-changed') {
     accountEpoch++
+    ojSubmitter.close()
     ideContextVersion++
     void ideDiagnosis.then(trace => trace?.reset())
     activeIdeContext = null
@@ -1519,6 +1548,9 @@ ipcMain.handle('pet:show-oj-window', () => {
 })
 
 ipcMain.handle('pet:record-complete', async (_event, payload) => {
+  if (!matchesCheck(activeIdeContext, payload?.checkId)) {
+    return { ok: false, error: '题目或代码已变更，请重新评测。' }
+  }
   return await recordSubmitToBackend({
     markCompleted: payload?.markCompleted !== false,
     ojPlatform: payload?.ojPlatform || '',

@@ -189,6 +189,7 @@ public class IdeController {
             @RequestParam int contestId,
             @RequestParam String index,
             @RequestParam(defaultValue = "0") long afterEpoch,
+            @RequestParam(defaultValue = "0") long submissionId,
             HttpServletRequest request) {
         ensureUserId(request);
         String cleanHandle = Objects.toString(handle, "").trim();
@@ -213,11 +214,24 @@ public class IdeController {
             }
             for (JsonNode row : root.path("result")) {
                 long createdAt = row.path("creationTimeSeconds").asLong(0);
-                if (afterEpoch > 0 && createdAt + 15 < afterEpoch) continue;
+                // An earlier AC on the same problem must not settle this submission.
+                if (createdAt < afterEpoch) continue;
+                long subId = row.path("id").asLong(0);
+                if (subId <= 0 || (submissionId > 0 && subId != submissionId)) continue;
+                JsonNode members = row.path("author").path("members");
+                if (members.isArray()) {
+                    boolean ours = false;
+                    for (JsonNode member : members) {
+                        if (cleanHandle.equalsIgnoreCase(member.path("handle").asText())) {
+                            ours = true;
+                            break;
+                        }
+                    }
+                    if (!ours) continue;
+                }
                 JsonNode prob = row.path("problem");
                 if (prob.path("contestId").asInt(-1) == contestId
                         && cleanIndex.equalsIgnoreCase(prob.path("index").asText(""))) {
-                    long subId = row.path("id").asLong(0);
                     String verdict = row.path("verdict").asText("TESTING");
                     int passedTests = row.path("passedTestCount").asInt(0);
                     int timeMs = row.path("timeConsumedMillis").asInt(0);

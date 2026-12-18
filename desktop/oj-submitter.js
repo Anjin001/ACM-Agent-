@@ -1,5 +1,4 @@
-const { BrowserWindow, clipboard } = require('electron')
-
+const { randomUUID } = require('node:crypto')
 const OJ_PARTITION = 'persist:xunlian-oj'
 
 function parseCfCode(code = '') {
@@ -57,15 +56,35 @@ function bannerScript(title, subtitle, tone = 'info') {
   `
 }
 
-function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
+function judgePage(url, platform) {
+  try {
+    const page = new URL(url)
+    if (page.origin === (platform === 'LG' ? 'https://www.luogu.com.cn' : 'https://codeforces.com')) return page
+  } catch { /* An intermediate navigation need not have a URL. */ }
+  return null
+}
+
+function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime = require('electron') } = {}) {
+  const { BrowserWindow, clipboard } = runtime
   let ojWin = null
   let activeJob = null
   let pollTimer = null
   let luoguWatchTimer = null
   let cfDomWatchTimer = null
   let submitGuardTimer = null
+  let pendingClickTimer = null
+
+  function isCurrent(job) {
+    return !!job && job === activeJob && !job.completed
+  }
+
+  function currentPage(job, url) {
+    return isCurrent(job) && ojWin && !ojWin.isDestroyed() && ojWin.webContents.getURL() === url
+  }
 
   function clearWatchers() {
+    clearTimeout(pendingClickTimer)
+    pendingClickTimer = null
     clearInterval(pollTimer)
     clearInterval(luoguWatchTimer)
     clearInterval(cfDomWatchTimer)
@@ -82,6 +101,36 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
     if (ojWin.isMinimized()) ojWin.restore()
     ojWin.show()
     ojWin.focus()
+  }
+
+  // Keep the delay in Electron so a new job, logout or close can cancel it.
+  function scheduleSubmitClick(job, url, delay) {
+    clearTimeout(pendingClickTimer)
+    pendingClickTimer = setTimeout(async () => {
+      if (!currentPage(job, url) || job.submitted) return
+      try {
+        const clicked = await ojWin.webContents.executeJavaScript(`
+          (() => {
+            if (location.href !== ${JSON.stringify(url)}) return false;
+            const button = document.querySelector('[data-xunlian-submit="${job.id}"]');
+            if (!button || button.disabled || document.querySelector(
+              'iframe[src*="turnstile"], iframe[src*="captcha"], .cf-turnstile, .g-recaptcha, .captcha, img[src*="captcha"], input[name*="captcha"], input[placeholder*="验证码"]'
+            )) return false;
+            delete button.dataset.xunlianSubmit;
+            button.click();
+            return true;
+          })();
+        `)
+        if (!clicked && currentPage(job, url) && !job.submitted) {
+          clearTimeout(submitGuardTimer)
+          revealWindow('请核对提交页')
+          emitStatus({ phase: 'ready-to-submit', platform: job.platform, problem: job.problem,
+            text: '提交页发生变化，已暂停自动提交。请核对题号、代码、编译器和页面验证。' })
+        }
+      } catch {
+        // Navigation may destroy the page. The submission guard handles a stalled form.
+      }
+    }, delay)
   }
 
   function ensureWindow(title = '循练 · OJ 助交窗口', showNow = true) {
@@ -109,8 +158,15 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
       },
     })
 
+    const win = ojWin
     ojWin.on('closed', () => {
+      if (win !== ojWin) return
       ojWin = null
+      if (!activeJob?.submitted || activeJob.platform === 'LG') {
+        activeJob = null
+        clearWatchers()
+        return
+      }
       clearInterval(luoguWatchTimer)
       clearInterval(cfDomWatchTimer)
       clearTimeout(submitGuardTimer)
@@ -120,19 +176,20 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
     })
 
     ojWin.webContents.on('did-finish-load', () => {
-      void handlePageReady()
+      if (win === ojWin) void handlePageReady().catch(() => {})
     })
 
     ojWin.webContents.on('did-navigate', (_e, url) => {
-      void handleNavigation(url)
+      if (win === ojWin) handleNavigation(url)
     })
 
     ojWin.webContents.on('did-navigate-in-page', (_e, url) => {
-      void handleNavigation(url)
+      if (win === ojWin) handleNavigation(url)
     })
 
-    ojWin.webContents.on('did-fail-load', (_e, errorCode, errorDescription) => {
-      if (!activeJob || activeJob.completed || errorCode === -3) return
+    ojWin.webContents.on('did-fail-load', (_e, errorCode, errorDescription, url, isMainFrame) => {
+      if (win !== ojWin || !isCurrent(activeJob) || errorCode === -3 || isMainFrame === false) return
+      if (url && !judgePage(url, activeJob.platform)) return
       emitStatus({
         phase: 'error',
         platform: activeJob.platform,
@@ -150,7 +207,7 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
     const isLg = String(platform).toUpperCase() === 'LG'
     const url = isLg ? 'https://www.luogu.com.cn/auth/login' : 'https://codeforces.com/enter'
     const win = ensureWindow(isLg ? '循练 · 预先登录洛谷' : '循练 · 预先登录 Codeforces', true)
-    win.loadURL(url)
+    void win.loadURL(url).catch(() => {})
     return { ok: true, platform: isLg ? 'LG' : 'CF', url }
   }
 
@@ -166,37 +223,49 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
     if (typeof onStatus === 'function') onStatus(payload)
   }
 
-  function emitVerdict(payload) {
+  function emitVerdict(job, payload) {
+    // The API and the browser can finish on the same tick or after a new submission.
+    if (!isCurrent(job)) return
+    job.completed = true
     clearWatchers()
-    if (activeJob) activeJob.completed = true
-    if (typeof onVerdict === 'function') onVerdict(payload)
+    if (typeof onVerdict === 'function') onVerdict({
+      ...payload, problem: job.problem, taskId: job.taskId,
+    }, job.localCheck)
   }
 
-  async function openSubmit({ problem, code, handle = '', taskId = '', silent = true }) {
+  async function openSubmit({ problem, code, handle = '', taskId = '', silent = true, localCheck = null }) {
     if (!problem || !code) {
       return { ok: false, error: '缺少题目或 C++ 代码' }
     }
+    const platform = String(problem.platform || 'CF').toUpperCase()
+    if ((platform !== 'CF' && platform !== 'LG') || !problem.code || (platform === 'CF' && !parseCfCode(problem.code))) {
+      return { ok: false, error: '无法确认原站题号，请从训练计划重新打开题目。' }
+    }
+    if (isCurrent(activeJob) && activeJob.submitted && activeJob.problem.id === problem.id &&
+        activeJob.taskId === taskId && activeJob.code === code) {
+      return { ok: false, error: '这份代码已经提交，正在等待原站判题，请勿重复提交。' }
+    }
+    const targetUrl = buildSubmitUrl(problem)
     clearWatchers()
-
     try {
       clipboard.writeText(code)
     } catch {
       // ignore clipboard error
     }
 
-    const platform = String(problem.platform || 'CF').toUpperCase()
-    const targetUrl = buildSubmitUrl(problem)
-
     activeJob = {
-      id: `oj-${Date.now()}`,
+      id: randomUUID(),
       platform,
-      problem,
+      problem: { ...problem },
       taskId: taskId || '',
+      localCheck,
       code,
       handle: String(handle || '').trim(),
+      hasBoundHandle: !!String(handle || '').trim(),
       targetUrl,
       silent: !!silent,
-      startedEpoch: Math.floor(Date.now() / 1000) - 5,
+      startedEpoch: Math.floor(Date.now() / 1000),
+      submissionId: null,
       filled: false,
       autoClicked: false,
       submitted: false,
@@ -214,18 +283,20 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
         ? `本地全通过！毛怪正在后台静默提交至 ${label}…`
         : `正在打开 ${label} 提交页并自动填充 C++ 代码…`,
     })
-    win.loadURL(targetUrl)
+    void win.loadURL(targetUrl).catch(() => {})
     return { ok: true, url: targetUrl, platform, silent: !!silent }
   }
 
-  async function handleNavigation(url) {
+  function handleNavigation(url) {
     if (!activeJob || activeJob.completed || !ojWin || ojWin.isDestroyed()) return
     const u = String(url || '')
+    const page = judgePage(u, activeJob.platform)
+    if (!page) return
 
     if (activeJob.platform === 'CF') {
       if (activeJob.returnAfterLogin && /codeforces\.com/i.test(u) && !/\/enter/i.test(u)) {
         activeJob.returnAfterLogin = false
-        ojWin.loadURL(activeJob.targetUrl)
+        void ojWin.loadURL(activeJob.targetUrl).catch(() => {})
         return
       }
       if (
@@ -233,6 +304,11 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
         !activeJob.submitted &&
         /codeforces\.com\/(?:problemset\/status|contest\/\d+\/(?:my|status|submission)|gym\/\d+\/(?:my|status|submission)|submissions\/)/i.test(u)
       ) {
+        const cf = parseCfCode(activeJob.problem.code)
+        const contest = page.pathname.match(/^\/(?:contest|gym)\/(\d+)\//)
+        if (contest && Number(contest[1]) !== cf.contestId) return
+        const record = page.pathname.match(/\/submission\/(\d+)\/?$/)
+        if (record) activeJob.submissionId = record[1]
         activeJob.submitted = true
         clearTimeout(submitGuardTimer)
         // If this was a silent run and user didn't need to keep the window open, keep it hidden in background
@@ -253,11 +329,11 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
     if (activeJob.platform === 'LG') {
       if (activeJob.returnAfterLogin && /luogu\.com\.cn/i.test(u) && !/\/auth\/login/i.test(u)) {
         activeJob.returnAfterLogin = false
-        ojWin.loadURL(activeJob.targetUrl)
+        void ojWin.loadURL(activeJob.targetUrl).catch(() => {})
         return
       }
-      const recMatch = u.match(/luogu\.com\.cn\/record\/(\d+)/i)
-      if (recMatch && !activeJob.submitted) {
+      const recMatch = page.pathname.match(/^\/record\/(\d+)\/?$/)
+      if (recMatch && activeJob.filled && !activeJob.submitted) {
         activeJob.submitted = true
         clearTimeout(submitGuardTimer)
         activeJob.luoguRecordId = recMatch[1]
@@ -279,6 +355,7 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
   async function handlePageReady() {
     if (!activeJob || activeJob.completed || !ojWin || ojWin.isDestroyed()) return
     const url = ojWin.webContents.getURL() || ''
+    if (!judgePage(url, activeJob.platform)) return
 
     if (activeJob.platform === 'CF') {
       await handleCfPageReady(url)
@@ -288,12 +365,13 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
   }
 
   async function handleCfPageReady(url) {
-    if (!ojWin || ojWin.isDestroyed() || !activeJob) return
+    const job = activeJob
+    if (!currentPage(job, url) || job.submitted) return
 
     // Need login -> surface window for the user to log in directly
     if (/codeforces\.com\/enter/i.test(url)) {
-      activeJob.returnAfterLogin = true
-      revealWindow(`请先登录 Codeforces · ${activeJob.problem.code}`)
+      job.returnAfterLogin = true
+      revealWindow(`请先登录 Codeforces · ${job.problem.code}`)
       await ojWin.webContents.executeJavaScript(
         bannerScript(
           '需要先登录 Codeforces 账号',
@@ -301,15 +379,18 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
           'warn',
         ),
       )
+      if (!currentPage(job, url)) return
       emitStatus({
         phase: 'need-login',
         platform: 'CF',
-        problem: activeJob.problem,
+        problem: job.problem,
         text: '检测到 Codeforces 尚未登录，已弹出登录窗口，登录完毛怪会自动继续提交～',
       })
       return
     }
 
+    // Never reuse proof from an earlier page after a redirect or login change.
+    job.confirmedHandle = false
     // Grab logged-in CF handle from page header
     try {
       const detectedHandle = await ojWin.webContents.executeJavaScript(`
@@ -318,20 +399,37 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
           return a ? (a.textContent || '').trim() : '';
         })();
       `)
-      if (detectedHandle && !activeJob.handle) {
-        activeJob.handle = detectedHandle
+      if (!currentPage(job, url)) return
+      if (detectedHandle && job.handle && detectedHandle.toLowerCase() !== job.handle.toLowerCase()) {
+        job.completed = true
+        clearWatchers()
+        revealWindow('请核对 Codeforces 登录账号')
+        emitStatus({
+          phase: 'error', platform: 'CF', problem: job.problem,
+          text: '原站当前登录账号与循练绑定的 CF 账号不一致。已停止助交，请切换账号后重试。',
+        })
+        return
+      }
+      if (detectedHandle) {
+        job.handle = detectedHandle
+        job.confirmedHandle = true
       }
     } catch {
       // ignore
     }
 
-    if (activeJob.submitted) {
-      startCfDomTracking()
+    if (!currentPage(job, url) || job.submitted) return
+    const target = new URL(job.targetUrl)
+    const formPage = judgePage(url, 'CF')
+    if (formPage?.pathname.replace(/\/$/, '') !== target.pathname) {
+      revealWindow('请核对 Codeforces 提交页')
+      emitStatus({ phase: 'ready-to-submit', platform: 'CF', problem: job.problem,
+        text: '页面已跳转，无法确认题号，已暂停自动填入和提交。请核对原站页面。' })
       return
     }
 
     // Check if CF returned to submit page with a form validation error (e.g. duplicate code)
-    if (activeJob.autoClicked && /codeforces\.com\/.*\/submit/i.test(url)) {
+    if (job.autoClicked && /codeforces\.com\/.*\/submit/i.test(url)) {
       try {
         const cfErr = await ojWin.webContents.executeJavaScript(`
           (() => {
@@ -341,16 +439,17 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
             return errs.join('；');
           })();
         `)
+        if (!currentPage(job, url)) return
         if (cfErr) {
           clearTimeout(submitGuardTimer)
-          activeJob.completed = true
+          job.completed = true
           const friendly = /same code before/i.test(cfErr)
             ? 'Codeforces 拒绝提交：不能重复提交与上次完全相同的代码（改一行注释或代码即可再交）。'
             : `Codeforces 提交表单提示：${cfErr}`
           emitStatus({
             phase: 'error',
             platform: 'CF',
-            problem: activeJob.problem,
+            problem: job.problem,
             text: friendly,
           })
           return
@@ -360,11 +459,13 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
       }
     }
 
+    if (!currentPage(job, url) || job.submitted) return
     // Detect Cloudflare challenge or fill & auto-submit form
     try {
-      const probCode = String(activeJob.problem.code || '').toUpperCase()
-      const codeStr = activeJob.code
-      const allowAutoClick = activeJob.silent && !activeJob.autoClicked
+      const probCode = String(job.problem.code || '').toUpperCase()
+      const codeStr = job.code
+      const allowAutoClick = job.silent && job.hasBoundHandle && job.confirmedHandle && !job.autoClicked
+      job.startedEpoch = Math.floor(Date.now() / 1000)
       const res = await ojWin.webContents.executeJavaScript(`
         (() => {
           const code = ${JSON.stringify(codeStr)};
@@ -382,6 +483,12 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
 
           // 1. Ensure problem code is set when editable
           const probInput = form.querySelector('input[name="submittedProblemCode"]');
+          const indexInput = form.querySelector('[name="submittedProblemIndex"]');
+          const index = probCode.replace(/^[0-9]+/, '');
+          if ((probInput?.value && probInput.value.toUpperCase() !== probCode) ||
+              (indexInput?.value && indexInput.value.toUpperCase() !== index)) {
+            return { status: 'wrong-problem' };
+          }
           if (probInput && !probInput.value) {
             probInput.value = probCode;
             probInput.dispatchEvent(new Event('input', { bubbles: true }));
@@ -438,48 +545,57 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
           );
           const submitBtn = form.querySelector('#singlePageSubmitButton, input[type="submit"], button[type="submit"]');
 
-          if (filled && allowAutoClick && !hasCaptcha && submitBtn && !submitBtn.disabled) {
-            setTimeout(() => {
-              try { submitBtn.click(); } catch {}
-            }, 220);
-            return { status: 'auto-submitted', selectedLang };
+          const matchesProblem = probInput?.value?.toUpperCase() === probCode ||
+            indexInput?.value?.toUpperCase() === index || location.pathname.endsWith('/' + index);
+          if (filled && selectedLang && matchesProblem && allowAutoClick && !hasCaptcha && submitBtn && !submitBtn.disabled) {
+            submitBtn.dataset.xunlianSubmit = ${JSON.stringify(job.id)};
+            return { status: 'auto-ready', selectedLang };
           }
 
           if (submitBtn) submitBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          return { status: hasCaptcha ? 'captcha' : (filled ? 'manual-ready' : 'partial'), selectedLang };
+          return { status: hasCaptcha ? 'captcha' : (filled ? 'manual-ready' : 'partial'), selectedLang, filled };
         })();
       `)
 
+      if (!currentPage(job, url) || job.submitted) return
+      if (res?.status === 'wrong-problem') {
+        job.completed = true
+        revealWindow('请核对 Codeforces 题号')
+        emitStatus({ phase: 'error', platform: 'CF', problem: job.problem,
+          text: '提交页题号与当前解法不符，已停止助交。请从训练计划重新打开题目。' })
+        return
+      }
       if (res?.status === 'challenge') {
         revealWindow(`Codeforces 安全校验 · ${probCode}`)
         emitStatus({
           phase: 'challenge',
           platform: 'CF',
-          problem: activeJob.problem,
+          problem: job.problem,
           text: 'Codeforces 弹出 Cloudflare 校验，请在新窗口勾选通过，通过后毛怪会自动提交～',
         })
         return
       }
 
-      if (res?.status === 'auto-submitted') {
-        activeJob.filled = true
-        activeJob.autoClicked = true
+      if (res?.status === 'auto-ready') {
+        job.filled = true
+        job.autoClicked = true
+        scheduleSubmitClick(job, url, 220)
         const langLabel = res.selectedLang || 'GNU G++20'
         emitStatus({
           phase: 'submitting',
           platform: 'CF',
-          problem: activeJob.problem,
-          text: `已自动用 ${langLabel} 提交 CF ${probCode}，正在等待 Codeforces 接收…`,
+          problem: job.problem,
+          text: `正在用 ${langLabel} 提交 CF ${probCode}，等待 Codeforces 接收…`,
         })
         // Guard: if still stuck on submit page after 10s (e.g., Turnstile popped late), surface window
         clearTimeout(submitGuardTimer)
         submitGuardTimer = setTimeout(() => {
-          if (activeJob && !activeJob.submitted && !activeJob.completed && ojWin && !ojWin.isDestroyed()) {
+          if (currentPage(job, url) && !job.submitted) {
             revealWindow(`确认提交 Codeforces ${probCode}`)
             emitStatus({
               phase: 'ready-to-submit',
               platform: 'CF',
-              problem: activeJob.problem,
+              problem: job.problem,
               text: 'Codeforces 提交页需要确认或校验，已为你切出窗口，请点击 Submit～',
             })
           }
@@ -487,26 +603,31 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
         return
       }
 
+      if (res?.status === 'no-form') {
+        revealWindow('请检查 Codeforces 提交页')
+        emitStatus({ phase: 'error', platform: 'CF', problem: job.problem,
+          text: '没有找到提交表单，未自动提交。请检查原站页面后重试。' })
+        return
+      }
       if (res?.status === 'captcha' || res?.status === 'manual-ready' || res?.status === 'partial') {
-        activeJob.filled = true
+        job.filled = true
         revealWindow(`确认提交 Codeforces ${probCode}`)
         const lineCount = codeStr.split(/\r?\n/).length
+        const manual = res.filled === false ? '请手动粘贴代码，核对账号、题号和 C++ 编译器后提交。'
+          : '请核对账号、题号、代码和 C++ 编译器，完成页面验证后点击 Submit。'
         await ojWin.webContents.executeJavaScript(
           bannerScript(
-            res.status === 'captcha'
-              ? `页面含人机校验 · 已填好 CF ${probCode}（${lineCount} 行）`
-              : `已自动填入 CF ${probCode} 的 C++ 代码（${lineCount} 行）`,
-            '请完成校验并点击下方 Submit，提交后毛怪会自动隐身并在后台实时汇报判题结果！',
+            `请确认 CF ${probCode}（${lineCount} 行）`,
+            manual,
             res.status === 'captcha' ? 'warn' : 'success',
           ),
         )
+        if (!currentPage(job, url)) return
         emitStatus({
           phase: 'ready-to-submit',
           platform: 'CF',
-          problem: activeJob.problem,
-          text: res.status === 'captcha'
-            ? `CF ${probCode} 代码已填好，请完成人机验证后点击 Submit，毛怪自动追踪结果！`
-            : `CF ${probCode} 代码已填好，请点击 Submit，毛怪自动追踪结果！`,
+          problem: job.problem,
+          text: `CF ${probCode} · ${manual}`,
         })
       }
     } catch {
@@ -515,11 +636,12 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
   }
 
   async function handleLuoguPageReady(url) {
-    if (!ojWin || ojWin.isDestroyed() || !activeJob) return
+    const job = activeJob
+    if (!currentPage(job, url)) return
 
     if (/luogu\.com\.cn\/auth\/login/i.test(url)) {
-      activeJob.returnAfterLogin = true
-      revealWindow(`请先登录洛谷 · ${activeJob.problem.code}`)
+      job.returnAfterLogin = true
+      revealWindow(`请先登录洛谷 · ${job.problem.code}`)
       await ojWin.webContents.executeJavaScript(
         bannerScript(
           '需要先登录洛谷账号',
@@ -527,33 +649,25 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
           'warn',
         ),
       )
+      if (!currentPage(job, url)) return
       emitStatus({
         phase: 'need-login',
         platform: 'LG',
-        problem: activeJob.problem,
+        problem: job.problem,
         text: '检测到洛谷尚未登录，已弹出登录窗口，登录完毛怪会自动继续提交～',
       })
       return
     }
 
-    const recMatch = url.match(/luogu\.com\.cn\/record\/(\d+)/i)
-    if (recMatch) {
-      if (!activeJob.submitted) {
-        activeJob.submitted = true
-        activeJob.luoguRecordId = recMatch[1]
-        activeJob.luoguRecordUrl = url
-      }
-      startLuoguRecordTracking(url, recMatch[1])
-      return
-    }
-
-    if (/luogu\.com\.cn\/problem\//i.test(url)) {
-      const codeStr = activeJob.code
-      const probCode = String(activeJob.problem.code || '').toUpperCase()
-      const allowAutoClick = activeJob.silent && !activeJob.autoClicked
+    const page = judgePage(url, 'LG')
+    if (job.submitted || !page) return
+    if (page.pathname.toUpperCase() === '/PROBLEM/' + String(job.problem.code).toUpperCase()) {
+      const codeStr = job.code
+      const probCode = String(job.problem.code || '').toUpperCase()
+      const allowAutoClick = job.silent && !job.autoClicked
 
       const tryFillLuogu = async (attempt) => {
-        if (!ojWin || ojWin.isDestroyed() || !activeJob || activeJob.submitted || activeJob.completed) return
+        if (!currentPage(job, url) || job.submitted) return
         try {
           const result = await ojWin.webContents.executeJavaScript(`
             (() => {
@@ -627,12 +741,14 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
               }
 
               // Prefer C++20/17 when a native select is present
+              let selectedCpp = false;
               const selects = Array.from(document.querySelectorAll('select'));
               for (const sel of selects) {
                 const opts = Array.from(sel.options || []);
                 const hit = opts.find((o) => /C\\+\\+20|C\\+\\+17|C\\+\\+14/i.test(o.text));
                 if (hit) {
                   sel.value = hit.value;
+                  selectedCpp = sel.value === hit.value;
                   sel.dispatchEvent(new Event('change', { bubbles: true }));
                   break;
                 }
@@ -646,19 +762,18 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
               const btns = Array.from(document.querySelectorAll('button'));
               const submitBtn = btns.find((b) => /提交评测|提交代码/.test((b.textContent || '').trim()) && !b.disabled);
 
-              if (filled && allowAutoClick && !hasCaptcha && submitBtn) {
-                setTimeout(() => {
-                  try { submitBtn.click(); } catch {}
-                }, 260);
-                return { status: 'auto-submitted' };
+              if (filled && selectedCpp && allowAutoClick && !hasCaptcha && submitBtn) {
+                submitBtn.dataset.xunlianSubmit = ${JSON.stringify(job.id)};
+                return { status: 'auto-ready' };
               }
 
               return { status: hasCaptcha ? 'captcha' : (filled ? 'manual-ready' : 'editor-found-paste') };
             })();
           `)
 
+          if (!currentPage(job, url) || job.submitted) return
           if (result?.status === 'need-login') {
-            activeJob.returnAfterLogin = true
+            job.returnAfterLogin = true
             revealWindow(`请先登录洛谷 · ${probCode}`)
             await ojWin.webContents.executeJavaScript(
               bannerScript(
@@ -667,32 +782,34 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
                 'warn',
               ),
             )
+            if (!currentPage(job, url)) return
             emitStatus({
               phase: 'need-login',
               platform: 'LG',
-              problem: activeJob.problem,
+              problem: job.problem,
               text: '检测到洛谷尚未登录，已弹出登录窗口，请登录后提交～',
             })
             return
           }
 
-          if (result?.status === 'auto-submitted') {
-            activeJob.filled = true
-            activeJob.autoClicked = true
+          if (result?.status === 'auto-ready') {
+            job.filled = true
+            job.autoClicked = true
+            scheduleSubmitClick(job, url, 260)
             emitStatus({
               phase: 'submitting',
               platform: 'LG',
-              problem: activeJob.problem,
-              text: `已自动向洛谷提交 ${probCode}，正在等待跳转评测记录…`,
+              problem: job.problem,
+              text: `正在向洛谷提交 ${probCode}，等待跳转评测记录…`,
             })
             clearTimeout(submitGuardTimer)
             submitGuardTimer = setTimeout(() => {
-              if (activeJob && !activeJob.submitted && !activeJob.completed && ojWin && !ojWin.isDestroyed()) {
+              if (currentPage(job, url) && !job.submitted) {
                 revealWindow(`确认提交洛谷 ${probCode}`)
                 emitStatus({
                   phase: 'ready-to-submit',
                   platform: 'LG',
-                  problem: activeJob.problem,
+                  problem: job.problem,
                   text: '洛谷提交区需要确认或输入验证码，已为你切出窗口～',
                 })
               }
@@ -701,7 +818,7 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
           }
 
           if (result?.status === 'captcha' || result?.status === 'manual-ready' || result?.status === 'editor-found-paste') {
-            activeJob.filled = true
+            job.filled = true
             revealWindow(`确认提交洛谷 ${probCode}`)
             const lineCount = codeStr.split(/\r?\n/).length
             await ojWin.webContents.executeJavaScript(
@@ -717,10 +834,11 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
                 result.status === 'captcha' ? 'warn' : 'success',
               ),
             )
+            if (!currentPage(job, url)) return
             emitStatus({
               phase: 'ready-to-submit',
               platform: 'LG',
-              problem: activeJob.problem,
+              problem: job.problem,
               text: result.status === 'captcha'
                 ? `洛谷 ${probCode} 代码已填好，请输入验证码后点「提交评测」，毛怪自动盯结果！`
                 : `洛谷 ${probCode} 已就绪，点「提交评测」后毛怪自动盯结果！`,
@@ -728,11 +846,16 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
             return
           }
 
-          if (attempt < 18) {
-            setTimeout(() => void tryFillLuogu(attempt + 1), 360)
-          }
         } catch {
-          if (attempt < 18) setTimeout(() => void tryFillLuogu(attempt + 1), 450)
+          // The SPA may still be loading its editor.
+        }
+        if (!currentPage(job, url) || job.submitted) return
+        if (attempt < 18) {
+          setTimeout(() => void tryFillLuogu(attempt + 1), 400)
+        } else {
+          revealWindow('请检查洛谷提交页')
+          emitStatus({ phase: 'error', platform: 'LG', problem: job.problem,
+            text: '未找到可用的代码编辑器，未自动提交。请检查原站页面后重试。' })
         }
       }
 
@@ -742,184 +865,149 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict } = {}) {
 
   function startCfTracking() {
     clearWatchers()
-    startCfDomTracking()
-
-    if (!activeJob || !backendApi) return
-    const cf = parseCfCode(activeJob.problem.code)
-    if (!cf) return
-
+    const job = activeJob
+    if (!isCurrent(job)) return
+    const cf = parseCfCode(job.problem.code)
     let attempts = 0
+    let querying = false
     pollTimer = setInterval(async () => {
-      if (!activeJob || activeJob.completed) {
-        clearInterval(pollTimer)
-        return
-      }
-      attempts++
-      if (attempts > 50) {
-        clearInterval(pollTimer)
+      if (!isCurrent(job)) return
+      if (++attempts > 50) {
+        job.completed = true
+        clearWatchers()
         emitStatus({
-          phase: 'timeout',
-          platform: 'CF',
-          problem: activeJob.problem,
-          text: 'Codeforces 评测排队较久，你可以稍后点同步查看结果。',
+          phase: 'timeout', platform: 'CF', problem: job.problem,
+          text: '还没有核实本次 Codeforces 判题结果，计划和奖励未更新。请稍后同步提交记录。',
         })
         return
       }
-      if (!activeJob.handle) return
+      if (querying || !job.handle || !job.confirmedHandle || !cf || !backendApi) return
+      querying = true
       try {
-        const q = `/ide/cf/recent?handle=${encodeURIComponent(activeJob.handle)}&contestId=${cf.contestId}&index=${encodeURIComponent(cf.index)}&afterEpoch=${activeJob.startedEpoch}`
-        const res = await backendApi(q, 'GET')
-        if (!res || !res.found) return
+        const query = new URLSearchParams({
+          handle: job.handle, contestId: String(cf.contestId), index: cf.index,
+          afterEpoch: String(job.startedEpoch),
+        })
+        if (job.submissionId) query.set('submissionId', job.submissionId)
+        const res = await backendApi('/ide/cf/recent?' + query, 'GET')
+        if (!isCurrent(job) || !res?.found || !(res.createdAt >= job.startedEpoch)) return
+        const id = String(res.id)
+        if (!/^[1-9]\d*$/.test(id) || (job.submissionId && job.submissionId !== id)) return
+        job.submissionId = id
         if (res.testing) {
           emitStatus({
-            phase: 'judging',
-            platform: 'CF',
-            problem: activeJob.problem,
+            phase: 'judging', platform: 'CF', problem: job.problem,
             passedTestCount: res.passedTestCount || 0,
-            text: `Codeforces ${activeJob.problem.code} 评测中（已过 ${res.passedTestCount || 0} 组）…`,
+            text: `Codeforces ${job.problem.code} 评测中（已过 ${res.passedTestCount || 0} 组）…`,
           })
+          // Only use the browser to follow an exact submission verified by the account API.
+          if (!cfDomWatchTimer) startCfDomTracking(job, id, res.submissionUrl)
           return
         }
-        const accepted = !!res.accepted
-        const verdict = res.verdict || (accepted ? 'OK' : 'UNKNOWN')
-        emitVerdict({
-          platform: 'Codeforces',
-          platformCode: 'CF',
-          problem: activeJob.problem,
-          taskId: activeJob.taskId,
-          accepted,
-          verdict,
+        if (!res.verdict || res.verdict === 'TESTING') return
+        emitVerdict(job, {
+          platform: 'Codeforces', platformCode: 'CF',
+          accepted: res.verdict === 'OK',
+          verdict: res.verdict,
           passedTestCount: res.passedTestCount || 0,
           timeMs: res.timeMs || 0,
           memoryKb: res.memoryKb || 0,
           submissionUrl: res.submissionUrl || '',
         })
       } catch {
-        // retry next tick
+        // A temporarily unavailable API is not evidence of a solve.
+      } finally {
+        querying = false
       }
     }, 2400)
   }
 
-  function startCfDomTracking() {
-    clearInterval(cfDomWatchTimer)
-    if (!activeJob || activeJob.completed) return
-    const expectedCode = String(activeJob.problem.code || '').toUpperCase()
+  function startCfDomTracking(job, id, submissionUrl) {
+    if (!isCurrent(job) || !ojWin || ojWin.isDestroyed()) return
     cfDomWatchTimer = setInterval(async () => {
-      if (!ojWin || ojWin.isDestroyed() || !activeJob || activeJob.completed) {
-        clearInterval(cfDomWatchTimer)
-        return
-      }
+      if (!isCurrent(job) || !ojWin || ojWin.isDestroyed()) return
+      const url = ojWin.webContents.getURL()
+      if (!judgePage(url, 'CF')) return
       try {
-        const domRes = await ojWin.webContents.executeJavaScript(`
+        const row = await ojWin.webContents.executeJavaScript(`
           (() => {
-            const rows = Array.from(document.querySelectorAll('table.status-frame-datatable tr[data-submission-id]'));
-            if (!rows.length) return null;
-            const first = rows[0];
-            const probLink = first.querySelector('td[data-problemId] a, td:nth-child(4) a');
-            const probHref = probLink ? (probLink.getAttribute('href') || '') : '';
-            const probText = probLink ? (probLink.textContent || '') : '';
-            const verdictCell = first.querySelector('td.status-verdict-cell');
-            if (!verdictCell) return null;
-            const waiting = verdictCell.getAttribute('waiting') === 'true' || !!verdictCell.querySelector('.verdict-waiting');
-            const text = (verdictCell.textContent || '').trim();
-            const accepted = !!verdictCell.querySelector('.verdict-accepted') || /^Accepted$/i.test(text);
-            const subId = first.getAttribute('data-submission-id') || '';
-            const timeText = (first.querySelector('td.time-consumed-cell')?.textContent || '').trim();
-            const memText = (first.querySelector('td.memory-consumed-cell')?.textContent || '').trim();
-            return { subId, probHref, probText, waiting, text, accepted, timeText, memText };
+            const tr = document.querySelector('table.status-frame-datatable tr[data-submission-id="${id}"]');
+            const cell = tr?.querySelector('td.status-verdict-cell');
+            if (!cell || cell.getAttribute('waiting') === 'true' || cell.querySelector('.verdict-waiting')) return null;
+            const text = cell.textContent.trim();
+            const accepted = !!cell.querySelector('.verdict-accepted') || /^Accepted$/i.test(text);
+            const rejected = !!cell.querySelector('.verdict-rejected') || /^(Wrong answer|Time limit exceeded|Memory limit exceeded|Runtime error|Compilation error|Skipped)/i.test(text);
+            if (!accepted && !rejected) return null;
+            return {
+              subId: tr.getAttribute('data-submission-id'), text, accepted,
+              timeText: tr.querySelector('td.time-consumed-cell')?.textContent,
+              memText: tr.querySelector('td.memory-consumed-cell')?.textContent,
+            };
           })();
         `)
-        if (!domRes || !domRes.text) return
-        const cf = parseCfCode(expectedCode)
-        const matchesProblem = !cf || domRes.probHref.includes(`/${cf.contestId}/`) || domRes.probText.toUpperCase().includes(cf.index)
-        if (!matchesProblem) return
-        if (domRes.waiting) {
-          emitStatus({
-            phase: 'judging',
-            platform: 'CF',
-            problem: activeJob.problem,
-            text: `Codeforces ${expectedCode}：${domRes.text}…`,
-          })
-          return
-        }
-        const timeMs = parseInt(domRes.timeText, 10) || 0
-        const memoryKb = parseInt(domRes.memText, 10) || 0
-        emitVerdict({
-          platform: 'Codeforces',
-          platformCode: 'CF',
-          problem: activeJob.problem,
-          taskId: activeJob.taskId,
-          accepted: !!domRes.accepted,
-          verdict: domRes.accepted ? 'OK' : domRes.text,
-          timeMs,
-          memoryKb,
-          submissionUrl: ojWin.webContents.getURL(),
+        if (!currentPage(job, url) || !row?.text || row.subId !== id) return
+        emitVerdict(job, {
+          platform: 'Codeforces', platformCode: 'CF',
+          accepted: !!row.accepted, verdict: row.accepted ? 'OK' : row.text,
+          timeMs: parseInt(row.timeText, 10) || 0,
+          memoryKb: parseInt(row.memText, 10) || 0,
+          submissionUrl,
         })
       } catch {
-        // ignore
+        // Continue checking the same submission through the API.
       }
     }, 2000)
   }
 
   function startLuoguRecordTracking(recordUrl, recordId) {
     clearInterval(luoguWatchTimer)
+    const job = activeJob
     let ticks = 0
     luoguWatchTimer = setInterval(async () => {
-      if (!ojWin || ojWin.isDestroyed() || !activeJob || activeJob.completed) {
-        clearInterval(luoguWatchTimer)
+      if (!isCurrent(job)) return
+      if (++ticks > 90 || !ojWin || ojWin.isDestroyed()) {
+        job.completed = true
+        clearWatchers()
+        emitStatus({ phase: 'timeout', platform: 'LG', problem: job.problem,
+          text: '未能核实本次洛谷结果，未更改计划和奖励。请打开评测记录确认。' })
         return
       }
-      ticks++
-      if (ticks > 90) {
-        clearInterval(luoguWatchTimer)
-        return
-      }
+      const url = ojWin.webContents.getURL()
+      if (judgePage(url, 'LG')?.pathname.replace(/\/$/, '') !== '/record/' + recordId) return
       try {
         const res = await ojWin.webContents.executeJavaScript(`
           (() => {
-            const text = (document.body && document.body.innerText) || '';
-            const statusCandidates = Array.from(document.querySelectorAll('.info-rows, .header, .lfe-h1, .status, [class*="status"], [class*="verdict"]'))
-              .map((el) => (el.textContent || '').trim())
-              .join(' | ');
-            const combined = statusCandidates + ' ' + text.slice(0, 1400);
-
-            if (/\\b(Waiting|Judging|Compiling|Fetching)\\b|等待评测|正在评测|正在编译/.test(combined) &&
-                !/\\b(Accepted|Unaccepted|Compile Error|Runtime Error|Time Limit Exceeded|Memory Limit Exceeded|Wrong Answer)\\b/.test(statusCandidates)) {
-              return { done: false };
-            }
-
-            if (/\\bAccepted\\b/.test(combined)) {
-              const scoreMatch = combined.match(/(\\d{1,3})\\s*(?:分|pts)/);
-              return { done: true, accepted: true, verdict: 'Accepted', score: scoreMatch ? Number(scoreMatch[1]) : 100 };
-            }
-            if (/\\bCompile Error\\b|编译错误/.test(combined)) {
-              return { done: true, accepted: false, verdict: 'Compile Error', score: 0 };
-            }
-            if (/\\bUnaccepted\\b/.test(combined)) {
-              const scoreMatch = combined.match(/\\b(\\d{1,3})\\b\\s*(?:分|pts)?/);
-              return { done: true, accepted: false, verdict: 'Unaccepted', score: scoreMatch ? Number(scoreMatch[1]) : 0 };
-            }
-            return { done: false };
+            // Read the overall status only. A failed submission can have accepted individual cases.
+            const info = document.querySelector('.info-rows');
+            const problem = (info || document).querySelector('a[href^="/problem/"]');
+            const problemCode = problem?.getAttribute('href')?.split('/')[2];
+            if (!problemCode || problemCode.toUpperCase() !== ${JSON.stringify(String(job.problem.code).toUpperCase())}) return null;
+            const status = info?.querySelector('[class*="status"], [class*="verdict"]') ||
+              document.querySelector('.header [class*="status"], .header [class*="verdict"]');
+            const text = (status || info)?.textContent?.trim() || '';
+            const verdicts = text.match(/\\b(?:Waiting|Judging|Compiling|Fetching|Unaccepted|Accepted|Compile Error|Runtime Error|Time Limit Exceeded|Memory Limit Exceeded|Wrong Answer)\\b|等待评测|正在评测|正在编译|编译错误/g);
+            if (verdicts?.length !== 1 || /Waiting|Judging|Compiling|Fetching|等待|正在/.test(verdicts[0])) return null;
+            const scoreMatch = text.match(/(\\d{1,3})\\s*(?:分|pts)/);
+            const accepted = verdicts[0] === 'Accepted';
+            return { accepted, verdict: verdicts[0], score: scoreMatch ? Number(scoreMatch[1]) : undefined };
           })();
         `)
-        if (!res || !res.done) return
-        emitVerdict({
-          platform: '洛谷',
-          platformCode: 'LG',
-          problem: activeJob.problem,
-          taskId: activeJob.taskId,
+        if (!currentPage(job, url) || !res?.verdict) return
+        emitVerdict(job, {
+          platform: '洛谷', platformCode: 'LG',
           accepted: !!res.accepted,
           verdict: res.verdict + (typeof res.score === 'number' && !res.accepted ? ` (${res.score}分)` : ''),
           score: res.score,
-          submissionUrl: recordUrl || `https://www.luogu.com.cn/record/${recordId}`,
+          submissionUrl: recordUrl,
         })
       } catch {
-        // ignore transient SPA updates
+        // Wait for the record page to finish rendering.
       }
     }, 1200)
   }
 
   function close() {
+    activeJob = null
     clearWatchers()
     if (ojWin && !ojWin.isDestroyed()) {
       ojWin.close()

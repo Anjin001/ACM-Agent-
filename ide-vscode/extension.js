@@ -3,6 +3,7 @@ const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const { buildTemplateManagerHtml } = require('./template-panel')
+const { selectCppEditor, resetStarter } = require('./starter-editor')
 
 function getBridgeBase() {
   const cfg = vscode.workspace.getConfiguration('xunlian')
@@ -690,30 +691,12 @@ function activate(context) {
 
   let statementPanel = null
   let templatePanel = null
-  let lastCppEditor = null
   let cachedTemplates = { activeStarterId: '', templates: [] }
   let lastWorkspaceRoot = ''
   let sseReq = null
   let sseReconnectTimer = null
   let activeDebounce = null
   let disposed = false
-
-  function resolveTargetCppEditor() {
-    const active = vscode.window.activeTextEditor
-    if (active && /\.(cpp|cc|cxx|c)$/i.test(active.document.uri.fsPath)) {
-      lastCppEditor = active
-      return active
-    }
-    if (lastCppEditor && !lastCppEditor.document.isClosed) {
-      return lastCppEditor
-    }
-    const visible = vscode.window.visibleTextEditors.find((e) => /\.(cpp|cc|cxx|c)$/i.test(e.document.uri.fsPath))
-    if (visible) {
-      lastCppEditor = visible
-      return visible
-    }
-    return active || null
-  }
 
   async function refreshTemplates(silent = true) {
     try {
@@ -734,58 +717,32 @@ function activate(context) {
   }
 
   async function insertCodeIntoEditor(code, label = '') {
-    const target = resolveTargetCppEditor()
+    const target = selectCppEditor(vscode.window)
     if (!target) {
       await vscode.env.clipboard.writeText(code)
-      vscode.window.showInformationMessage('未检测到打开的 C++ 文件，已将模板代码复制到剪贴板，按 Ctrl+V 即可粘贴！')
-      return
+      vscode.window.showInformationMessage('请选中一个 C++ 编辑器。模板已复制到剪贴板，可按 Ctrl+V 插入。')
+      return false
     }
-    const shown = await vscode.window.showTextDocument(target.document, target.viewColumn, false)
-    await shown.edit((editBuilder) => {
-      editBuilder.replace(shown.selection, code)
-    })
+    const inserted = await target.edit(editBuilder => editBuilder.replace(target.selection, code))
+    if (!inserted) {
+      vscode.window.showWarningMessage('编辑器未接受修改，模板没有插入。')
+      return false
+    }
     if (label) {
       vscode.window.setStatusBarMessage(`$(check) 已插入模板：${label}`, 3000)
     }
+    return true
   }
 
-  async function applyStarterToCurrentFile(templateId = '', unsavedCode = null) {
-    const target = resolveTargetCppEditor()
-    if (!target) {
-      vscode.window.showWarningMessage('请先打开一道题目的 main.cpp 文件，再应用初始化模板。')
-      return
-    }
-    if (typeof unsavedCode === 'string' && unsavedCode.trim() && templateId) {
-      await bridgeRequest('POST', '/ide/templates', { id: templateId, code: unsavedCode })
-      await refreshTemplates(true)
-    }
-    const ctx = parseXunlianContextFromDoc(target.document)
-    const rendered = await bridgeRequest('POST', '/ide/templates/render-starter', {
-      templateId: templateId || cachedTemplates.activeStarterId || '',
-      problem: ctx
-        ? {
-            id: ctx.problemId,
-            platform: ctx.platform,
-            code: ctx.code,
-            title: ctx.title,
-            url: ctx.url,
-          }
-        : undefined,
-      taskId: ctx?.taskId || '',
+  function applyStarterToCurrentFile(templateId = '', draftCode) {
+    return resetStarter({
+      vscode,
+      readContext: parseXunlianContextFromDoc,
+      render: payload => bridgeRequest('POST', '/ide/templates/render-starter', payload),
+      sync: syncActiveEditor,
+      templateId,
+      draftCode,
     })
-    if (!rendered?.code) return
-    const shown = await vscode.window.showTextDocument(target.document, target.viewColumn, false)
-    const doc = shown.document
-    const fullRange = new vscode.Range(
-      doc.positionAt(0),
-      doc.positionAt(doc.getText().length),
-    )
-    await shown.edit((editBuilder) => {
-      editBuilder.replace(fullRange, rendered.code)
-    })
-    await doc.save()
-    await syncActiveEditor(shown)
-    vscode.window.showInformationMessage(`已按「${rendered.templateName || '初始化模板'}」重置当前题目代码！`)
   }
 
   async function openTemplateManager({ selectId = '', mode = 'edit', defaultKind = 'starter' } = {}) {
@@ -834,17 +791,13 @@ function activate(context) {
               toast: '已设为开始作答初始化模板（之后打开新题将自动使用）✓',
             })
           } else if (msg.type === 'apply-starter') {
-            await applyStarterToCurrentFile(msg.payload?.id || '', msg.payload?.code)
-            templatePanel.webview.postMessage({
-              type: 'toast',
-              text: '已用该初始化模板重置当前题目文件 ✓',
-            })
+            if (await applyStarterToCurrentFile(msg.payload?.id || '', msg.payload?.code)) {
+              templatePanel?.webview.postMessage({ type: 'toast', text: '已重置当前题目文件 ✓' })
+            }
           } else if (msg.type === 'insert-code') {
-            await insertCodeIntoEditor(msg.payload?.code || '', msg.payload?.name || '')
-            templatePanel.webview.postMessage({
-              type: 'toast',
-              text: '已插入到当前 C++ 编辑器光标处 ✓',
-            })
+            if (await insertCodeIntoEditor(msg.payload?.code || '', msg.payload?.name || '')) {
+              templatePanel?.webview.postMessage({ type: 'toast', text: '已插入到当前 C++ 编辑器光标处 ✓' })
+            }
           } else if (msg.type === 'reset') {
             const res = await bridgeRequest('POST', '/ide/templates/reset', { id: msg.payload?.id || '' })
             cachedTemplates = res.data || cachedTemplates
@@ -869,7 +822,7 @@ function activate(context) {
             })
           }
         } catch (err) {
-          templatePanel.webview.postMessage({
+          templatePanel?.webview.postMessage({
             type: 'toast',
             text: err.message || String(err),
             isErr: true,
@@ -922,9 +875,6 @@ function activate(context) {
   async function syncActiveEditor(editor) {
     const target = editor || vscode.window.activeTextEditor
     if (!target) return
-    if (/\.(cpp|cc|cxx|c)$/i.test(target.document.uri.fsPath)) {
-      lastCppEditor = target
-    }
     const ctx = parseXunlianContextFromDoc(target.document)
     if (!ctx) return
     try {
@@ -989,7 +939,6 @@ function activate(context) {
         viewColumn: vscode.ViewColumn.One,
         preview: false,
       })
-      lastCppEditor = editor
 
       // Place cursor nicely inside main() if it is a fresh template
       const lines = doc.getText().split(/\r?\n/)
@@ -1291,9 +1240,10 @@ function activate(context) {
     vscode.commands.registerCommand('xunlian.applyStarterToCurrentFile', async (arg) => {
       const id = typeof arg === 'string' ? arg : (arg?.template?.id || '')
       try {
-        await applyStarterToCurrentFile(id)
+        return await applyStarterToCurrentFile(id)
       } catch (err) {
         vscode.window.showErrorMessage(`重置当前题目代码失败：${err.message || err}`)
+        return false
       }
     }),
     vscode.commands.registerCommand('xunlian.reconnect', async () => {

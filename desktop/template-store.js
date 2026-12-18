@@ -1,5 +1,6 @@
 const fs = require('fs')
 const path = require('path')
+const { randomUUID } = require('node:crypto')
 
 const OFFICIAL_TEMPLATES = [
   {
@@ -255,28 +256,36 @@ function createTemplateStore({ filePath }) {
     }
   }
 
-  function loadRaw() {
+  function loadRaw({ forWrite = false } = {}) {
     try {
-      if (fs.existsSync(storePath)) {
-        const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'))
-        return {
-          activeStarterId: String(parsed?.activeStarterId || 'official-starter-clean'),
-          officialOverrides:
-            parsed && typeof parsed.officialOverrides === 'object' && parsed.officialOverrides
-              ? parsed.officialOverrides
-              : {},
-          customTemplates: Array.isArray(parsed?.customTemplates) ? parsed.customTemplates : [],
-        }
+      const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+          (parsed.customTemplates !== undefined &&
+            (!Array.isArray(parsed.customTemplates) || parsed.customTemplates.some(t => !t?.id))) ||
+          (parsed.officialOverrides !== undefined && (!parsed.officialOverrides ||
+            typeof parsed.officialOverrides !== 'object' || Array.isArray(parsed.officialOverrides)))) {
+        throw new Error('Invalid template store')
       }
-    } catch {
-      // ignore corrupted file and recover defaults
+      return { ...defaultState(), ...parsed }
+    } catch (err) {
+      // An unreadable store must never be replaced with an empty collection.
+      if (err.code !== 'ENOENT' && forWrite) {
+        throw new Error('模板库读取失败，已保留原文件。请检查文件权限或恢复备份后重试。')
+      }
+      return defaultState()
     }
-    return defaultState()
   }
 
   function saveRaw(state) {
     fs.mkdirSync(path.dirname(storePath), { recursive: true })
-    fs.writeFileSync(storePath, JSON.stringify(state, null, 2), 'utf8')
+    const temp = storePath + '.' + randomUUID() + '.tmp'
+    try {
+      fs.writeFileSync(temp, JSON.stringify(state, null, 2), { encoding: 'utf8', flag: 'wx' })
+      fs.renameSync(temp, storePath)
+    } catch (err) {
+      if (err.code !== 'EEXIST') fs.rmSync(temp, { force: true })
+      throw err
+    }
   }
 
   function list() {
@@ -318,7 +327,7 @@ function createTemplateStore({ filePath }) {
   }
 
   function saveTemplate(payload = {}) {
-    const state = loadRaw()
+    const state = loadRaw({ forWrite: true })
     const id = String(payload.id || '').trim()
     const code = String(payload.code ?? '')
     if (!code.trim()) {
@@ -340,14 +349,15 @@ function createTemplateStore({ filePath }) {
       return { ok: true, id: officialHit.id, data: list() }
     }
 
-    const name = String(payload.name || '').trim() || '我的 C++ 模板'
-    const kind = payload.kind === 'starter' ? 'starter' : 'snippet'
-    const category = String(payload.category || '').trim() || (kind === 'starter' ? '初始化模板' : '我的模板')
-    const description = String(payload.description || '').trim()
+    const idx = state.customTemplates.findIndex((t) => t.id === id)
+    const current = state.customTemplates[idx]
+    const name = String(payload.name ?? current?.name ?? '').trim() || '我的 C++ 模板'
+    const kind = (payload.kind ?? current?.kind) === 'starter' ? 'starter' : 'snippet'
+    const category = String(payload.category ?? current?.category ?? '').trim() || (kind === 'starter' ? '初始化模板' : '我的模板')
+    const description = String(payload.description ?? current?.description ?? '').trim()
     const now = new Date().toISOString()
 
     let targetId = id
-    const idx = state.customTemplates.findIndex((t) => t.id === id)
     if (idx >= 0) {
       state.customTemplates[idx] = {
         ...state.customTemplates[idx],
@@ -379,7 +389,7 @@ function createTemplateStore({ filePath }) {
   }
 
   function deleteTemplate(id) {
-    const state = loadRaw()
+    const state = loadRaw({ forWrite: true })
     const officialHit = OFFICIAL_TEMPLATES.find((t) => t.id === id)
     if (officialHit) {
       // For official templates, "reset" restores original code
@@ -400,7 +410,7 @@ function createTemplateStore({ filePath }) {
   }
 
   function setDefaultStarter({ id, code } = {}) {
-    const state = loadRaw()
+    const state = loadRaw({ forWrite: true })
     const all = list().templates
     const target = all.find((t) => t.id === id)
     if (!target) {
@@ -425,7 +435,7 @@ function createTemplateStore({ filePath }) {
   }
 
   function resetOfficialTemplate(id) {
-    const state = loadRaw()
+    const state = loadRaw({ forWrite: true })
     if (id) {
       delete state.officialOverrides[id]
     } else {
@@ -435,12 +445,13 @@ function createTemplateStore({ filePath }) {
     return { ok: true, data: list() }
   }
 
-  function renderStarterCode({ problem, taskId = '', templateId = '' }) {
+  function renderStarterCode({ problem, taskId = '', templateId = '', draftCode }) {
     const catalog = list()
-    const tpl =
-      (templateId && catalog.templates.find((t) => t.id === templateId)) ||
-      catalog.activeStarter ||
-      OFFICIAL_TEMPLATES[0]
+    const tpl = templateId ? catalog.templates.find((t) => t.id === templateId) : catalog.activeStarter
+    if (!tpl) throw new Error('该模板不存在，请刷新模板库后重试')
+    const hasDraft = typeof draftCode === 'string'
+    const source = hasDraft ? draftCode : tpl.code
+    if (!source?.trim()) throw new Error('模板代码不能为空')
 
     const vars = {
       PROBLEM_ID: problem?.id || '',
@@ -451,10 +462,8 @@ function createTemplateStore({ filePath }) {
       TASK_ID: taskId || '',
     }
 
-    let rendered = String(tpl.code || '')
-    for (const [k, v] of Object.entries(vars)) {
-      rendered = rendered.replace(new RegExp(`\\{\\{${k}\\}\\}`, 'g'), v)
-    }
+    let rendered = source.replace(/\{\{([A-Z_]+)\}\}/g, (token, key) =>
+      Object.hasOwn(vars, key) ? vars[key] : token)
 
     // Guarantee @xunlian metadata binding comment exists on top so MaoGuai pet always stays locked
     if (!rendered.includes('@xunlian')) {
@@ -465,7 +474,8 @@ function createTemplateStore({ filePath }) {
     return {
       code: rendered,
       templateId: tpl.id,
-      templateName: tpl.name,
+      templateName: hasDraft && !templateId ? '当前草稿' : tpl.name,
+      draftApplied: hasDraft,
     }
   }
 

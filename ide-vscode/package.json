@@ -2,7 +2,7 @@
   "name": "xunlian-acm-ide",
   "displayName": "循练 ACM · 训练题与毛怪桌宠联动",
   "description": "在 VS Code 中直接浏览循练本周训练计划与题面，支持自定义 C++ 初始化模板与官方算法模板库，实时同步桌面端毛怪桌宠一键本地评测与提交 Codeforces / 洛谷。",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "xunlian",
   "engines": {
     "vscode": "^1.85.0"

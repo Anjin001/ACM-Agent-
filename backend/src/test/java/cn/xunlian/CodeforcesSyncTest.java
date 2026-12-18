@@ -51,6 +51,18 @@ class CodeforcesSyncTest {
                     exchange.close();
                     return;
                 }
+                if (query.contains("handle=ide_check")) {
+                    List<Map<String,Object>> rows = List.of(
+                            submission(105, 101, "A", "ide_check", "OK"),
+                            submission(104, 101, "B", "other", "OK"),
+                            submission(103, 101, "B", "IDE_Check", "WRONG_ANSWER"),
+                            submission(102, 100, "B", "ide_check", "TESTING"),
+                            submission(101, 99, "B", "ide_check", "OK"));
+                    byte[] body = fixtureJson.writeValueAsBytes(Map.of("status","OK","result",rows));
+                    exchange.sendResponseHeaders(200, body.length);
+                    try { exchange.getResponseBody().write(body); } finally { exchange.close(); }
+                    return;
+                }
                 if (exchange.getRequestURI().getPath().endsWith("user.info")) {
                     byte[] body = fixtureJson.writeValueAsBytes(Map.of("status","OK","result",List.of(Map.of("handle","large_history","rating",2200))));
                     exchange.sendResponseHeaders(200,body.length);
@@ -96,6 +108,27 @@ class CodeforcesSyncTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired CoachStore store;
+
+    private static Map<String,Object> submission(long id, long created, String index, String author, String verdict) {
+        return Map.of("id", id, "creationTimeSeconds", created, "verdict", verdict,
+                "problem", Map.of("contestId", 706, "index", index),
+                "author", Map.of("members", List.of(Map.of("handle", author))));
+    }
+
+    @Test
+    void ideResultMustBelongToThisAttemptAndStayOnItsSubmissionId() throws Exception {
+        MockHttpSession session = account("ide_check");
+        String path = "/api/ide/cf/recent?handle=ide_check&contestId=706&index=b&afterEpoch=100";
+        JsonNode latest = getJson(session, path);
+        assertThat(latest.path("id").asLong()).isEqualTo(103);
+        assertThat(latest.path("accepted").asBoolean()).isFalse();
+        JsonNode pinned = getJson(session, path + "&submissionId=102");
+        assertThat(pinned.path("id").asLong()).isEqualTo(102);
+        assertThat(pinned.path("testing").asBoolean()).isTrue();
+        for (int id : List.of(101, 104, 105, 106)) {
+            assertThat(getJson(session, path + "&submissionId=" + id).path("found").asBoolean()).isFalse();
+        }
+    }
 
     @Test
     void completeHistoryBeyondTenThousandAndIncrementalDedupWorkThroughApi() throws Exception {

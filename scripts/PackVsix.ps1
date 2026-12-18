@@ -84,6 +84,7 @@ try {
     'package.json',
     'extension.js',
     'template-panel.js',
+    'starter-editor.js',
     'README.md',
     'media\xunlian-icon.svg'
   )
