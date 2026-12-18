@@ -157,6 +157,9 @@ function parseMetaForFile(filePath, contentOverride = null) {
   if (fs.existsSync(metaPath)) {
     try {
       meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+      // A sibling such as brute.cpp is not the entry point recorded in this directory.
+      const entry = path.basename(meta.codePath || 'main.cpp')
+      if (path.relative(path.join(dir, entry), filePath)) meta = null
     } catch {
       meta = null
     }
@@ -182,7 +185,9 @@ function parseMetaForFile(filePath, contentOverride = null) {
 
   if (!meta && !header.problemId && !header.code) {
     // Try inferring CF/LG code from filename or parent folder name
-    const probe = `${path.basename(dir)} ${path.basename(filePath)}`
+    const probe = /^main\.(cpp|cc|cxx|c)$/i.test(path.basename(filePath))
+      ? path.basename(dir)
+      : path.basename(filePath)
     const cf = probe.match(/(?:CF[-_]?)?(\d{3,5}[A-Za-z]\d?)\b/i)
     const lg = probe.match(/\b(P\d{4,5}|B\d{4})\b/i)
     if (lg) {

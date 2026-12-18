@@ -1,6 +1,7 @@
 ﻿param(
   [string]$SourceDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'ide-vscode'),
-  [string]$OutFile = ''
+  [string]$OutFile = '',
+  [switch]$Install
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,8 +22,8 @@ $description = [string]$pkg.description
 if (-not $OutFile) {
   $OutFile = Join-Path $SourceDir "$name-$version.vsix"
 }
-if (Test-Path $OutFile) {
-  Remove-Item $OutFile -Force
+if (Test-Path -LiteralPath $OutFile) {
+  Remove-Item -LiteralPath $OutFile -Force
 }
 
 $contentTypesXml = @"
@@ -105,3 +106,12 @@ try {
 }
 
 Write-Host "VSIX 打包完成: $OutFile"
+
+if ($Install) {
+  $cli = Get-Command code.cmd -CommandType Application -ErrorAction SilentlyContinue
+  if ($cli) {
+    & $cli.Source --install-extension $OutFile --force
+    if ($LASTEXITCODE -eq 0) { return }
+  }
+  throw "请在 VS Code 扩展页选择「从 VSIX 安装」，打开 $OutFile"
+}

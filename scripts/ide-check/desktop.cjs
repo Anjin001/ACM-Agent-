@@ -107,7 +107,7 @@ async function run() {
     return seen('initial-saved') && state.ideClients>0 && state.activeContext?.fileName==='main.cpp'
       && state.activeContext?.taskId===linked.taskId && state.activeContext?.sampleCount>0 && !state.activeContext.dirty
   },60000)
-  const precheck=()=>pet.webContents.executeJavaScript('window.maoguaiPet.runPetSubmit({})')
+  const precheck=()=>pet.webContents.executeJavaScript('window.maoguaiPet.runPetSubmit({autoSubmitOj:false})')
   log('VS Code connected over SSE, active file and practice match')
   const bad=await precheck()
   log('First real C++ sample: '+bad.localVerdict+' | '+bad.compileMs+' ms | '+bad.sampleMessage)
@@ -150,6 +150,86 @@ async function run() {
   await waitFor('confirmation visible',async()=> (await inspect()).includes('已加入长期记忆'))
   log('Real Electron profile updated without reload. Confirmed once, exactly one long-term memory.')
   assert.equal(unsafe,false)
+  // Opening a second problem folder leaves no matching document in this editor.
+  // The test must use the selected file on disk, never the active unrelated one.
+  const post = async (url,body) => {
+    const r = await fetch(bridge+url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+    assert.equal(r.status,200)
+    return r.json()
+  }
+  const entry=await post('/ide/templates',{name:'QA starter',kind:'starter',code:'int main(){}'})
+  assert.ok(entry.id && entry.data?.templates.some(t=>t.id===entry.id))
+  const chosen=await post('/ide/templates/default-starter',{id:entry.id})
+  assert.equal(chosen.data.activeStarterId,entry.id)
+  assert.equal(chosen.activeStarterId,entry.id)
+  const removed=await (await fetch(bridge+'/ide/templates/'+entry.id,{method:'DELETE'})).json()
+  assert.equal(removed.deleted,entry.id)
+  assert.ok(!removed.data.templates.some(t=>t.id===entry.id))
+  flag('auto-save-test')
+  await waitFor('dirty main.cpp',async()=>seen('needs-save') && (await health()).activeContext?.dirty)
+  const fresh=await precheck()
+  assert.equal(fresh.localVerdict,'AC')
+  assert.ok(!fresh.autoOjLaunched)
+  flag('switch-test')
+  await waitFor('other editor pending',()=>seen('other-dirty'))
+  const second=path.join(root,'second-workspace')
+  const opened=await post('/ide/open',{problemId:linked.problemId,taskId:task,workspaceRoot:second})
+  assert.ok(opened.codePath.startsWith(second+path.sep))
+  const correct=fs.readFileSync(file,'utf8').replace('lower_bound','upper_bound')
+  fs.writeFileSync(opened.codePath,correct)
+  await pause(750)
+  const otherCheck=await precheck()
+  assert.equal(otherCheck.localVerdict,'AC')
+  assert.equal(otherCheck.codeLength,correct.length)
+  flag('switch-checked')
+  await waitFor('unrelated document untouched',()=>seen('untouched'))
+  fs.writeFileSync(path.join(second,'standalone.cpp'),'int main(){}')
+  await pause(1000)
+  assert.equal((await health()).activeContext?.filePath,opened.codePath,'A file with no binding inherited the last problem')
+  fs.writeFileSync(path.join(opened.dirPath,'brute.cpp'),'int main(){}')
+  await pause(1000)
+  assert.equal((await health()).activeContext?.filePath,opened.codePath,'The scratch file inherited main.cpp metadata')
+  // Synchronize with the real bridge instead of guessing how long compilation takes.
+  async function duringCheck(event,act) {
+    const stream=await fetch(bridge+'/ide/events',{signal:AbortSignal.timeout(12000)})
+    const result=precheck()
+    let buffered=''
+    for await (const part of stream.body.pipeThrough(new TextDecoderStream())) {
+      buffered+=part
+      const frames=buffered.split('\n\n')
+      buffered=frames.pop()
+      for (const frame of frames) {
+        if (!frame.startsWith('event: '+event+'\n')) continue
+        await act(JSON.parse(frame.split('\ndata: ')[1]))
+        return result
+      }
+    }
+    throw Error('No IDE event: '+event)
+  }
+  const failedSave=await duringCheck('request-save',async({requestId,filePath})=>{
+    assert.equal(filePath,opened.codePath)
+    await post('/ide/save-ack',{requestId,filePath:path.join(root,'unrelated.cpp'),saved:true})
+    await post('/ide/save-ack',{requestId,filePath,saved:false})
+  })
+  assert.equal(failedSave.stage,'save','A mismatched acknowledgment hid a failed save')
+  const changed=await duringCheck('submit-progress',({stage})=>{
+    assert.equal(stage,'checking')
+    fs.appendFileSync(opened.codePath,'\n// changed while compiling')
+  })
+  assert.equal(changed.stage,'target-changed','A stale AC was returned after an edit')
+  log('Mismatched acknowledgments, failed saves and in-flight edits were rejected')
+  // A delayed editor notification from the previous tab must not take back focus.
+  fs.writeFileSync(path.join(root,'next.path'),opened.codePath)
+  flag('rapid-switch')
+  await waitFor('quick editor switch',()=>seen('switched'))
+  await pause(1000)
+  assert.equal(path.relative(opened.codePath,(await health()).activeContext.filePath),'','Delayed edit stole the selected solution')
+  flag('switch-stable')
+  await waitFor('previous editor still dirty',()=>seen('stable'))
+  fs.writeFileSync(opened.codePath,'')
+  await pause(500)
+  assert.equal((await precheck()).stage,'empty-code','The last AC must not be reused after clearing main.cpp')
+  log('Template save, second workspace and unbound .cpp checks passed')
   flag('passed')
   log('PASS')
 }

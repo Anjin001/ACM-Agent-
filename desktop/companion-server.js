@@ -172,7 +172,9 @@ function createCompanionServer({ port = DEFAULT_PORT, onProblem, ideHandler } = 
             body,
             sseClientCount: sseClients.size,
           })
-          sendJson(res, out?.statusCode || 200, out?.data !== undefined ? out.data : out)
+          // Template operations return { id, data }. Only an explicit HTTP envelope may be unwrapped.
+          const wrapped = out?.statusCode !== undefined && out?.data !== undefined
+          sendJson(res, out?.statusCode || 200, wrapped ? out.data : out)
         } catch (err) {
           sendJson(res, err.statusCode || 500, {
             ok: false,

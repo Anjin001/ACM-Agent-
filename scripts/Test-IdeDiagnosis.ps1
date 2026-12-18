@@ -6,10 +6,12 @@ param(
     [string]$JavaExe='java.exe',
     [int]$Port=18245,
     [int]$BridgePort=19174,
-    [switch]$FromSource
+    [switch]$FromSource,
+    [string]$ExtensionDir
 )
 $ErrorActionPreference='Stop'
 $project=Split-Path $PSScriptRoot -Parent
+if ($ExtensionDir -and $FromSource) { throw 'Use either -ExtensionDir or -FromSource' }
 if (!$CodeExe) {
     $cli=(Get-Command code.cmd -ErrorAction Stop).Source
     $CodeExe=Join-Path (Split-Path (Split-Path $cli -Parent) -Parent) 'Code.exe'
@@ -37,7 +39,12 @@ $settings=@{ 'xunlian.bridgeUrl'="http://127.0.0.1:$BridgePort";'telemetry.telem
 $settings |ConvertTo-Json| Set-Content -LiteralPath "$dir\editor\User\settings.json" -Encoding UTF8
 Set-Content -LiteralPath "$dir\qa-only" -Value 'isolated' -Encoding ascii
 $plugin=Join-Path $project 'ide-vscode'
-if (!$FromSource) {
+if ($ExtensionDir) {
+    $plugin=(Resolve-Path -LiteralPath $ExtensionDir).ProviderPath
+    $installed=Get-Content -LiteralPath "$plugin\package.json" -Raw -Encoding UTF8 |ConvertFrom-Json
+    if ($installed.publisher -ne 'xunlian' -or $installed.name -ne 'xunlian-acm-ide') { throw 'Unexpected extension' }
+    Write-Output "Testing installed extension $($installed.name)@$($installed.version)"
+} elseif (!$FromSource) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $pkg=Get-Content -LiteralPath "$plugin\package.json" -Encoding UTF8 -Raw |ConvertFrom-Json
     $vsix=Join-Path $plugin "$($pkg.name)-$($pkg.version).vsix"

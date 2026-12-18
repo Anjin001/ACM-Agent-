@@ -60,6 +60,11 @@ function bridgeRequest(method, urlPath, body) {
   })
 }
 
+function fileKey(p) {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
 function parseXunlianContextFromDoc(doc) {
   if (!doc || doc.uri.scheme !== 'file') return null
   const filePath = doc.uri.fsPath
@@ -81,6 +86,9 @@ function parseXunlianContextFromDoc(doc) {
   if (fs.existsSync(metaPath)) {
     try {
       meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'))
+      // Metadata belongs to the entry file, not every scratch file beside it.
+      const entry = path.basename(meta.codePath || 'main.cpp')
+      if (fileKey(path.join(path.dirname(filePath), entry)) !== fileKey(filePath)) meta = null
     } catch {
       meta = null
     }
@@ -1006,26 +1014,20 @@ function activate(context) {
   async function handleSaveRequest(data) {
     const targetPath = data?.filePath
     const requestId = data?.requestId
-    if (!requestId) return
-    let content = null
+    if (!requestId || typeof targetPath !== 'string' || !targetPath) return
+    // Every connected editor receives this event. Only the window that owns the file may reply.
+    const doc = vscode.workspace.textDocuments.find(
+      d => !d.isClosed && d.uri.scheme === 'file' && fileKey(d.uri.fsPath) === fileKey(targetPath),
+    )
+    if (!doc) return
+    let saved = false
     try {
-      let doc = vscode.workspace.textDocuments.find(
-        (d) => targetPath && d.uri.fsPath.toLowerCase() === targetPath.toLowerCase(),
-      )
-      if (!doc && vscode.window.activeTextEditor) {
-        doc = vscode.window.activeTextEditor.document
-      }
-      if (doc) {
-        if (doc.isDirty) {
-          await doc.save()
-        }
-        content = doc.getText()
-      }
+      saved = (!doc.isDirty || await doc.save()) && !doc.isClosed && !doc.isDirty
     } catch {
-      // ignore save error
+      // Report the failure so a stale disk version is never treated as the latest edit.
     }
     try {
-      await bridgeRequest('POST', '/ide/save-ack', { requestId, content })
+      await bridgeRequest('POST', '/ide/save-ack', { requestId, filePath: doc.uri.fsPath, saved })
     } catch {
       // ignore
     }
@@ -1108,6 +1110,18 @@ function activate(context) {
                     pills: [{ text: '① 本地样例评测中', tone: 'run' }],
                   })
                 }
+              } else if (payload.stage === 'cancelled') {
+                updateStatusBar('$(warning) ' + payload.text)
+                statementPanel?.webview.postMessage({
+                  type: 'live-status', tone: 'fail', icon: '⚠', title: payload.text,
+                  subtitle: '本次评测已取消，未提交到原站。', pills: [],
+                })
+              } else if (payload.stage === 'local-passed' && payload.autoSubmitOj === false) {
+                updateStatusBar('$(check) ' + payload.code + ' 本地样例通过')
+                statementPanel?.webview.postMessage({
+                  type: 'live-status', tone: 'ok', icon: '✓', title: '本地样例全部通过',
+                  subtitle: '本次仅执行本地评测。', pills: [],
+                })
               } else if (payload.stage === 'local-passed') {
                 updateStatusBar(`$(sync~spin) ${payload.code || ''} 本地通过 · 正在静默交 OJ…`)
                 if (statementPanel) {
@@ -1305,11 +1319,14 @@ function activate(context) {
       await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(target), false)
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
+      // A pending edit from the previous tab must not reselect it after a switch.
+      clearTimeout(activeDebounce)
       void syncActiveEditor(editor)
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       const active = vscode.window.activeTextEditor
       if (active && active.document === doc) {
+        clearTimeout(activeDebounce)
         void syncActiveEditor(active)
       }
     }),

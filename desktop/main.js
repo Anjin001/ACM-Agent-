@@ -67,6 +67,7 @@ let ideWorkspaceWatcher = null
 let ideWorkspaceDebounce = null
 let ideWorkspaceRoot = process.env.XUNLIAN_IDE_WORKSPACE_ROOT || DEFAULT_WORKSPACE_ROOT
 let activeIdeContext = null
+let ideContextVersion = 0
 let accountEpoch = 0
 // The same small recognizer serves the IDE, the editor and the local test drawer.
 const ideDiagnosis = import('./ide-diagnosis.mjs').then(({ createIdeDiagnosis }) =>
@@ -96,6 +97,22 @@ async function backendApi(apiPath, method = 'GET', body = undefined) {
     throw err
   }
   return data
+}
+
+function sameIdePath(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+  return path.relative(a, b) === ''
+}
+
+function currentIdeTarget(ctx) {
+  return !!ctx && !!activeIdeContext && ctx.accountEpoch === accountEpoch &&
+    ctx.problemId === activeIdeContext.problemId && ctx.taskId === activeIdeContext.taskId &&
+    sameIdePath(ctx.filePath, activeIdeContext.filePath)
+}
+
+function stillCurrent(ctx, source) {
+  if (!currentIdeTarget(ctx) || activeIdeContext.dirty) return false
+  try { return fs.readFileSync(ctx.filePath, 'utf8') === source } catch { return false }
 }
 
 function sanitizeIdeContext(ctx) {
@@ -131,11 +148,13 @@ async function hydrateIdeContext(incoming) {
   if (!incoming) return null
   const filePath = incoming.filePath || activeIdeContext?.filePath || ''
   const parsed = filePath ? parseMetaForFile(filePath, incoming.content || null) : null
-  const sameFile = filePath && filePath === activeIdeContext?.filePath
+  const sameFile = sameIdePath(filePath, activeIdeContext?.filePath)
+  // A new unbound file in the watched directory must not inherit the last exercise.
+  if (!sameFile && !parsed && !incoming.problemId && !incoming.code) return null
   const boundTask = incoming.taskId || parsed?.taskId || ''
   const declared = !!(boundTask || (incoming.content && /@xunlian\s+problemId:/.test(incoming.content.slice(0,500))))
   const merged = {
-    problemId: incoming.problemId || parsed?.problemId || activeIdeContext?.problemId || '',
+    problemId: incoming.problemId || parsed?.problemId || (sameFile ? activeIdeContext?.problemId : '') || '',
     taskId: boundTask || (sameFile ? activeIdeContext?.taskId : '') || '',
     accountEpoch,
     traceLinked: declared && !!(incoming.problemId || parsed?.problemId),
@@ -155,11 +174,12 @@ async function hydrateIdeContext(incoming) {
     editor: incoming.editor || 'vscode',
     updatedAt: new Date().toISOString(),
     lastCheck:
-      activeIdeContext && activeIdeContext.problemId === (incoming.problemId || parsed?.problemId)
+      sameFile && activeIdeContext.taskId === boundTask && activeIdeContext.problemId === (incoming.problemId || parsed?.problemId)
         ? activeIdeContext.lastCheck
         : null,
   }
   if (!merged.problemId && !merged.code) return null
+  const version = ++ideContextVersion
 
   // If samples/metadata missing, try enriching once from backend statement API
   if ((!merged.samples.length || !merged.url) && (merged.problemId || merged.code)) {
@@ -188,7 +208,8 @@ async function hydrateIdeContext(incoming) {
     }
   }
 
-  if (merged.accountEpoch !== accountEpoch) return null
+  // An older statement fetch must not take over after a newer editor selection.
+  if (merged.accountEpoch !== accountEpoch || version !== ideContextVersion) return null
   activeIdeContext = merged
   if (merged.traceLinked && !merged.dirty && merged.contentSnapshot) {
     void ideDiagnosis.then(trace => trace?.saved(merged, merged.contentSnapshot))
@@ -261,6 +282,7 @@ function requestIdeSave(filePath) {
       resolve(null)
     }, 1100)
     pendingSaveResolvers.set(requestId, (payload) => {
+      if (!sameIdePath(filePath, payload?.filePath)) return
       clearTimeout(timer)
       pendingSaveResolvers.delete(requestId)
       resolve(payload)
@@ -283,26 +305,27 @@ async function runPetSubmitCheck(options = {}) {
     }
   }
 
-  // Ask connected VS Code extension to flush unsaved buffer before compiling
-  let latestCode = ''
-  if (ctx.filePath && (ctx.dirty || companion.getIdeClientCount() > 0)) {
-    const ack = await requestIdeSave(ctx.filePath)
-    if (ack && typeof ack.content === 'string') {
-      latestCode = ack.content
-      ctx.dirty = false
-      ctx.contentSnapshot = ack.content
-    }
+  // Only compile the file selected at the start of this check. Never compile another
+  // editor's active buffer or silently reuse cached text after an empty/failed save.
+  const changed = () => {
+    const message = '题目或代码已变更，请保存当前解法后重新评测。'
+    companion.broadcastIdeEvent('submit-progress', { stage: 'cancelled', code: ctx.code, text: message })
+    return { ok: false, stage: 'target-changed', message }
   }
-  if (!latestCode && ctx.filePath && fs.existsSync(ctx.filePath)) {
-    try {
-      latestCode = fs.readFileSync(ctx.filePath, 'utf8')
-    } catch {
-      // fallback to snapshot
-    }
+  const ack = await requestIdeSave(ctx.filePath)
+  if (!currentIdeTarget(ctx)) return changed()
+  if ((ack && ack.saved !== true) || (!ack && (ctx.dirty || activeIdeContext.dirty))) {
+    return { ok: false, stage: 'save', message: '未能确认代码已保存，请在 VS Code 保存后重试。' }
   }
-  if (!latestCode && typeof ctx.contentSnapshot === 'string') {
-    latestCode = ctx.contentSnapshot
+  let latestCode
+  try {
+    latestCode = fs.readFileSync(ctx.filePath, 'utf8')
+  } catch {
+    return { ok: false, stage: 'read', message: '无法读取当前题目的代码文件，请检查文件路径后重试。' }
   }
+  if (ctx !== activeIdeContext && activeIdeContext.dirty) return changed()
+  ctx = activeIdeContext
+  if (ack?.saved) ctx.dirty = false
   if (!latestCode || !latestCode.trim()) {
     return {
       ok: false,
@@ -315,6 +338,7 @@ async function runPetSubmitCheck(options = {}) {
   // Ensure samples are populated
   if (!ctx.samples || !ctx.samples.length) {
     await hydrateIdeContext({ ...ctx, content: latestCode })
+    if (!stillCurrent(ctx, latestCode)) return changed()
     ctx = activeIdeContext
   }
 
@@ -346,6 +370,7 @@ async function runPetSubmitCheck(options = {}) {
     })
   }
 
+  if (!stillCurrent(ctx, latestCode)) return changed()
   void ideDiagnosis.then(trace => trace?.checked(ctx, latestCode, sampleResult))
 
   // 2. Local lint only. AI diagnosis uses the redacted trace above, never this IDE buffer.
@@ -404,12 +429,14 @@ async function runPetSubmitCheck(options = {}) {
     checkedAt: new Date().toISOString(),
   }
 
+  if (!stillCurrent(ctx, latestCode)) return changed()
+  ctx = activeIdeContext
   ctx.lastCheck = summaryPayload
-  ctx.latestVerifiedCode = latestCode
   lastSubmitOutcome = summaryPayload
   broadcastIdeContext()
   companion.broadcastIdeEvent('submit-progress', {
     stage: passedLocal ? 'local-passed' : 'local-failed',
+    autoSubmitOj: options?.autoSubmitOj !== false,
     problemId: ctx.problemId,
     code: ctx.code,
     platform: ctx.platform,
@@ -425,27 +452,28 @@ async function runPetSubmitCheck(options = {}) {
   })
 
   if (passedLocal && options?.autoSubmitOj !== false) {
-    summaryPayload.autoOjLaunched = true
-    void launchOjSubmitFromPet({ silent: true })
+    const result = await launchOjSubmitFromPet({ silent: true }, { ctx, code: latestCode })
+    if (result?.stage === 'target-changed') return changed()
+    summaryPayload.autoOjLaunched = !!result?.ok
   }
 
   return summaryPayload
 }
 
-async function launchOjSubmitFromPet({ silent = true } = {}) {
-  const ctx = activeIdeContext
+async function launchOjSubmitFromPet({ silent = true } = {}, verified = null) {
+  const ctx = verified?.ctx || activeIdeContext
   if (!ctx) {
     return { ok: false, error: '当前没有锁定的题目' }
   }
-  let code = ctx.latestVerifiedCode || ''
-  if (ctx.filePath && fs.existsSync(ctx.filePath)) {
+  let code = verified?.code
+  if (!verified) {
     try {
       code = fs.readFileSync(ctx.filePath, 'utf8')
     } catch {
-      // fallback
+      return { ok: false, error: '无法读取当前解法，请检查文件路径。' }
     }
   }
-  if (!code) {
+  if (!code?.trim()) {
     return { ok: false, error: '读取代码失败，请先保存文件' }
   }
   let handle = ''
@@ -455,6 +483,7 @@ async function launchOjSubmitFromPet({ silent = true } = {}) {
   } catch {
     // ignore
   }
+  if (!stillCurrent(ctx, code)) return { ok: false, stage: 'target-changed', error: '题目或代码已变更，请保存解法后重试。' }
   return ojSubmitter.openSubmit({
     problem: {
       accountEpoch,
@@ -504,6 +533,7 @@ async function recordSubmitToBackend({ markCompleted = true, ojPlatform = '', oj
 }
 
 function startIdeWorkspaceWatcher() {
+  clearTimeout(ideWorkspaceDebounce)
   if (ideWorkspaceWatcher) {
     try {
       ideWorkspaceWatcher.close()
@@ -518,9 +548,10 @@ function startIdeWorkspaceWatcher() {
       if (!filename || !/\.(cpp|cc|cxx)$/i.test(filename)) return
       const fullPath = path.join(ideWorkspaceRoot, filename)
       clearTimeout(ideWorkspaceDebounce)
+      const version = ideContextVersion
       ideWorkspaceDebounce = setTimeout(() => {
-        if (!fs.existsSync(fullPath)) return
-        // If VS Code plugin is actively managing this same file, let plugin updates win; still refresh disk content
+        // An explicit editor selection takes precedence over an older disk notification.
+        if (version !== ideContextVersion || !fs.existsSync(fullPath)) return
         void hydrateIdeContext({
           filePath: fullPath,
           dirty: false,
@@ -675,6 +706,7 @@ const companion = createCompanionServer({
     }
     if (pathname === '/ide/active' && method === 'POST') {
       if (body?.clear) {
+        ideContextVersion++
         activeIdeContext = null
         broadcastIdeContext()
         return { ok: true, activeContext: null }
@@ -1256,6 +1288,7 @@ ipcMain.handle('desktop:spotlight-shortcut', () => spotlightShortcut)
 ipcMain.on('desktop:notify-event', (_event, payload) => {
   if (payload?.type === 'account-changed') {
     accountEpoch++
+    ideContextVersion++
     void ideDiagnosis.then(trace => trace?.reset())
     activeIdeContext = null
     lastSubmitOutcome = null
