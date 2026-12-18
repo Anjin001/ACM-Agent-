@@ -35,7 +35,8 @@ const axes = computed(() => {
     const outer = point(idx, count, 1)
     const label = point(idx, count, 1.26)
     const effective = area.level ?? area.cfReferenceLevel ?? 0
-    return { area, idx, outer, label, effective }
+    const dot = effective > 0 ? point(idx, count, effective / 5) : null
+    return { area, idx, outer, label, dot }
   })
 })
 
@@ -80,24 +81,25 @@ const activeArea = computed(() => (effectiveIdx.value !== null ? props.areas[eff
 
 <template>
   <div class="radar-wrap">
-    <div class="radar-head">
-      <div>
+    <div>
+      <div class="radar-head">
         <h3>八维算法能力雷达</h3>
-        <p class="radar-sub">
-          <template v-if="activeArea">
-            <strong>{{ activeArea.name }}</strong> ·
-            <template v-if="activeArea.level !== null">站内 Lv.{{ activeArea.level }}</template>
-            <template v-else-if="activeArea.cfReferenceLevel !== null">CF 参考 Lv.{{ activeArea.cfReferenceLevel }}</template>
-            <template v-else>待积累样本</template>
-            · 复盘 {{ activeArea.independent }}/{{ activeArea.samples }} · CF AC {{ activeArea.codeforcesAccepted }}
-          </template>
-          <template v-else>悬停查看各领域定级，点击任意维度去题库强化练习</template>
-        </p>
+        <div class="radar-legend">
+          <span><i class="swatch review" />复盘掌握</span>
+          <span><i class="swatch cf" />CF 参考</span>
+        </div>
       </div>
-      <div class="radar-legend">
-        <span><i class="swatch review" />复盘掌握</span>
-        <span><i class="swatch cf" />CF 参考</span>
-      </div>
+      <!-- 各条说明叠在同一格，由最高的一条撑开，悬停时只改变可见性。 -->
+      <p class="radar-sub">
+        <span :aria-hidden="!!activeArea">悬停查看各领域定级，点击任意维度去题库强化练习</span>
+        <span v-for="area in areas" :key="area.name" :aria-hidden="activeArea !== area">
+          <strong>{{ area.name }}</strong> ·
+          <template v-if="area.level !== null">站内 Lv.{{ area.level }}</template>
+          <template v-else-if="area.cfReferenceLevel !== null">CF 参考 Lv.{{ area.cfReferenceLevel }}</template>
+          <template v-else>待积累样本</template>
+          · 复盘 {{ area.independent }}/{{ area.samples }} · CF AC {{ area.codeforcesAccepted }}
+        </span>
+      </p>
     </div>
 
     <div class="radar-stage">
@@ -130,20 +132,16 @@ const activeArea = computed(() => (effectiveIdx.value !== null ? props.areas[eff
           @mouseleave="activeIdx = null; emit('hover-area', null)"
           @click="emit('select-area', axis.area.name)"
         >
-          <circle
-            v-if="axis.effective > 0 && effectiveIdx === axis.idx"
-            :cx="point(axis.idx, areas.length, axis.effective / 5).x"
-            :cy="point(axis.idx, areas.length, axis.effective / 5).y"
-            r="10"
-            class="dot-halo"
-          />
-          <circle
-            v-if="axis.effective > 0"
-            :cx="point(axis.idx, areas.length, axis.effective / 5).x"
-            :cy="point(axis.idx, areas.length, axis.effective / 5).y"
-            :r="effectiveIdx === axis.idx ? 5.5 : 4"
-            :class="axis.area.level !== null ? 'dot-review' : 'dot-cf'"
-          />
+          <template v-if="axis.dot">
+            <circle :cx="axis.dot.x" :cy="axis.dot.y" r="8" class="dot-halo" :class="{ highlighted: effectiveIdx === axis.idx }" />
+            <circle
+              :cx="axis.dot.x"
+              :cy="axis.dot.y"
+              :r="effectiveIdx === axis.idx ? 5.5 : 4"
+              :class="axis.area.level !== null ? 'dot-review' : 'dot-cf'"
+              pointer-events="none"
+            />
+          </template>
           <text
             :x="axis.label.x"
             :y="axis.label.y"
@@ -161,10 +159,12 @@ const activeArea = computed(() => (effectiveIdx.value !== null ? props.areas[eff
 </template>
 
 <style scoped>
-.radar-wrap { display: grid; gap: 12px; }
-.radar-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.radar-wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.radar-head { display: flex; justify-content: space-between; align-items: center; gap: 4px 12px; flex-wrap: wrap; }
 .radar-head h3 { font-size: 16.5px; font-weight: 650; color: var(--ink); }
-.radar-sub { margin-top: 4px; font-size: 13.5px; color: var(--muted); min-height: 22px; }
+.radar-sub { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: 4px; font-size: 13.5px; color: var(--muted); min-height: 22px; }
+.radar-sub > span { grid-area: 1 / 1; overflow-wrap: anywhere; }
+.radar-sub > span[aria-hidden="true"] { visibility: hidden; }
 .radar-sub strong { color: var(--ink); }
 .radar-legend { display: flex; gap: 12px; font-size: 12.5px; color: var(--muted); }
 .radar-legend span { display: inline-flex; align-items: center; gap: 6px; }
@@ -179,10 +179,11 @@ const activeArea = computed(() => (effectiveIdx.value !== null ? props.areas[eff
 .radar-axis.highlighted { stroke: #86efac; stroke-width: 1.5; }
 .radar-poly-cf { fill: rgba(17, 24, 39, 0.06); stroke: #4b5563; stroke-width: 1.5; stroke-dasharray: 4 3; }
 .radar-poly-review { fill: rgba(22, 163, 74, 0.2); stroke: #16a34a; stroke-width: 2; }
-.dot-halo { fill: rgba(22, 163, 74, 0.18); }
+.dot-halo { fill: transparent; }
+.dot-halo.highlighted { fill: rgba(22, 163, 74, 0.18); }
 .dot-review { fill: #16a34a; stroke: #ffffff; stroke-width: 1.8; }
 .dot-cf { fill: #4b5563; stroke: #ffffff; stroke-width: 1.8; }
 .radar-node { cursor: pointer; }
 .radar-label { font-size: 12.5px; fill: #4b5563; font-weight: 500; transition: fill 0.12s; }
-.radar-label.highlighted { fill: #111827; font-weight: 700; }
+.radar-label.highlighted { fill: #15803d; }
 </style>

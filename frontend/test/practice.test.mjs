@@ -274,6 +274,45 @@ async function profileFixture(t, demo = false) {
   return { page, api, button, tab, board, selected }
 }
 
+test('八维雷达悬停时图例和图形位置稳定，点击仍能按领域筛题', async t => {
+  const { page, tab } = await profileFixture(t, true)
+  await page.setViewportSize({ width: 1440, height: 940 })
+  await page.route('**/api/profile/model', async route => {
+    const response = await route.fetch()
+    const model = await response.json()
+    const area = model.abilityAreas.find(a => a.name === '查找与决策')
+    Object.assign(area, { level: null, cfReferenceLevel: 2, independent: 0, samples: 0, codeforcesAccepted: 371 })
+    await route.fulfill({ response, json: model })
+  })
+  await page.goto('/#ability')
+  await tab('专题能力').click()
+  const chart = page.locator('.radar-wrap')
+  const node = chart.locator('.radar-node').filter({ hasText: '查找与决策' })
+  const geometry = () => chart.evaluate(el => ['.radar-svg', '.radar-legend'].map(s =>
+    el.querySelector(s).getBoundingClientRect().top - el.getBoundingClientRect().top))
+  await node.waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  // 448px 会触发旧版图例换行，270px 则检查说明文字换行。
+  for (const width of [448, 270]) {
+    await page.mouse.move(1, 1)
+    await chart.evaluate((el, width) => { el.style.width = width + 'px' }, width)
+    await chart.scrollIntoViewIfNeeded()
+    const baseline = await geometry()
+    for (const target of ['.dot-cf', '.radar-label']) {
+      const point = await node.locator(target).boundingBox()
+      await page.mouse.move(point.x + point.width / 2, point.y + point.height / 2)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      assert.match(await chart.locator('.radar-sub').innerText(), /查找与决策.*371/)
+      assert.deepEqual(await geometry(), baseline, '悬停时雷达图和图例位置不变')
+      await page.mouse.move(1, 1)
+      assert.deepEqual(await geometry(), baseline, '离开后位置不变')
+    }
+  }
+  await node.locator('.radar-label').click()
+  await page.getByLabel('筛选专题').waitFor()
+  assert.equal(await page.getByLabel('筛选专题').inputValue(), 'area:查找与决策')
+})
+
 test('概念快诊与今日回想互通，诊断选项在手机、桌面和深色模式下对齐', async (t) => {
   const { page, api, button, tab } = await profileFixture(t)
   await page.goto('/#memory')
