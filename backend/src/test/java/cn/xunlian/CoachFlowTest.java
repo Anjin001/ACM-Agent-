@@ -582,6 +582,81 @@ class CoachFlowTest {
     }
 
     @Test
+    void diagnosticSheetsRotateWithoutLosingAnEarlierSubmissionOrItsHints() throws Exception {
+        MockHttpSession session = register();
+        var first = catalog(session, "");
+        var next = catalog(session, "?route=foundation&after=f-loop");
+        assertThat(next.size()).isEqualTo(6);
+        for (int i = 0; i < next.size(); i++) {
+            assertThat(next.get(i).get("prompt")).isNotEqualTo(first.get(i).get("prompt"));
+            assertThat(next.get(i).has("answer")).isFalse();
+            assertThat(next.get(i).has("explanation")).isFalse();
+        }
+        String id = next.get(0).get("id").asText();
+        JsonNode hinted = send(session, "POST", "/api/learning/hint", Map.of("revision", 0, "questionId", id));
+        assertThat(hinted.get("hint").asText()).isNotBlank();
+        long rev = hinted.at("/state/revision").asLong();
+        var later = catalog(session, "?route=foundation");
+        assertThat(later.get(0).get("id").asText()).isNotEqualTo(id);
+
+        // Even if a second tab has moved on, the first one may still submit its exact sheet.
+        var bank = new LearningQuestions(json.readValue(new org.springframework.core.io.ClassPathResource("questions.json")
+                .getInputStream(), new com.fasterxml.jackson.core.type.TypeReference<>() {}));
+        Map<String, Integer> answers = new LinkedHashMap<>();
+        for (int i = next.size() - 1; i >= 0; i--) {
+            var q = bank.question(next.get(i).get("id").asText());
+            answers.put(q.id(), q.answer());
+        }
+        var mixed = new LinkedHashMap<>(answers);
+        mixed.remove(id);
+        mixed.put("f-loop", 1);
+        mvc.perform(post("/api/learning/assessment").session(session).contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsBytes(Map.of("revision",rev, "route","foundation", "answers",mixed))))
+                .andExpect(status().isBadRequest());
+        var result = send(session,"POST","/api/learning/assessment",
+                Map.of("revision",rev, "route","foundation", "answers",answers));
+        assertThat(result.at("/result/correct").asInt()).isEqualTo(6);
+        assertThat(result.at("/result/items/0/questionId").asText()).isEqualTo(id);
+        assertThat(result.at("/result/items/0/hintLevel").asInt()).isEqualTo(1);
+        assertThat(result.at("/state/workspace/learningHints").size()).isZero();
+        assertThat(catalog(session, "?route=foundation&focus="+id)).isEqualTo(next);
+        mvc.perform(get("/api/learning?focus=unknown").session(session)).andExpect(status().isBadRequest());
+        mvc.perform(get("/api/learning?route=algorithms&focus="+id).session(session)).andExpect(status().isBadRequest());
+        assertThat(catalog(register(), "").get(0)).isEqualTo(first.get(0));
+    }
+
+    private JsonNode catalog(MockHttpSession session, String query) throws Exception {
+        var response = mvc.perform(get("/api/learning"+query).session(session)).andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse();
+        return json.readTree(response.getContentAsByteArray()).get("questions");
+    }
+
+    @Test
+    void everyDiagnosticSheetHasDistinctQuestionsAndStableAnswers() throws Exception {
+        try (var input = new org.springframework.core.io.ClassPathResource("questions.json").getInputStream()) {
+            var bank = new LearningQuestions(json.readValue(input, new com.fasterxml.jackson.core.type.TypeReference<>() {}));
+            var ids = new HashSet<String>();
+            var prompts = new HashSet<String>();
+            for (String route : LearningQuestions.ROUTES) {
+                for (int n = 0; n < LearningQuestions.SET_COUNT; n++) {
+                    var sheet = bank.sheet(route, n);
+                    assertThat(sheet).hasSize(6);
+                    for (var q : sheet) {
+                        assertThat(ids.add(q.id())).as(q.id()).isTrue();
+                        assertThat(prompts.add(q.prompt())).as(q.prompt()).isTrue();
+                        assertThat(q.options()).hasSize(4).doesNotHaveDuplicates();
+                        assertThat(q.answer()).isBetween(0, 3);
+                        assertThat(q.hints()).hasSize(3).allSatisfy(h -> assertThat(h).isNotBlank());
+                        assertThat(q.explanation()).isNotBlank();
+                        assertThat(bank.setOf(q)).isEqualTo(n);
+                        assertThat(bank.question(LearningQuestions.originalId(q.id())).topic()).isEqualTo(q.topic());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void diagnosisTracksHintUseAndChallengesVerifyCounterexamples() throws Exception {
         MockHttpSession session=register();
         JsonNode catalog=json.readTree(mvc.perform(get("/api/learning").session(session)).andExpect(status().isOk()).andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8));

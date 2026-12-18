@@ -4,6 +4,7 @@ import {
   Brain,
   History,
   Lightbulb,
+  RefreshCw,
   CheckCircle2,
   CircleHelp,
   ArrowRight,
@@ -33,7 +34,8 @@ const catalog = ref<{ questions: Question[]; challenges: Challenge[] }>({
   questions: [],
   challenges: [],
 })
-const route = ref('foundation')
+const route = ref<string>(history.state?.diagnosticRoute === 'algorithms' ? 'algorithms' : 'foundation')
+const confirmSwitch = ref(false)
 const answers = ref<Record<string, number>>({})
 const hints = ref<Record<string, string>>({})
 const results = ref<Record<string, Assessment>>({})
@@ -81,32 +83,62 @@ async function run(name: string, action: () => Promise<void>) {
     if (mounted) busy.value = ''
   }
 }
+function chooseRoute(name: string) {
+  route.value = name
+  confirmSwitch.value = false
+  // A recall link targets the exact original question once. F5 should then open a fresh set on this route.
+  history.replaceState({ ...history.state, diagnosticRoute: name, diagnosticAfter: questions.value[0]?.id }, '', '#learning')
+}
+
 function load() {
   run('load', async () => {
-    const data = await api<typeof catalog.value>('/learning')
+    const params = new URLSearchParams()
+    if (props.initialQuestion) params.set('focus', props.initialQuestion)
+    else if (history.state?.diagnosticAfter) params.set('after', history.state.diagnosticAfter)
+    const data = await api<typeof catalog.value>('/learning' + (params.size ? '?' + params : ''))
     if (!mounted) return
     catalog.value = data
-    if (props.initialQuestion) {
-      const target = data.questions.find(q => q.id === props.initialQuestion)
-      if (target) {
-        route.value = target.route
-        await nextTick()
-        const item = document.getElementById('question-' + target.id)
-        item?.focus({ preventScroll: true })
-        item?.scrollIntoView({ block: 'start' })
-      }
+    const target = data.questions.find(q => q.id === props.initialQuestion)
+    chooseRoute(target?.route ?? route.value)
+    if (target) {
+      await nextTick()
+      const item = document.getElementById('question-' + target.id)
+      item?.focus({ preventScroll: true })
+      item?.scrollIntoView({ block: 'start' })
     }
   })
 }
 load()
-function restart() {
-  delete results.value[route.value]
-  for (const question of questions.value) {
-    delete answers.value[question.id]
-    delete hints.value[question.id]
+
+function replaceSet() {
+  if (busy.value || !questions.value.length) return
+  if (answered.value && !result.value && !confirmSwitch.value) {
+    confirmSwitch.value = true
+    return
   }
-  quiz.value?.focus({ preventScroll: true })
-  quiz.value?.scrollIntoView({ block: 'start' })
+  const name = route.value
+  const previous = questions.value
+  const fromResult = !!result.value
+  run('replace', async () => {
+    const params = new URLSearchParams({ route: name, after: previous[0].id })
+    const data = await api<typeof catalog.value>('/learning?' + params)
+    if (!mounted) return
+    const incoming = data.questions.filter(q => q.route === name)
+    if (incoming.length !== previous.length || incoming.some(q => previous.some(old => old.id === q.id))) {
+      throw new Error('暂未获取到新题，原有作答已保留，请重试。')
+    }
+    // Commit only once the request succeeds. Keep the other route and the counterexample editor intact.
+    delete results.value[name]
+    for (const question of previous) {
+      delete answers.value[question.id]
+      delete hints.value[question.id]
+    }
+    catalog.value.questions = [...catalog.value.questions.filter(q => q.route !== name), ...incoming]
+    chooseRoute(name)
+    await nextTick()
+    quiz.value?.focus({ preventScroll: true })
+    if (fromResult) quiz.value?.scrollIntoView({ block: 'start' })
+  })
 }
 function hint(id: string) {
   run(id, async () => {
@@ -132,6 +164,7 @@ function assess() {
     if (mounted) {
       emit('update', data.state)
       results.value[route.value] = data.result
+      confirmSwitch.value = false
       await nextTick()
       quiz.value?.querySelector<HTMLElement>('.assessment-result')?.focus()
     }
@@ -198,12 +231,23 @@ function verify() {
       </div>
       <div class="route-row">
         <div class="routes" role="group" aria-label="诊断路线">
-          <button type="button" :aria-pressed="route === 'foundation'" :disabled="!!busy" @click="route = 'foundation'">编程与基础算法</button>
-          <button type="button" :aria-pressed="route === 'algorithms'" :disabled="!!busy" @click="route = 'algorithms'">算法进阶</button>
+          <button type="button" :aria-pressed="route === 'foundation'" :disabled="!!busy" @click="chooseRoute('foundation')">编程与基础算法</button>
+          <button type="button" :aria-pressed="route === 'algorithms'" :disabled="!!busy" @click="chooseRoute('algorithms')">算法进阶</button>
         </div>
-        <button class="text-button jump" type="button" @click="challengePanel?.focus()">反例挑战 ↓</button>
+        <div class="quiz-tools">
+          <button class="text-button" type="button" :disabled="!!busy || confirmSwitch" @click="replaceSet">
+            <RefreshCw :size="15" />{{ busy === 'replace' ? '正在换题…' : '换一组' }}
+          </button>
+          <button class="text-button jump" type="button" @click="challengePanel?.focus()">反例挑战 ↓</button>
+        </div>
       </div>
-      <p v-if="!result" class="learning-description">每题单选，提交后查看解析。提示使用情况会保存。</p>
+      <div v-if="confirmSwitch" class="switch-confirm" role="group" aria-label="确认换题">
+        <span>本组已答 {{ answered }} 题，换题后未提交的答案会清空。</span>
+        <button type="button" class="text-button" :disabled="!!busy" @click="confirmSwitch = false">继续作答</button>
+        <button type="button" class="button outline" :disabled="!!busy" @click="replaceSet">确认换题</button>
+      </div>
+      <p v-if="failed === 'replace'" class="notice error" role="alert">{{ error }}</p>
+      <p v-if="!result" class="learning-description">每题单选，提交后查看解析。刷新会换题，已提交的记录会保留。</p>
 
       <form @submit.prevent="assess">
         <article v-for="(question, index) in questions" :id="'question-' + question.id" :key="question.id"
@@ -258,7 +302,7 @@ function verify() {
         </div>
         <div class="actions">
           <button class="button outline" type="button" @click="emit('route', result.suggestedTopics)">根据诊断设置训练专题</button>
-          <button class="text-button" type="button" @click="restart">开始新一轮作答</button>
+          <button class="text-button" type="button" :disabled="!!busy" @click="replaceSet">开始新一轮作答</button>
         </div>
       </div>
     </section>
@@ -357,6 +401,10 @@ function verify() {
 .segments i { width: 15px; height: 5px; border-radius: 4px; background: var(--border-strong); }
 .segments .filled { background: var(--teal); }
 .route-row { justify-content: space-between; }
+.quiz-tools, .switch-confirm { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.quiz-tools .text-button { padding-inline: 0; color: var(--teal); }
+.switch-confirm { margin-top: 12px; padding: 10px 12px; background: var(--tint); border-radius: 10px; font-size: 13px; }
+.switch-confirm span { flex: 1 1 180px; }
 .routes { gap: 5px; }
 .routes button {
   padding: 7px 13px; background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 9px;
@@ -449,6 +497,7 @@ fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 @media (max-width: 660px) {
   .assessment-panel { padding: 16px; }
   .segments { display: none; }
+  .quiz-tools { width: 100%; justify-content: space-between; }
   .diagnostic-title { grid-template-columns: auto 1fr; gap: 6px 9px; }
   .diagnostic-title h3 { font-size: 15px; text-wrap: balance; }
   .diagnostic-title small { grid-column: 2; justify-self: start; }

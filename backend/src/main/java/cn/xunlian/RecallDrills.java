@@ -245,7 +245,7 @@ final class RecallDrills {
 
     private static String diff(int end, int before) { return "s[" + end + "] − s[" + before + "]"; }
 
-    private static Drill number(Random rng, String skill, String prompt, int value, String explanation) {
+    static Drill number(Random rng, String skill, String prompt, int value, String explanation) {
         int low = Math.max(0, value - rng.nextInt(4));
         List<String> wrong = new ArrayList<>();
         for (int i = low; i < low + 4; i++) if (i != value) wrong.add(String.valueOf(i));

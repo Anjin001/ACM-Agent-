@@ -279,7 +279,7 @@ public class RecallCoach {
         }
         int seed = Objects.hash(user, s.key());
         String question = s.diagnostic() ? s.key().substring("diagnosis/".length()) : "";
-        RecallDrills.Drill drill = RecallDrills.make(s.topic(), s.cause(), question, s.detail(), seed, attempts.size(), advanced);
+        RecallDrills.Drill drill = RecallDrills.make(s.topic(), s.cause(), LearningQuestions.originalId(question), s.detail(), seed, attempts.size(), advanced);
         String material = "v1|" + user + "|" + today + "|" + s.key() + "|" + s.sourceId() + "|" + attempts.size()
                 + "|" + drill.prompt() + "|" + drill.options();
         String token = UUID.nameUUIDFromBytes(material.getBytes(StandardCharsets.UTF_8)).toString();

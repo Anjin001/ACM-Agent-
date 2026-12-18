@@ -2,6 +2,7 @@ package cn.xunlian;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
@@ -17,18 +18,44 @@ public class LearningController {
     private final CoachStore store;
     private final CoachController coach;
     private final PetStore pets;
-    private final List<Question> questions;
+    private final LearningQuestions questions;
 
     public LearningController(CoachStore store, CoachController coach, ObjectMapper json, PetStore pets) throws Exception {
         this.pets = pets;
         this.store = store; this.coach = coach;
-        questions = json.readValue(new ClassPathResource("questions.json").getInputStream(), new TypeReference<>() {});
+        try (var input = new ClassPathResource("questions.json").getInputStream()) {
+            questions = new LearningQuestions(json.readValue(input, new TypeReference<>() {}));
+        }
     }
 
     @GetMapping
-    public Map<String,Object> catalog(HttpSession session) {
-        userId(session);
-        List<Map<String,Object>> publicQuestions = questions.stream().map(question -> Map.<String,Object>of(
+    public Map<String,Object> catalog(@RequestParam(defaultValue = "") String route,
+                                      @RequestParam(defaultValue = "") String focus,
+                                      @RequestParam(defaultValue = "") String after,
+                                      HttpSession session, HttpServletResponse response) {
+        long user = userId(session);
+        response.setHeader("Cache-Control", "no-store");
+        if (!route.isEmpty() && !LearningQuestions.ROUTES.contains(route)) throw bad("诊断路线不存在");
+        Question target = focus.isEmpty() ? null : questions.question(focus);
+        if (!focus.isEmpty() && (target == null || !route.isEmpty() && !route.equals(target.route()))) {
+            throw bad("没有找到要重做的诊断题");
+        }
+        Question previous = questions.question(after);
+        List<Question> visible = new ArrayList<>();
+        // Only the rotation cursor lives in the session. Other tabs can still submit their own set.
+        synchronized (org.springframework.web.util.WebUtils.getSessionMutex(session)) {
+            for (String name : LearningQuestions.ROUTES) {
+                if (!route.isEmpty() && !route.equals(name)) continue;
+                String key = "learning." + user + "." + name;
+                int last = session.getAttribute(key) instanceof Integer value ? value : -1;
+                if (previous != null && name.equals(previous.route())) last = questions.setOf(previous);
+                int index = target != null && name.equals(target.route())
+                        ? questions.setOf(target) : (last + 1) % LearningQuestions.SET_COUNT;
+                session.setAttribute(key, index);
+                visible.addAll(questions.sheet(name, index));
+            }
+        }
+        List<Map<String,Object>> publicQuestions = visible.stream().map(question -> Map.<String,Object>of(
                 "id",question.id(),"route",question.route(),"topic",question.topic(),"prompt",question.prompt(),"options",question.options(),"hintCount",question.hints().size())).toList();
         return Map.of("questions",publicQuestions,"challenges",List.of(
                 Map.of("id","binary","title","二分边界检查","topic","二分","description","程序可能遗漏最后一个候选位置。输入有序数组和目标值，构造反例。","code","while (left < right) {\n  int mid = (left + right) / 2;\n  if (a[mid] == target) return true;\n  if (a[mid] < target) left = mid + 1;\n  else right = mid - 1;\n}\nreturn false;","fixes",List.of("找到目标后继续缩小区间","使用 left <= right 并维护闭区间更新","始终把 left 设为 0")),
@@ -40,7 +67,8 @@ public class LearningController {
     public Map<String,Object> hint(@RequestBody HintRequest body, HttpSession session) {
         long id = userId(session);
         Snapshot snapshot = checked(id,body.revision());
-        Question question = questions.stream().filter(item -> item.id().equals(body.questionId())).findFirst().orElseThrow(() -> bad("诊断题不存在"));
+        Question question = questions.question(body.questionId());
+        if (question == null) throw bad("诊断题不存在");
         int level = Math.min(question.hints().size(),snapshot.workspace().learningHints.getOrDefault(question.id(),0)+1);
         snapshot.workspace().learningHints.put(question.id(),level);
         store.save(id,snapshot.revision(),snapshot.workspace());
@@ -50,8 +78,8 @@ public class LearningController {
     @PostMapping("/assessment")
     @org.springframework.transaction.annotation.Transactional
     public Map<String,Object> assess(@RequestBody AssessmentRequest body, HttpSession session) {
-        List<Question> selected = questions.stream().filter(question -> question.route().equals(body.route())).toList();
-        if(selected.isEmpty() || body.answers()==null || body.answers().size()!=selected.size())throw bad("请完成当前路线的全部理解题");
+        List<Question> selected = questions.submitted(body.route(), body.answers());
+        if (selected.isEmpty()) throw bad("请完成同一组的全部理解题后再提交");
         long id=userId(session);
         Snapshot snapshot=checked(id,body.revision());
         List<AssessmentItem> items=new ArrayList<>();
