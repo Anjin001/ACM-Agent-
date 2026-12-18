@@ -597,6 +597,7 @@ function startIdeWorkspaceWatcher() {
 const ojSubmitter = createOjSubmitter({
   iconPath: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
   backendApi,
+  isCheckCurrent: id => matchesCheck(activeIdeContext, id),
   onStatus(status) {
     if (petWin && !petWin.isDestroyed()) {
       petWin.showInactive()

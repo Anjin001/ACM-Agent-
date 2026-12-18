@@ -56,6 +56,27 @@ function bannerScript(title, subtitle, tone = 'info') {
   `
 }
 
+// This function runs inside the page. Keep the expected source in a short-lived
+// closure, never in a DOM attribute. A re-render must not authorize a new form.
+function prepareSubmit(button, id, language, option, source, verifyEditor) {
+  const normalize = text => text.replace(/\r\n?/g, '\n')
+  const expected = normalize(source)
+  const value = option.value
+  const label = option.text
+  const form = button.form
+  const action = form?.action
+  const buttonAction = button.formAction
+  const method = button.formMethod || form?.method
+  button.dataset.xunlianSubmit = id
+  button[Symbol.for('xunlian.verifySubmit')] = () => {
+    if (button.form !== form || form?.action !== action || button.formAction !== buttonAction ||
+        (button.formMethod || form?.method) !== method || language.isConnected === false ||
+        language.disabled || option.disabled || option.text !== label || option.value !== value ||
+        language.value !== value || !Array.from(language.options).includes(option)) return false
+    return verifyEditor(text => typeof text === 'string' && normalize(text) === expected)
+  }
+}
+
 function judgePage(url, platform) {
   try {
     const page = new URL(url)
@@ -64,7 +85,7 @@ function judgePage(url, platform) {
   return null
 }
 
-function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime = require('electron') } = {}) {
+function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, isCheckCurrent, runtime = require('electron') } = {}) {
   const { BrowserWindow, clipboard } = runtime
   let ojWin = null
   let activeJob = null
@@ -108,15 +129,29 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
     clearTimeout(pendingClickTimer)
     pendingClickTimer = setTimeout(async () => {
       if (!currentPage(job, url) || job.submitted) return
+      if (isCheckCurrent && !isCheckCurrent(job.problem.checkId)) {
+        job.completed = true
+        clearWatchers()
+        emitStatus({ phase: 'error', platform: job.platform, problem: job.problem,
+          text: '本地解法或题目已经变化，已取消自动提交。请重新评测。' })
+        return
+      }
       try {
         const clicked = await ojWin.webContents.executeJavaScript(`
           (() => {
             if (location.href !== ${JSON.stringify(url)}) return false;
             const button = document.querySelector('[data-xunlian-submit="${job.id}"]');
-            if (!button || button.disabled || document.querySelector(
+            if (!button) return false;
+            const key = Symbol.for('xunlian.verifySubmit');
+            const verify = button[key];
+            delete button[key];
+            delete button.dataset.xunlianSubmit;
+            if (!verify || button.disabled || document.querySelector(
               'iframe[src*="turnstile"], iframe[src*="captcha"], .cf-turnstile, .g-recaptcha, .captcha, img[src*="captcha"], input[name*="captcha"], input[placeholder*="验证码"]'
             )) return false;
-            delete button.dataset.xunlianSubmit;
+            try {
+              if (!verify()) return false;
+            } catch { return false; }
             button.click();
             return true;
           })();
@@ -497,7 +532,7 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
 
           // 2. Select preferred GNU G++20/23/17 compiler
           const langSel = form.querySelector('select[name="programTypeId"]');
-          let selectedLang = '';
+          let compiler;
           if (langSel) {
             const opts = Array.from(langSel.options);
             const priorities = [
@@ -513,7 +548,7 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
               const hit = opts.find((o) => re.test(o.text));
               if (hit) {
                 langSel.value = hit.value;
-                selectedLang = hit.text.trim();
+                compiler = hit;
                 langSel.dispatchEvent(new Event('change', { bubbles: true }));
                 break;
               }
@@ -522,11 +557,13 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
 
           // 3. Fill Ace Editor and/or raw textarea
           let filled = false;
+          let ace;
           try {
             const editorEl = document.getElementById('editor');
             if (editorEl && window.ace && typeof window.ace.edit === 'function') {
               const ed = window.ace.edit('editor');
               ed.setValue(code, -1);
+              ace = ed;
               filled = true;
             }
           } catch {}
@@ -545,10 +582,23 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
           );
           const submitBtn = form.querySelector('#singlePageSubmitButton, input[type="submit"], button[type="submit"]');
 
-          const matchesProblem = probInput?.value?.toUpperCase() === probCode ||
-            indexInput?.value?.toUpperCase() === index || location.pathname.endsWith('/' + index);
-          if (filled && selectedLang && matchesProblem && allowAutoClick && !hasCaptcha && submitBtn && !submitBtn.disabled) {
-            submitBtn.dataset.xunlianSubmit = ${JSON.stringify(job.id)};
+          const selectedLang = compiler?.text?.trim() || '';
+          const matchesProblem = () => (!probInput || probInput.value.toUpperCase() === probCode) &&
+            (!indexInput || indexInput.value.toUpperCase() === index) &&
+            (probInput || indexInput || location.pathname.endsWith('/' + index));
+          if (filled && selectedLang && matchesProblem() && allowAutoClick && !hasCaptcha && submitBtn && !submitBtn.disabled) {
+            const prepare = ${prepareSubmit.toString()};
+            prepare(submitBtn, ${JSON.stringify(job.id)}, langSel, compiler, code, same => {
+              const user = document.querySelector('.lang-chooser a[href^="/profile/"]');
+              const expectedUser = ${JSON.stringify(job.handle.toLowerCase())};
+              return user?.textContent?.trim().toLowerCase() === expectedUser &&
+                user.pathname.toLowerCase() === '/profile/' + expectedUser &&
+                document.querySelector('form.submit-form, form.submitForm') === form &&
+                form.querySelector('input[name="submittedProblemCode"]') === probInput &&
+                form.querySelector('[name="submittedProblemIndex"]') === indexInput &&
+                matchesProblem() && (!ace || (window.ace.edit('editor') === ace && same(ace.getValue()))) &&
+                (!ta || (ta.isConnected !== false && same(ta.value)));
+            });
             return { status: 'auto-ready', selectedLang };
           }
 
@@ -687,35 +737,41 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
                 document.querySelector('textarea')
               );
               if (!hasEditor) {
-                const btns = Array.from(document.querySelectorAll('a, button'));
-                const subBtn = btns.find((b) => /提交答案|提交代码/.test((b.textContent || '').trim()));
-                if (subBtn) {
-                  subBtn.click();
+                // A submit button can render before the editor. Only open an explicit tab.
+                const tabs = Array.from(document.querySelectorAll('a[href="#submit"], [role="tab"]'));
+                const tab = tabs.find(b => !b.form && !b.disabled && /提交答案|提交代码/.test((b.textContent || '').trim()));
+                if (tab && tab.getAttribute('aria-selected') !== 'true') {
+                  tab.click();
                   return { status: 'clicked-tab' };
                 }
                 return { status: 'waiting' };
               }
 
-              let filled = false;
+              let readSource;
               try {
                 if (window.monaco && window.monaco.editor) {
                   const models = window.monaco.editor.getModels();
-                  if (models && models.length > 0) {
-                    models[0].setValue(code);
-                    filled = true;
+                  if (models?.length > 1) return { status: 'editor-found-paste' };
+                  if (models?.length === 1) {
+                    const model = models[0];
+                    model.setValue(code);
+                    readSource = () => {
+                      const current = window.monaco.editor.getModels();
+                      return current.length === 1 && current[0] === model ? model.getValue() : null;
+                    };
                   }
                 }
               } catch {}
 
-              if (!filled) {
+              if (!readSource) {
                 const cm5 = document.querySelector('.CodeMirror');
                 if (cm5 && cm5.CodeMirror && typeof cm5.CodeMirror.setValue === 'function') {
                   cm5.CodeMirror.setValue(code);
-                  filled = true;
+                  readSource = () => cm5.isConnected ? cm5.CodeMirror.getValue() : null;
                 }
               }
 
-              if (!filled) {
+              if (!readSource) {
                 const cmContent = document.querySelector('.cm-content');
                 if (cmContent) {
                   const view = cmContent.cmView && cmContent.cmView.view;
@@ -723,12 +779,12 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
                     view.dispatch({
                       changes: { from: 0, to: view.state.doc.length, insert: code },
                     });
-                    filled = true;
+                    readSource = () => cmContent.isConnected ? view.state.doc.toString() : null;
                   }
                 }
               }
 
-              if (!filled) {
+              if (!readSource) {
                 const ta = document.querySelector('textarea');
                 if (ta) {
                   const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
@@ -736,19 +792,20 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
                   else ta.value = code;
                   ta.dispatchEvent(new Event('input', { bubbles: true }));
                   ta.dispatchEvent(new Event('change', { bubbles: true }));
-                  filled = true;
+                  readSource = () => ta.isConnected ? ta.value : null;
                 }
               }
 
               // Prefer C++20/17 when a native select is present
-              let selectedCpp = false;
+              let language, compiler;
               const selects = Array.from(document.querySelectorAll('select'));
               for (const sel of selects) {
                 const opts = Array.from(sel.options || []);
                 const hit = opts.find((o) => /C\\+\\+20|C\\+\\+17|C\\+\\+14/i.test(o.text));
                 if (hit) {
                   sel.value = hit.value;
-                  selectedCpp = sel.value === hit.value;
+                  language = sel;
+                  compiler = hit;
                   sel.dispatchEvent(new Event('change', { bubbles: true }));
                   break;
                 }
@@ -762,12 +819,18 @@ function createOjSubmitter({ iconPath, backendApi, onStatus, onVerdict, runtime 
               const btns = Array.from(document.querySelectorAll('button'));
               const submitBtn = btns.find((b) => /提交评测|提交代码/.test((b.textContent || '').trim()) && !b.disabled);
 
-              if (filled && selectedCpp && allowAutoClick && !hasCaptcha && submitBtn) {
-                submitBtn.dataset.xunlianSubmit = ${JSON.stringify(job.id)};
+              if (readSource && compiler && allowAutoClick && !hasCaptcha && submitBtn) {
+                const prepare = ${prepareSubmit.toString()};
+                const problem = document.querySelector('[name="submittedProblemCode"]');
+                prepare(submitBtn, ${JSON.stringify(job.id)}, language, compiler, code, same => {
+                  return document.querySelector('[name="submittedProblemCode"]') === problem &&
+                    (!problem || (problem.isConnected && problem.value.toUpperCase() === ${JSON.stringify(probCode)})) &&
+                    same(readSource());
+                });
                 return { status: 'auto-ready' };
               }
 
-              return { status: hasCaptcha ? 'captcha' : (filled ? 'manual-ready' : 'editor-found-paste') };
+              return { status: hasCaptcha ? 'captcha' : (readSource ? 'manual-ready' : 'editor-found-paste') };
             })();
           `)
 

@@ -26,7 +26,7 @@ function fixture(t) {
       this.webContents = Object.assign(new EventEmitter(), {
         getURL: () => this.url,
         executeJavaScript: async script => {
-          if (script.includes('lang-chooser')) return state.user
+          if (script.includes('lang-chooser') && !script.includes('const allowAutoClick')) return state.user
           if (script.includes('const allowAutoClick')) {
             state.forms++
             if (state.form) return runInNewContext(script, { document: state.form, Event, setTimeout, location: { href:this.url } })
@@ -81,6 +81,7 @@ function fixture(t) {
     },
     onVerdict: (v, check) => verdicts.push({ ...v, check }),
     onStatus: status => statuses.push(status),
+    isCheckCurrent: id => state.validCheck !== false && !!id,
   })
   async function navigate(url) {
     win.url = url
@@ -221,8 +222,10 @@ function mockForm(state, { code = '706B', compiler = 'GNU G++20' } = {}) {
   const button = { dataset: {}, click: () => state.clicks++, scrollIntoView() {} }
   const textarea = { value: '', dispatchEvent() {} }
   const language = { options:[{ text:compiler, value:'42' }], dispatchEvent() {} }
+  const problem = { value: code }
+  state.fields = { problem, language, textarea }
   const form = { querySelector: selector => {
-    if (selector.includes('submittedProblemCode')) return { value:code }
+    if (selector.includes('submittedProblemCode')) return problem
     if (selector.includes('programTypeId')) return language
     if (selector.includes('singlePageSubmitButton')) return button
     return null
@@ -233,6 +236,7 @@ function mockForm(state, { code = '706B', compiler = 'GNU G++20' } = {}) {
     getElementById: id => id === 'sourceCodeTextarea' ? textarea : null,
     querySelector(selector) {
       if (selector.startsWith('form.')) return form
+      if (selector.includes('lang-chooser')) return { textContent:state.user, pathname:'/profile/'+state.user }
       if (selector.includes('captcha')) return state.captcha ? {} : null
       if (selector.includes('data-xunlian-submit') && selector.includes(button.dataset.xunlianSubmit)) return button
       return null
@@ -274,5 +278,24 @@ test('a pending click is cancelled on close, a new job or a late verification pr
     if (reason==='captcha') state.captcha = true
     await tick(400)
     assert.equal(state.clicks, 0, reason)
+  }
+})
+
+test('the delayed click checks the final account, problem, compiler, source and local check', async t => {
+  const { open, tick, state, statuses } = fixture(t)
+  for (const change of ['compiler','account','problem','code','local-check']) {
+    mockForm(state)
+    state.user = 'qa_user'
+    state.validCheck = true
+    await open('706B','CF',{ silent:true })
+    assert.equal(statuses.at(-1).phase, 'submitting')
+    if (change === 'compiler') state.fields.language.value = 'python'
+    if (change === 'account') state.user = 'other_user'
+    if (change === 'problem') state.fields.problem.value = '706A'
+    if (change === 'code') state.fields.textarea.value += '// changed'
+    if (change === 'local-check') state.validCheck = false
+    await tick(350)
+    assert.equal(state.clicks, 0, change)
+    assert.equal(statuses.at(-1).phase, change === 'local-check' ? 'error' : 'ready-to-submit')
   }
 })
